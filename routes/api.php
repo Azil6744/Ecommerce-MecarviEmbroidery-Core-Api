@@ -3233,6 +3233,27 @@ Route::prefix('v1')->group(function () {
             Route::put('/admin/product-questions/{question}/replies/{reply}', [\App\Http\Controllers\Api\Ecommerce\EcommerceProductQuestionController::class, 'updateReply'])->whereNumber(['question', 'reply']);
             Route::delete('/admin/product-questions/{question}/replies/{reply}', [\App\Http\Controllers\Api\Ecommerce\EcommerceProductQuestionController::class, 'destroyReply'])->whereNumber(['question', 'reply']);
             Route::get('/admin/moderation-logs', [\App\Http\Controllers\Api\Admin\ModerationActivityLogController::class, 'index']);
+
+            // Admin Order Replacements Management (v1)
+            Route::prefix('admin/replacements')->group(function () {
+                Route::get('/settings', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'getSettings']);
+                Route::post('/settings', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'saveSettings']);
+                Route::get('/stats', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'stats']);
+                Route::get('/', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'index']);
+                Route::get('/{id}', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'show']);
+                Route::post('/{id}/review', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'startReview']);
+                Route::post('/{id}/approve', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'approve']);
+                Route::post('/{id}/confirm-return-received', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'confirmReturnReceived']);
+                Route::post('/{id}/decline', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'decline']);
+                Route::post('/{id}/request-details', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'requestDetails']);
+                Route::post('/{id}/escalate', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'escalate']);
+                Route::post('/{id}/ship', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'ship']);
+                Route::post('/{id}/complete', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'complete']);
+                Route::post('/{id}/messages', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'sendMessage']);
+                Route::put('/{id}/note', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'updateNote']);
+                Route::post('/{id}/supporting-docs', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'uploadSupportingDocs']);
+                Route::delete('/{id}', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'destroy']);
+            });
         });
 
     });

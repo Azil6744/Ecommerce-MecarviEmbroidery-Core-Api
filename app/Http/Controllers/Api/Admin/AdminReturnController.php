@@ -62,11 +62,17 @@ class AdminReturnController extends Controller
 
         $isVip = (bool) ($user && ($user->is_vip || ((int) ($user->loyalty_points ?? 0) >= 100)));
 
-        $phone = optional($user)->phone ?: optional($order)->customer_phone ?: '(404) 555-9821';
-        $email = optional($user)->email ?: optional($order)->customer_email ?: 'customer@email.com';
-        $location = (optional($order)->shipping_city && optional($order)->shipping_state)
-            ? ($order->shipping_city . ', ' . $order->shipping_state . ', USA')
-            : 'Atlanta, GA, USA';
+        $phone = optional($user)->phone ?: optional($order)->customer_phone ?: '';
+        $email = optional($user)->email ?: optional($order)->customer_email ?: '';
+        $location = '';
+        if (optional($order)->shipping_city && optional($order)->shipping_state) {
+            $location = $order->shipping_city . ', ' . $order->shipping_state . (optional($order)->shipping_country ? ', ' . $order->shipping_country : '');
+        } elseif (optional($order)->shipping_address) {
+            $addressLines = array_values(array_filter(array_map('trim', explode("\n", (string) $order->shipping_address))));
+            $location = !empty($addressLines) ? end($addressLines) : '';
+        } elseif (optional($user)->city && optional($user)->state) {
+            $location = $user->city . ', ' . $user->state;
+        }
 
         // Normalize Status
         $rawStatus = strtolower($return->status ?? 'pending');
@@ -110,11 +116,11 @@ class AdminReturnController extends Controller
                     'unitPrice' => $unitPrice,
                     'quantity' => $qty,
                     'refundAmount' => round($qty * $unitPrice, 2),
-                    'image' => $origItem?->product?->image_url ?: ($it['image'] ?? '/assets/images/returns/hoodie.png'),
+                    'image' => $origItem?->product?->image_url ?: ($it['image'] ?? ''),
                     'approvedProofImage' => $it['approvedProofImage'] ?? null,
-                    'isCustomized' => (bool) ($it['isCustomized'] ?? true),
-                    'conditionStatus' => $it['conditionStatus'] ?? $return->inspection_condition ?? 'Passed',
-                    'conditionNote' => $it['conditionNote'] ?? $return->inspection_notes ?? 'Verified condition',
+                    'isCustomized' => (bool) ($it['isCustomized'] ?? false),
+                    'conditionStatus' => $it['conditionStatus'] ?? $return->inspection_condition ?? null,
+                    'conditionNote' => $it['conditionNote'] ?? $return->inspection_notes ?? null,
                 ];
             }
         }
@@ -146,19 +152,98 @@ class AdminReturnController extends Controller
             }
         }
 
-        $paymentMethod = $return->payment_method_details ?: [
-            'type' => 'VISA',
-            'last4' => '4242',
-        ];
+        $paymentMethod = $return->payment_method_details;
+        if (empty($paymentMethod) || !is_array($paymentMethod)) {
+            $orderMeta = is_array(optional($order)->metadata) ? $order->metadata : [];
+            $rawPm = (string) (optional($order)->payment_method ?: $return->refund_method ?: '');
+            $pmLower = strtolower($rawPm);
+            $pmType = 'Card';
+            if (str_contains($pmLower, 'visa')) {
+                $pmType = 'VISA';
+            } elseif (str_contains($pmLower, 'master')) {
+                $pmType = 'Mastercard';
+            } elseif (str_contains($pmLower, 'paypal')) {
+                $pmType = 'PayPal';
+            } elseif (str_contains($pmLower, 'discover')) {
+                $pmType = 'Discover';
+            } elseif (str_contains($pmLower, 'amex') || str_contains($pmLower, 'american')) {
+                $pmType = 'Amex';
+            } elseif (str_contains($pmLower, 'apple')) {
+                $pmType = 'Apple Pay';
+            } elseif (str_contains($pmLower, 'google')) {
+                $pmType = 'Google Pay';
+            } elseif (str_contains($pmLower, 'wallet') || str_contains($pmLower, 'cash')) {
+                $pmType = 'Mecarvi Wallet';
+            } elseif ($rawPm !== '') {
+                $pmType = $rawPm;
+            }
+            $last4 = $orderMeta['card_last4'] ?? null;
+            if (!$last4 && $rawPm && preg_match('/\b(\d{4})\b/', $rawPm, $m)) {
+                $last4 = $m[1];
+            }
+            $paymentMethod = [
+                'type' => $pmType,
+                'last4' => $last4,
+            ];
+        }
+
+        $orderMeta = is_array(optional($order)->metadata) ? $order->metadata : [];
+        $firstTxn = $order && $order->relationLoaded('transactions') ? $order->transactions->first() : null;
+        $realProcessorRef = $orderMeta['charge_id']
+            ?? $firstTxn?->gateway_reference
+            ?? '';
+        $realPaymentTxnId = $orderMeta['transaction_id']
+            ?? optional($order)->payment_intent_id
+            ?? ($firstTxn && is_array($firstTxn->meta) ? ($firstTxn->meta['transaction_id'] ?? '') : '')
+            ?? '';
 
         $origin = $return->refund_origin ?: 'return_refund';
         $refundSource = $origin === 'direct_refund' ? 'Dispute' : 'Order Return Request';
+
+        $notificationMsg = 'Your request is under review.';
+        if (in_array(strtolower((string) $return->status), ['completed', 'refunded'], true)) {
+            $notificationMsg = 'Refund has been processed and the customer has been notified.';
+        } elseif (strtolower((string) $return->status) === 'approved') {
+            $notificationMsg = 'Return/refund request has been approved.';
+        } elseif (in_array(strtolower((string) $return->status), ['declined', 'rejected'], true)) {
+            $notificationMsg = 'Refund request has been declined.';
+        }
+
+        $attachments = [];
+        if (is_array($return->evidence_urls)) {
+            foreach ($return->evidence_urls as $idx => $ev) {
+                if (is_string($ev) && $ev !== '') {
+                    $path = parse_url($ev, PHP_URL_PATH) ?: $ev;
+                    $fileName = basename($path) ?: ('Attachment-' . ($idx + 1));
+                    $ext = strtolower(pathinfo($fileName, PATHINFO_EXTENSION));
+                    $fileType = $ext === 'pdf' ? 'pdf' : (in_array($ext, ['jpg', 'jpeg', 'png', 'gif', 'webp'], true) ? 'image' : 'document');
+                    $attachments[] = [
+                        'id' => 'att-' . ($idx + 1),
+                        'fileName' => $fileName,
+                        'fileType' => $fileType,
+                        'url' => $ev,
+                        'uploadedAt' => $return->requested_at ? $return->requested_at->format('M d, Y') : ($return->created_at ? $return->created_at->format('M d, Y') : ''),
+                    ];
+                } elseif (is_array($ev)) {
+                    $url = $ev['url'] ?? '';
+                    $fileName = $ev['fileName'] ?? $ev['name'] ?? ($url ? basename(parse_url($url, PHP_URL_PATH) ?: $url) : ('Attachment-' . ($idx + 1)));
+                    $attachments[] = [
+                        'id' => $ev['id'] ?? ('att-' . ($idx + 1)),
+                        'fileName' => $fileName,
+                        'fileSize' => $ev['fileSize'] ?? null,
+                        'fileType' => $ev['fileType'] ?? 'image',
+                        'url' => $url,
+                        'uploadedAt' => $ev['uploadedAt'] ?? ($return->requested_at ? $return->requested_at->format('M d, Y') : ''),
+                    ];
+                }
+            }
+        }
 
         return [
             'id' => (string) $return->id,
             'refundNumber' => $return->return_number,
             'status' => $status,
-            'requestedAt' => $return->requested_at ? $return->requested_at->format('M d, Y • h:i A') : ($return->created_at ? $return->created_at->format('M d, Y • h:i A') : 'May 16, 2026 • 10:24 AM'),
+            'requestedAt' => $return->requested_at ? $return->requested_at->format('M d, Y • h:i A') : ($return->created_at ? $return->created_at->format('M d, Y • h:i A') : ''),
             'customer' => [
                 'id' => $return->user_id ?: ('CUST-' . $return->id),
                 'name' => $customerName,
@@ -172,37 +257,37 @@ class AdminReturnController extends Controller
             ],
             'order' => [
                 'orderNumber' => $return->order_number ?: ('#ORD-' . $return->id),
-                'orderDate' => $return->order && $return->order->created_at ? $return->order->created_at->format('M d, Y') : ($return->created_at ? $return->created_at->format('M d, Y') : 'May 10, 2026'),
-                'totalAmount' => (float) ($return->order ? ($return->order->total_amount ?: $return->order->subtotal) : ($return->refund_amount * 1.4)),
+                'orderDate' => $return->order && $return->order->created_at ? $return->order->created_at->format('M d, Y') : ($return->created_at ? $return->created_at->format('M d, Y') : ''),
+                'totalAmount' => (float) ($return->order ? ($return->order->total_amount ?: $return->order->subtotal) : ($return->refund_amount ?: 0)),
                 'totalItems' => count($orderItems) ?: count($items) ?: 1,
                 'items' => $orderItems,
-                'deliveryDate' => $return->received_at ? $return->received_at->format('M d, Y') : null,
+                'deliveryDate' => $return->order && $return->order->delivered_at ? $return->order->delivered_at->format('M d, Y') : ($return->received_at ? $return->received_at->format('M d, Y') : null),
             ],
             'refundAmount' => (float) ($return->approved_amount ?: $computedItemsSubtotal ?: $return->refund_amount ?: 0),
             'refundAmountToProcess' => (float) ($return->approved_amount ?: $computedItemsSubtotal ?: $return->refund_amount ?: 0),
             'itemsSubtotal' => $computedItemsSubtotal,
             'estimatedRefundAmount' => (float) ($computedItemsSubtotal ?: $return->estimated_refund_amount ?: $return->refund_amount ?: 0),
             'adjustmentSubtotal' => (float) (isset($return->adjustments['adjustmentSubtotal']) ? $return->adjustments['adjustmentSubtotal'] : 0),
-            'refundType' => 'Partial Refund',
+            'refundType' => ($return->order && (float) ($return->approved_amount ?: $return->refund_amount) >= (float) ($return->order->total_amount ?: 0) && (float) ($return->order->total_amount ?: 0) > 0) ? 'Full Refund' : 'Partial Refund',
             'refundSource' => $refundSource,
             'refundOrigin' => $origin,
             'claimType' => $return->claim_type,
-            'refundReason' => $return->reason ?: ($origin === 'direct_refund' ? 'Package not received' : 'Wrong size ordered'),
+            'refundReason' => $return->reason ?: '',
             'returnReason' => $return->reason,
             'customerExplanation' => $return->customer_explanation ?: $return->customer_notes,
             'refundMethod' => $return->refund_method ?: 'Original Payment Method',
             'paymentMethod' => [
-                'type' => $paymentMethod['type'] ?? 'VISA',
-                'last4' => $paymentMethod['last4'] ?? '4242',
+                'type' => $paymentMethod['type'] ?? 'Card',
+                'last4' => $paymentMethod['last4'] ?? null,
                 'accountEmail' => $paymentMethod['accountEmail'] ?? null,
             ],
-            'processorReferenceId' => 'ch_' . substr(md5($return->id . 'proc'), 0, 16),
-            'originalPaymentTransactionId' => 'pi_' . substr(md5($return->id . 'orig'), 0, 16),
+            'processorReferenceId' => $realProcessorRef,
+            'originalPaymentTransactionId' => $realPaymentTxnId,
             'items' => $items,
             'customerNotes' => $return->customer_notes,
             'adminInternalNote' => $return->admin_note,
-            'customerNotificationMessage' => $return->status === 'approved' ? 'Refund request has been approved.' : 'Your request is under review.',
-            'attachments' => $return->evidence_urls ?: [],
+            'customerNotificationMessage' => $notificationMsg,
+            'attachments' => $attachments,
             'adjustments' => $return->adjustments ?: [
                 'restockingFee' => 0.00,
                 'restockingFeeTaxable' => false,
@@ -217,19 +302,19 @@ class AdminReturnController extends Controller
             'rmaNumber' => $return->rma_number ?: $return->return_number,
             'returnRequestId' => $return->return_number,
             'returnStatus' => $return->return_status ?: ucfirst($status),
-            'returnStatusDetail' => $return->return_status_detail ?: 'Items received and inspected.',
+            'returnStatusDetail' => $return->return_status_detail ?: '',
             'whoPaysShipping' => $return->who_pays_shipping === 'mecarvi' ? 'Mecarvi' : 'Customer',
             'returnMethodType' => $return->return_method ?: 'Ship to Mecarvi',
             'returnWindowDays' => $return->return_window_days ?: 7,
             'returnDeadline' => $return->return_window_deadline ? $return->return_window_deadline->format('M d, Y') : null,
-            'receivedDate' => $return->received_at ? $return->received_at->format('M d, Y • h:i A') : ($return->requested_at ? $return->requested_at->format('M d, Y • h:i A') : 'May 16, 2026 • 10:20 AM'),
-            'inspectionCondition' => $return->inspection_condition ?: 'Passed',
-            'inspectionNotes' => $return->inspection_notes ?: 'Item condition verified.',
+            'receivedDate' => $return->received_at ? $return->received_at->format('M d, Y • h:i A') : null,
+            'inspectionCondition' => $return->inspection_condition ?: null,
+            'inspectionNotes' => $return->inspection_notes ?: null,
             'declineReason' => $return->decline_reason ?: $return->cancellation_reason,
             'additionalInfo' => [
-                'refundReasonCategory' => 'Sizing/Fit',
+                'refundReasonCategory' => $return->claim_type ?: $return->reason ?: 'General',
                 'approvedBy' => $return->approved_by,
-                'refundProcessedBy' => $return->status === 'completed' ? 'Stripe Gateway' : null,
+                'refundProcessedBy' => in_array(strtolower((string) $return->status), ['completed', 'refunded'], true) ? ($order?->payment_method ?: $return->refund_method ?: 'Payment Gateway') : null,
                 'approvalDate' => $return->approved_at ? $return->approved_at->format('M d, Y') : null,
                 'refundProcessedOn' => $return->refunded_at ? $return->refunded_at->format('M d, Y') : null,
                 'customerNotifiedOn' => $return->approved_at ? $return->approved_at->format('M d, Y • h:i A') : null,
@@ -243,7 +328,7 @@ class AdminReturnController extends Controller
      */
     public function index(Request $request)
     {
-        $query = EcommerceReturn::with(['order.items.product', 'user'])->orderBy('id', 'desc');
+        $query = EcommerceReturn::with(['order.items.product', 'order.transactions', 'user'])->orderBy('id', 'desc');
 
         // Status Filter
         if ($request->filled('status') && strtolower($request->status) !== 'all' && strtolower($request->status) !== 'all status' && strtolower($request->status) !== 'all refunds') {
@@ -294,6 +379,27 @@ class AdminReturnController extends Controller
         }
         if ($request->filled('max_amount')) {
             $query->where('refund_amount', '<=', (float) $request->max_amount);
+        }
+
+        // Date range
+        if ($request->filled('start_date')) {
+            try {
+                $start = Carbon::parse($request->start_date)->startOfDay();
+                $query->whereRaw('COALESCE(requested_at, created_at) >= ?', [$start->toDateTimeString()]);
+            } catch (\Throwable $e) {}
+        }
+        if ($request->filled('end_date')) {
+            try {
+                $end = Carbon::parse($request->end_date)->endOfDay();
+                $query->whereRaw('COALESCE(requested_at, created_at) <= ?', [$end->toDateTimeString()]);
+            } catch (\Throwable $e) {}
+        }
+
+        // VIP customers only
+        if ($request->boolean('vip_only')) {
+            $query->whereHas('user', function ($uq) {
+                $uq->where('is_vip', true)->orWhere('loyalty_points', '>=', 100);
+            });
         }
 
         // Search Query
@@ -432,7 +538,7 @@ class AdminReturnController extends Controller
                 'adjustments' => $adjustments,
                 'estimated_refund_amount' => $estimatedRefund,
                 'approved_at' => now(),
-                'approved_by' => optional(auth()->user())->name ?: 'Krista Calliste',
+                'approved_by' => optional(auth()->user())->name ?: 'Admin',
                 'return_window_days' => 7,
                 'return_window_deadline' => now()->addDays(7),
             ];
@@ -452,7 +558,7 @@ class AdminReturnController extends Controller
         // Standard Refund Approval
         $approvedAmount = $request->filled('approved_amount')
             ? (float) $request->approved_amount
-            : (float) ($request->get('refund_amount', $return->refund_amount ?: $return->items_subtotal ?: 64.50));
+            : (float) ($request->get('refund_amount', $return->refund_amount ?: $return->items_subtotal ?: 0));
 
         $refundMethod = $request->get('refund_method', $return->refund_method ?: 'Original Payment Method');
         $adminNote = $request->get('admin_note', $return->admin_note);
@@ -463,7 +569,7 @@ class AdminReturnController extends Controller
         $estimatedRefundAmount = $request->filled('estimated_refund_amount')
             ? (float) $request->estimated_refund_amount
             : $approvedAmount;
-        $approvedBy = $request->get('approved_by', optional(auth()->user())->name ?: 'Krista Calliste');
+        $approvedBy = $request->get('approved_by', optional(auth()->user())->name ?: 'Admin');
 
         // Gift cards and vouchers never mix with the wallet: the share of this refund that was paid with a
         // gift card / voucher goes back to that gift card / voucher. Only the rest uses $refundMethod.
@@ -680,37 +786,37 @@ class AdminReturnController extends Controller
      */
     public function stats()
     {
-        $totalOrdersCount = EcommerceReturn::count() ?: 312;
-        
-        $lifetimeRefundTotal = (float) EcommerceReturn::whereIn(\DB::raw('LOWER(status)'), ['approved', 'completed', 'refunded'])->sum('refund_amount');
-        if ($lifetimeRefundTotal <= 0) {
-            $lifetimeRefundTotal = 68754.32;
-        }
+        $amountExpr = 'COALESCE(NULLIF(approved_amount, 0), refund_amount, 0)';
 
-        $pendingQuery = EcommerceReturn::whereIn(\DB::raw('LOWER(status)'), ['pending', 'under_review']);
-        $pendingCount = $pendingQuery->count() ?: 18;
-        $pendingAmount = (float) $pendingQuery->sum('refund_amount') ?: 7797.97;
+        $totalOrdersCount = EcommerceReturn::count();
+
+        $lifetimeRefundTotal = (float) EcommerceReturn::whereIn(\DB::raw('LOWER(status)'), ['approved', 'completed', 'refunded'])
+            ->sum(\DB::raw($amountExpr));
+
+        $pendingQuery = EcommerceReturn::whereRaw('LOWER(status) = ?', ['pending']);
+        $pendingCount = (clone $pendingQuery)->count();
+        $pendingAmount = (float) $pendingQuery->sum(\DB::raw($amountExpr));
 
         $approvedQuery = EcommerceReturn::whereRaw('LOWER(status) = ?', ['approved']);
-        $approvedCount = $approvedQuery->count() ?: 156;
-        $approvedAmount = (float) $approvedQuery->sum('refund_amount') ?: 53216.87;
+        $approvedCount = (clone $approvedQuery)->count();
+        $approvedAmount = (float) $approvedQuery->sum(\DB::raw($amountExpr));
 
         $declinedQuery = EcommerceReturn::whereIn(\DB::raw('LOWER(status)'), ['declined', 'rejected']);
-        $declinedCount = $declinedQuery->count() ?: 28;
-        $declinedAmount = (float) $declinedQuery->sum('refund_amount') ?: 7714.00;
+        $declinedCount = (clone $declinedQuery)->count();
+        $declinedAmount = (float) $declinedQuery->sum(\DB::raw($amountExpr));
 
-        $processingCount = EcommerceReturn::whereIn(\DB::raw('LOWER(status)'), ['processing', 'more_details_requested'])->count() ?: 46;
-        $completedCount = EcommerceReturn::whereIn(\DB::raw('LOWER(status)'), ['completed', 'refunded'])->count() ?: 128;
+        $processingCount = EcommerceReturn::whereIn(\DB::raw('LOWER(status)'), ['processing', 'under_review', 'more_details_requested'])->count();
+        $completedCount = EcommerceReturn::whereIn(\DB::raw('LOWER(status)'), ['completed', 'refunded'])->count();
 
         return response()->json([
             'totalOrdersCount' => $totalOrdersCount,
-            'lifetimeRefundTotal' => $lifetimeRefundTotal,
+            'lifetimeRefundTotal' => round($lifetimeRefundTotal, 2),
             'pendingOrdersCount' => $pendingCount,
-            'pendingRefundAmount' => $pendingAmount,
+            'pendingRefundAmount' => round($pendingAmount, 2),
             'approvedOrdersCount' => $approvedCount,
-            'approvedRefundAmount' => $approvedAmount,
+            'approvedRefundAmount' => round($approvedAmount, 2),
             'declinedOrdersCount' => $declinedCount,
-            'declinedRefundAmount' => $declinedAmount,
+            'declinedRefundAmount' => round($declinedAmount, 2),
             'processingCount' => $processingCount,
             'completedCount' => $completedCount,
         ]);
