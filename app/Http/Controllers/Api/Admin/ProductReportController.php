@@ -172,7 +172,30 @@ class ProductReportController extends Controller
 
         $report = $this->findReport($id);
 
-        $feedback = [
+        $existingFeedback = $report->admin_feedback;
+        if (is_string($existingFeedback)) {
+            $existingFeedback = json_decode($existingFeedback, true);
+        }
+        $existingHistory = [];
+        if (is_array($existingFeedback)) {
+            if (!empty($existingFeedback['history']) && is_array($existingFeedback['history'])) {
+                $existingHistory = $existingFeedback['history'];
+            } elseif (!empty($existingFeedback['message'])) {
+                $existingHistory = [[
+                    'id' => 'admin_' . md5(($existingFeedback['date'] ?? '') . ($existingFeedback['message'] ?? '')),
+                    'author' => $existingFeedback['author'] ?? 'Quality Assurance Team',
+                    'role' => 'admin',
+                    'admin_name' => $existingFeedback['admin_name'] ?? null,
+                    'date' => $existingFeedback['date'] ?? now()->format('M d, Y h:i A'),
+                    'message' => $existingFeedback['message'],
+                    'resolution' => $existingFeedback['resolution'] ?? null,
+                    'estimated_resolution_date' => $existingFeedback['estimated_resolution_date'] ?? null,
+                ]];
+            }
+        }
+
+        $newEntry = [
+            'id' => 'admin_' . uniqid(),
             'author' => 'Quality Assurance Team',
             'role' => 'admin',
             'admin_name' => ModerationLogger::adminName($request),
@@ -181,6 +204,9 @@ class ProductReportController extends Controller
             'resolution' => $request->input('resolution', 'Under investigation'),
             'estimated_resolution_date' => $request->input('estimated_resolution_date', now()->addDays(3)->format('M d, Y')),
         ];
+        $existingHistory[] = $newEntry;
+
+        $feedback = array_merge($newEntry, ['history' => $existingHistory]);
 
         $report->admin_feedback = $feedback;
         $report->save();
@@ -298,6 +324,9 @@ class ProductReportController extends Controller
             'description' => ['nullable', 'string', 'max:2000'],
             'phone' => ['nullable', 'string', 'max:50'],
             'order_number' => ['nullable', 'string', 'max:100'],
+            'date_received' => ['nullable', 'string', 'max:50'],
+            'purchase_location' => ['nullable', 'string', 'max:100'],
+            'quantity' => ['nullable', 'integer', 'min:1'],
             'photos' => ['nullable', 'array', 'max:5'],
             'photos.*' => ['nullable', 'image', 'mimes:jpeg,png,jpg,webp,gif', 'max:10240'],
         ]);
@@ -357,6 +386,25 @@ class ProductReportController extends Controller
         $comment = trim((string) ($validated['comment'] ?? $validated['description'] ?? ''));
         $now = now()->format('M d, Y h:i A');
 
+        $orderItem = $order->items()->where(function ($q) use ($product) {
+            $q->where('product_id', $product->id);
+            if (! empty($product->sku)) {
+                $q->orWhere('product_sku', $product->sku);
+            }
+        })->first();
+
+        $purchaseDate = optional($order->created_at)->format('M d, Y');
+        if (! empty($validated['date_received'])) {
+            try {
+                $purchaseDate = \Illuminate\Support\Carbon::parse($validated['date_received'])->format('M d, Y');
+            } catch (\Throwable $e) {
+                $purchaseDate = trim((string) $validated['date_received']);
+            }
+        }
+
+        $purchaseLocation = trim((string) ($validated['purchase_location'] ?? ''));
+        $quantity = (int) ($validated['quantity'] ?? ($orderItem?->quantity ?? 1));
+
         $report = ProductReport::create([
             'report_code' => 'PENDING',
             'product_id' => $product->id,
@@ -367,9 +415,9 @@ class ProductReportController extends Controller
             'customer_email' => $user->email,
             'customer_phone' => $validated['phone'] ?? ($user->phone ?? null),
             'order_number' => $order->order_number,
-            'purchase_date' => optional($order->created_at)->format('M d, Y'),
-            'purchase_location' => 'Online Store',
-            'quantity' => 1,
+            'purchase_date' => $purchaseDate,
+            'purchase_location' => $purchaseLocation !== '' ? $purchaseLocation : 'Online Store',
+            'quantity' => max(1, $quantity),
             'issue' => $reasonLabel,
             'issue_type' => $reasonKey,
             'reason' => $reasonKey,
@@ -505,6 +553,7 @@ class ProductReportController extends Controller
 
             // CamelCase mappings for Admin Panel page
             'reportId' => $reportCode,
+            'issueType' => $report->reason ? (ProductReport::REASONS[$report->reason] ?? $report->issue_type ?? $report->issue ?? 'Product Quality') : ($report->issue_type ?? $report->issue ?? 'Product Quality'),
             'customerName' => $customerName,
             'customerEmail' => $customerEmail,
             'customerPhone' => $customerPhone,
@@ -521,17 +570,43 @@ class ProductReportController extends Controller
             'productImages' => $resolvedImages,
             'dateReported' => $createdDateFormatted,
             'timeReported' => $createdTimeFormatted,
-            'replies' => array_map(function($r) {
-                return [
-                    'id' => $r['id'] ?? 'r_' . uniqid(),
-                    'author' => $r['user_name'] ?? $r['author'] ?? 'Customer',
-                    'role' => (isset($r['author']) && str_contains(strtolower($r['author']), 'admin')) ? 'admin' : 'customer',
-                    'timestamp' => $r['date'] ?? now()->format('M d, Y h:i A'),
-                    'avatar' => strtoupper(substr($r['user_name'] ?? 'C', 0, 1)),
-                    'avatarBg' => 'bg-slate-700',
-                    'message' => $r['message'] ?? '',
-                ];
-            }, $customerReplies),
+            'replies' => array_merge(
+                (function () use ($adminFeedback) {
+                    $adminItems = [];
+                    if (is_array($adminFeedback)) {
+                        if (!empty($adminFeedback['history']) && is_array($adminFeedback['history'])) {
+                            $adminItems = $adminFeedback['history'];
+                        } elseif (!empty($adminFeedback['message'])) {
+                            $adminItems = [$adminFeedback];
+                        }
+                    }
+                    return array_map(function ($a) {
+                        $author = $a['author'] ?? $a['admin_name'] ?? 'Quality Assurance Team';
+                        return [
+                            'id' => $a['id'] ?? 'admin_' . md5(($a['date'] ?? '') . ($a['message'] ?? '')),
+                            'author' => $author,
+                            'role' => 'admin',
+                            'timestamp' => $a['date'] ?? now()->format('M d, Y h:i A'),
+                            'avatar' => 'QA',
+                            'avatarBg' => 'bg-[#2563eb]',
+                            'message' => $a['message'] ?? '',
+                            'resolution' => $a['resolution'] ?? null,
+                            'estimatedDate' => $a['estimated_resolution_date'] ?? null,
+                        ];
+                    }, $adminItems);
+                })(),
+                array_map(function($r) {
+                    return [
+                        'id' => $r['id'] ?? 'r_' . uniqid(),
+                        'author' => $r['user_name'] ?? $r['author'] ?? 'Customer',
+                        'role' => (isset($r['author']) && str_contains(strtolower($r['author']), 'admin')) ? 'admin' : 'customer',
+                        'timestamp' => $r['date'] ?? now()->format('M d, Y h:i A'),
+                        'avatar' => strtoupper(substr($r['user_name'] ?? 'C', 0, 1)),
+                        'avatarBg' => 'bg-slate-700',
+                        'message' => $r['message'] ?? '',
+                    ];
+                }, $customerReplies)
+            ),
             'history' => array_map(function($h) {
                 return [
                     'title' => $h['step'] ?? 'Step',

@@ -1143,7 +1143,8 @@ Route::prefix('v1')->group(function () {
         Route::get('/admin/orders', [AdminOrderController::class, 'index']);
         Route::get('/admin/orders/stats', [AdminOrderController::class, 'stats']);
         Route::get('/admin/orders/{id}', [AdminOrderController::class, 'show']);
-        Route::patch('/admin/orders/{id}/status', [AdminOrderController::class, 'updateStatus']);
+        Route::match(['put', 'patch'], '/admin/orders/{id}/status', [AdminOrderController::class, 'updateStatus']);
+        Route::post('/admin/orders/{id}/notes', [AdminOrderController::class, 'addNote']);
         Route::delete('/admin/orders/{id}', [AdminOrderController::class, 'destroy']);
 
         // Order Proofs

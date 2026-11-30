@@ -133,7 +133,7 @@ class AdminOrderController extends Controller
             if (! $order) {
                 return response()->json(['success' => false, 'message' => 'Order not found.'], 404);
             }
-            $order->load(['user', 'items.product', 'proofs', 'verifications', 'statusEvents']);
+            $order->load(['user', 'items.product', 'proofs.comments', 'verifications', 'statusEvents.user', 'transactions']);
             return response()->json(['success' => true, 'data' => ['order' => $this->orderPayload($order)]]);
         } catch (\Exception $e) {
             return response()->json(['success' => false, 'message' => 'Order not found.'], 404);
@@ -318,6 +318,62 @@ class AdminOrderController extends Controller
     }
 
     /**
+     * Add an admin note to the order
+     */
+    public function addNote(Request $request, $id)
+    {
+        try {
+            $request->validate([
+                'note' => 'required|string|max:2000',
+            ]);
+
+            $order = $this->resolveOrder($id);
+            if (! $order) {
+                return response()->json(['success' => false, 'message' => 'Order not found.'], 404);
+            }
+
+            $meta = is_array($order->metadata) ? $order->metadata : [];
+            $adminNotes = is_array($meta['admin_notes'] ?? null) ? $meta['admin_notes'] : [];
+
+            $user = $request->user();
+            $noteEntry = [
+                'id' => uniqid('note_'),
+                'text' => trim((string) $request->note),
+                'author' => $user?->name ?? 'Admin',
+                'author_role' => $user?->role ? ucwords(str_replace('_', ' ', (string) $user->role)) : 'Admin',
+                'created_at' => now()->toIso8601String(),
+            ];
+
+            array_unshift($adminNotes, $noteEntry);
+            $meta['admin_notes'] = $adminNotes;
+
+            $order->update([
+                'metadata' => $meta,
+                'notes' => $order->notes ?: trim((string) $request->note),
+            ]);
+
+            $order->statusEvents()->create([
+                'user_id' => $user?->id,
+                'status' => $order->status,
+                'label' => 'Admin note added',
+                'note' => trim((string) $request->note),
+            ]);
+
+            return response()->json([
+                'success' => true,
+                'message' => 'Note added.',
+                'data' => ['order' => $this->orderPayload($order->fresh(['user', 'items.product', 'proofs.comments', 'verifications', 'statusEvents.user', 'transactions']))],
+            ]);
+        } catch (\Exception $e) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to add note.',
+                'error' => config('app.debug') ? $e->getMessage() : null,
+            ], 500);
+        }
+    }
+
+    /**
      * Delete order
      */
     public function destroy($id)
@@ -368,8 +424,9 @@ class AdminOrderController extends Controller
 
     private function orderPayload(EcommerceOrder $order): array
     {
-        $order->loadMissing(['user', 'items.product', 'proofs', 'verifications', 'statusEvents', 'transactions']);
+        $order->loadMissing(['user', 'items.product', 'proofs.comments', 'verifications', 'statusEvents.user', 'transactions']);
         $subtotal = (float) ($order->subtotal ?: $order->items->sum('total_price'));
+        $meta = is_array($order->metadata) ? $order->metadata : [];
 
         $items = $order->items->map(function ($item) {
             $prod = $item->product;
@@ -440,11 +497,34 @@ class AdminOrderController extends Controller
         $customerEmail = $order->customer_email ?: ($order->user?->email ?: 'customer@example.com');
         $customerPhone = $order->customer_phone ?: ($order->user?->phone ?: '');
 
+        $discountAmount = (float) ($order->discount_amount ?? 0);
+        $taxAmount = (float) ($order->tax_amount ?? 0);
+        $extraProtectionAmount = (float) ($meta['extra_protection_amount'] ?? ($order->transactions->firstWhere('type', 'extra_protection')?->amount ?? 0));
+        $packageInsuranceAmount = (float) ($meta['package_insurance_amount'] ?? $meta['insurance_amount'] ?? ($order->transactions->firstWhere('type', 'insurance')?->amount ?? 0));
+        $taxableBase = max(0.01, $subtotal - $discountAmount);
+        $taxRate = isset($meta['tax_rate'])
+            ? (float) $meta['tax_rate']
+            : ($subtotal > 0 && $taxAmount > 0 ? round(($taxAmount / $taxableBase) * 100, 4) : 0);
+
+        $firstTxn = $order->transactions->first();
+        $transactionId = $meta['transaction_id']
+            ?? $order->payment_intent_id
+            ?? ($firstTxn && is_array($firstTxn->meta) ? ($firstTxn->meta['transaction_id'] ?? null) : null)
+            ?? ($firstTxn ? 'TXN-' . str_pad((string) $firstTxn->id, 9, '0', STR_PAD_LEFT) : null);
+
+        $accountNumber = $order->user?->account_number
+            ?? ($order->user_id ? 'CUS-' . str_pad((string) $order->user_id, 5, '0', STR_PAD_LEFT) : 'GUEST');
+        $accountType = $order->user?->account_type
+            ?? ($order->user?->role ? ucwords(str_replace('_', ' ', (string) $order->user->role)) : 'Customer');
+
         return [
             'id' => $order->id,
             'order_number' => $order->order_number,
+            'order_type' => $meta['order_type'] ?? ($order->is_replacement ? 'Replacement Order' : 'Standard Order'),
             'user_id' => $order->user_id,
             'user' => $order->user,
+            'account_number' => $accountNumber,
+            'account_type' => $accountType,
             'customer_name' => $customerName,
             'customer_email' => $customerEmail,
             'customer_phone' => $customerPhone,
@@ -454,6 +534,7 @@ class AdminOrderController extends Controller
             'payment_status' => $order->payment_status ?: 'paid',
             'payment_method' => $order->payment_method ?: 'VISA',
             'card_last4' => $cardLast4,
+            'transaction_id' => $transactionId,
             'shipping_method' => $order->shipping_method ?: 'Standard Delivery',
             'fulfillment_method' => $order->shipping_method ?: 'Standard Delivery',
             'fulfillment_time' => (str_contains(strtolower((string) $order->shipping_method), 'express') ? '1-2 days' : (str_contains(strtolower((string) $order->shipping_method), 'next') ? '1 day' : '2-5 days')),
@@ -461,11 +542,14 @@ class AdminOrderController extends Controller
             'subtotal' => round($subtotal, 2),
             'shipping_amount' => (float) ($order->shipping_amount ?? 0),
             'shipping_cost' => (float) ($order->shipping_amount ?? 0),
-            'turnaround_amount' => is_array($order->metadata) && isset($order->metadata['turnaround_amount']) ? (float) $order->metadata['turnaround_amount'] : 0,
-            'discount_amount' => (float) ($order->discount_amount ?? 0),
-            'tax_amount' => (float) ($order->tax_amount ?? 0),
+            'turnaround_amount' => isset($meta['turnaround_amount']) ? (float) $meta['turnaround_amount'] : 0,
+            'discount_amount' => $discountAmount,
+            'tax_amount' => $taxAmount,
+            'tax_rate' => $taxRate,
             'tip_amount' => (float) ($order->tip_amount ?? 0),
             'donation_amount' => (float) ($order->donation_amount ?? 0),
+            'extra_protection_amount' => $extraProtectionAmount,
+            'package_insurance_amount' => $packageInsuranceAmount,
             'selected_charity' => $order->selected_charity ?? null,
             'total_amount' => (float) $order->total_amount,
             'transactions' => $order->transactions ? $order->transactions->map(fn ($t) => [
@@ -488,19 +572,20 @@ class AdminOrderController extends Controller
             'shipped_at' => optional($order->shipped_at)->toIso8601String(),
             'delivered_at' => optional($order->delivered_at)->toIso8601String(),
             'notes' => $order->notes,
+            'admin_notes' => is_array($meta['admin_notes'] ?? null) ? $meta['admin_notes'] : [],
             'metadata' => $order->metadata,
-            'packaging_option' => is_array($order->metadata) && isset($order->metadata['packaging_option']) ? $order->metadata['packaging_option'] : 'Standard Packaging',
-            'packaging_mode' => is_array($order->metadata) && isset($order->metadata['packaging_mode']) ? $order->metadata['packaging_mode'] : 'together',
-            'packaging_style' => is_array($order->metadata) && isset($order->metadata['packaging_style']) ? $order->metadata['packaging_style'] : 'standard',
-            'packaging_amount' => is_array($order->metadata) && isset($order->metadata['packaging_amount']) ? (float) $order->metadata['packaging_amount'] : 0,
-            'add_thank_you_card' => is_array($order->metadata) && !empty($order->metadata['add_thank_you_card']),
-            'add_extra_protection' => is_array($order->metadata) && !empty($order->metadata['add_extra_protection']),
-            'add_package_insurance' => is_array($order->metadata) && !empty($order->metadata['add_package_insurance']),
-            'gift_details' => is_array($order->metadata) && isset($order->metadata['gift_details']) ? $order->metadata['gift_details'] : null,
-            'recipient_name' => is_array($order->metadata) ? ($order->metadata['recipient_name'] ?? ($order->metadata['gift_details']['recipient_name'] ?? null)) : null,
-            'gift_message' => is_array($order->metadata) ? ($order->metadata['gift_message'] ?? ($order->metadata['gift_details']['special_message'] ?? ($order->metadata['gift_details']['message'] ?? null))) : null,
-            'card_orientation' => is_array($order->metadata) ? ($order->metadata['card_orientation'] ?? ($order->metadata['gift_details']['card_orientation'] ?? 'horizontal')) : 'horizontal',
-            'additional_instructions' => is_array($order->metadata) ? ($order->metadata['additional_instructions'] ?? ($order->metadata['gift_details']['additional_instructions'] ?? null)) : null,
+            'packaging_option' => isset($meta['packaging_option']) ? $meta['packaging_option'] : 'Standard Packaging',
+            'packaging_mode' => isset($meta['packaging_mode']) ? $meta['packaging_mode'] : 'together',
+            'packaging_style' => isset($meta['packaging_style']) ? $meta['packaging_style'] : 'standard',
+            'packaging_amount' => isset($meta['packaging_amount']) ? (float) $meta['packaging_amount'] : 0,
+            'add_thank_you_card' => !empty($meta['add_thank_you_card']),
+            'add_extra_protection' => !empty($meta['add_extra_protection']),
+            'add_package_insurance' => !empty($meta['add_package_insurance']),
+            'gift_details' => isset($meta['gift_details']) ? $meta['gift_details'] : null,
+            'recipient_name' => $meta['recipient_name'] ?? ($meta['gift_details']['recipient_name'] ?? null),
+            'gift_message' => $meta['gift_message'] ?? ($meta['gift_details']['special_message'] ?? ($meta['gift_details']['message'] ?? null)),
+            'card_orientation' => $meta['card_orientation'] ?? ($meta['gift_details']['card_orientation'] ?? 'horizontal'),
+            'additional_instructions' => $meta['additional_instructions'] ?? ($meta['gift_details']['additional_instructions'] ?? null),
             'order_date' => optional($order->order_date ?: $order->created_at)->toIso8601String(),
             'created_at' => optional($order->created_at)->toIso8601String(),
             'updated_at' => optional($order->updated_at)->toIso8601String(),
@@ -508,9 +593,36 @@ class AdminOrderController extends Controller
             'item_count' => (int) ($items->sum('quantity') ?: 1),
             'products_preview' => $items->take(3)->values(),
             'more_products_count' => max(0, $items->count() - 3),
-            'proofs' => $order->proofs,
+            'proofs' => $order->proofs ? $order->proofs->map(fn ($p) => [
+                'id' => $p->id,
+                'order_id' => $p->order_id,
+                'proof_type' => $p->proof_type,
+                'title' => $p->title,
+                'file_path' => $p->file_path,
+                'preview_file_path' => $p->preview_file_path,
+                'file_url' => $p->file_url,
+                'preview_url' => $p->preview_url,
+                'status' => $p->status,
+                'approved_at' => optional($p->approved_at)->toIso8601String(),
+                'rejected_at' => optional($p->rejected_at)->toIso8601String(),
+                'reviewed_at' => optional($p->reviewed_at)->toIso8601String(),
+                'rejection_reason' => $p->rejection_reason,
+                'metadata' => $p->metadata,
+                'comments' => $p->comments,
+                'created_at' => optional($p->created_at)->toIso8601String(),
+                'updated_at' => optional($p->updated_at)->toIso8601String(),
+            ])->values() : [],
             'verifications' => $order->verifications,
-            'status_events' => $order->statusEvents,
+            'status_events' => $order->statusEvents ? $order->statusEvents->map(fn ($ev) => [
+                'id' => $ev->id,
+                'order_id' => $ev->order_id,
+                'user_id' => $ev->user_id,
+                'user_name' => $ev->user?->name ?? null,
+                'status' => $ev->status,
+                'label' => $ev->label,
+                'note' => $ev->note,
+                'created_at' => optional($ev->created_at)->toIso8601String(),
+            ])->values() : [],
         ];
     }
 }

@@ -15,7 +15,7 @@ class OrderVerificationController extends Controller
      */
     public function index(Request $request)
     {
-        $query = EcommerceOrderVerification::with(['order', 'user']);
+        $query = EcommerceOrderVerification::with(['order.items.product', 'user']);
 
         if ($request->filled('status')) {
             $status = $request->get('status');
@@ -97,7 +97,7 @@ class OrderVerificationController extends Controller
      */
     public function show($id)
     {
-        $verification = $this->findVerification($id, ['order', 'user']);
+        $verification = $this->findVerification($id, ['order.items.product', 'user']);
 
         return response()->json([
             'success' => true,
@@ -115,6 +115,8 @@ class OrderVerificationController extends Controller
             'risk_level' => 'nullable|string|in:high,medium,low',
             'reason_text' => 'nullable|string',
             'required_documents' => 'nullable|array',
+            'allow_partial' => 'nullable|boolean',
+            'allowPartial' => 'nullable|boolean',
             'deadline_days' => 'nullable|integer',
         ]);
 
@@ -122,9 +124,12 @@ class OrderVerificationController extends Controller
         $days = (int) $request->get('deadline_days', 3);
         $deadline = Carbon::now()->addDays($days);
 
-        $order = EcommerceOrder::with('items')->where('order_number', $orderNumber)
-            ->orWhere('id', $orderNumber)
-            ->first();
+        $order = EcommerceOrder::with('items.product')->where(function($q) use ($orderNumber) {
+            $q->where('order_number', (string) $orderNumber);
+            if (is_numeric($orderNumber)) {
+                $q->orWhere('id', (int) $orderNumber);
+            }
+        })->first();
 
         $firstItem = $order ? $order->items->first() : null;
         $reqDocs = $request->get('required_documents');
@@ -143,25 +148,40 @@ class OrderVerificationController extends Controller
             ];
         }, $reqDocs, array_keys($reqDocs));
 
+        $productSpecs = 'Standard Customization';
+        if ($firstItem && is_array($firstItem->product_options) && !empty($firstItem->product_options)) {
+            $flatOpts = array_filter(array_map(function($v) {
+                return is_scalar($v) ? (string) $v : '';
+            }, array_values($firstItem->product_options)));
+            if (!empty($flatOpts)) {
+                $productSpecs = implode(' • ', $flatOpts);
+            }
+        }
+
         $verification = EcommerceOrderVerification::updateOrCreate(
             ['order_number' => $order ? $order->order_number : $orderNumber],
             [
                 'order_id' => $order ? $order->id : null,
-                'user_id' => $order ? $order->user_id : $request->get('user_id', 24),
+                'user_id' => $order ? $order->user_id : ($request->input('user_id') ?: auth()->id()),
                 'site_slug' => $request->get('site_slug', 'embroidery'),
                 'risk_level' => $request->get('risk_level', 'medium'),
-                'flag_reason' => $request->get('flag_reason', 'Admin requested identity verification.'),
+                'flag_reason' => $request->get('flag_reason') ?: 'Admin requested identity verification.',
                 'reason_title' => 'Why do I need to verify my order?',
-                'reason_text' => $request->get('reason_text', 'Please submit requested documents to continue order processing.'),
+                'reason_text' => $request->get('reason_text') ?: 'Please submit requested documents to continue order processing.',
                 'status' => 'action_required',
                 'deadline_at' => $deadline,
-                'total_amount' => $order ? $order->total_amount : $request->get('total_amount', 145.00),
-                'payment_method' => $order ? $order->payment_method : $request->get('payment_method', 'Mastercard ending 7890'),
-                'product_name' => $firstItem ? $firstItem->product_name : $request->get('product_name', 'Custom Order'),
-                'product_specs' => $firstItem && !empty($firstItem->product_options) ? implode(' • ', array_values($firstItem->product_options)) : 'Standard Customization',
+                'total_amount' => $order ? $order->total_amount : ($request->input('total_amount') ?? 0),
+                'payment_method' => $order ? ($order->payment_method ?: 'Card') : ($request->input('payment_method') ?: 'Card'),
+                'product_name' => $firstItem ? $firstItem->product_name : ($request->input('product_name') ?: 'Custom Order'),
+                'product_specs' => $productSpecs,
                 'item_count' => $order ? $order->items->sum('quantity') : 1,
-                'product_image' => $request->get('product_image', '/assets/images/order-verification/stickers.jpg'),
+                'product_image' => ($firstItem && $firstItem->product && $firstItem->product->image_url)
+                    ? $firstItem->product->image_url
+                    : $request->input('product_image'),
                 'required_documents' => array_values($reqDocs),
+                'allow_partial' => $request->has('allow_partial')
+                    ? (bool) $request->input('allow_partial')
+                    : ($request->has('allowPartial') ? (bool) $request->input('allowPartial') : true),
                 'submitted_documents' => $initialSubmittedDocs,
                 'timeline' => [
                     ['title' => 'Verification Request Sent', 'date' => Carbon::now()->format('M d, Y • h:i A'), 'completed' => true],
@@ -398,7 +418,9 @@ class OrderVerificationController extends Controller
         ]);
 
         $notes = $verification->internal_notes ?? [];
-        $notes[] = 'Admin Note (' . Carbon::now()->format('M d, Y h:i A') . '): ' . $request->input('note');
+        $adminName = $request->user()?->name;
+        $prefix = $adminName ? "Admin Note - {$adminName}" : 'Admin Note';
+        $notes[] = $prefix . ' (' . Carbon::now()->format('M d, Y h:i A') . '): ' . $request->input('note');
 
         $verification->update([
             'internal_notes' => $notes,
@@ -407,7 +429,7 @@ class OrderVerificationController extends Controller
         return response()->json([
             'success' => true,
             'message' => 'Internal note added.',
-            'data' => $verification
+            'data' => $verification->fresh()
         ]);
     }
 

@@ -157,8 +157,6 @@ Route::prefix('ecommerce')->group(function () {
     // Order tracking & show are optional-auth so guests can look up their orders
     Route::get('/orders/stats', [\App\Http\Controllers\Api\Ecommerce\EcommerceOrderController::class, 'stats'])
         ->middleware('central.auth:optional');
-    Route::get('/orders/track', [\App\Http\Controllers\Api\Ecommerce\EcommerceOrderController::class, 'track'])
-        ->middleware('central.auth:optional');
     Route::get('/orders/{order}', [\App\Http\Controllers\Api\Ecommerce\EcommerceOrderController::class, 'show'])
         ->middleware('central.auth:optional');
 
@@ -222,7 +220,6 @@ Route::prefix('ecommerce')->group(function () {
         Route::match(['get', 'post'], '/payment/paypal/cancel', [\App\Http\Controllers\Api\Ecommerce\PaymentController::class, 'paypalCancel']);
         
         Route::get('/orders/stats', [\App\Http\Controllers\Api\Ecommerce\EcommerceOrderController::class, 'stats']);
-        Route::get('/orders/track', [\App\Http\Controllers\Api\Ecommerce\EcommerceOrderController::class, 'track']);
         Route::post('/orders/{order}/cancel', [\App\Http\Controllers\Api\Ecommerce\EcommerceOrderController::class, 'cancel']);
         Route::post('/orders/{order}/tip', [\App\Http\Controllers\Api\Ecommerce\EcommerceOrderController::class, 'tip'])
             ->middleware('pin.verified:checkout_payment');

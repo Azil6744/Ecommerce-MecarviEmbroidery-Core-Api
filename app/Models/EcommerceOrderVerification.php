@@ -26,6 +26,7 @@ class EcommerceOrderVerification extends Model
         'verified_at',
         'declined_at',
         'required_documents',
+        'allow_partial',
         'submitted_documents',
         'timeline',
         'internal_notes',
@@ -40,6 +41,7 @@ class EcommerceOrderVerification extends Model
 
     protected $casts = [
         'required_documents' => 'array',
+        'allow_partial' => 'boolean',
         'submitted_documents' => 'array',
         'timeline' => 'array',
         'internal_notes' => 'array',

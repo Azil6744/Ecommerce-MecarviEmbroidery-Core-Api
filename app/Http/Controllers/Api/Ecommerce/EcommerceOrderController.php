@@ -190,47 +190,6 @@ class EcommerceOrderController extends Controller
         return response()->json(['success' => true, 'data' => $this->orderPayload($item)]);
     }
 
-    public function track(Request $request)
-    {
-        $validated = $request->validate([
-            'order_number' => ['nullable', 'string', 'max:255', 'required_without:email'],
-            'email' => ['nullable', 'email', 'max:255', 'required_without:order_number'],
-        ]);
-
-        $query = EcommerceOrder::with(['items.product', 'proofs', 'verifications', 'statusEvents', 'returns']);
-
-        if (! empty($validated['order_number'])) {
-            $raw = trim($validated['order_number']);
-            $orderNumber = ltrim($raw, '#');
-            $query->where(function ($q) use ($raw, $orderNumber) {
-                $q->where('order_number', $raw)
-                  ->orWhere('order_number', $orderNumber)
-                  ->orWhere('order_number', '#' . $orderNumber)
-                  ->orWhereRaw('LOWER(order_number) = ?', [strtolower($orderNumber)])
-                  ->orWhereRaw('LOWER(order_number) = ?', ['#' . strtolower($orderNumber)]);
-                if (is_numeric($orderNumber)) {
-                    $q->orWhere('id', (int) $orderNumber);
-                }
-            });
-        }
-
-        if (! empty($validated['email'])) {
-            $email = strtolower(trim($validated['email']));
-            $query->whereRaw('LOWER(customer_email) = ?', [$email]);
-        }
-
-        $order = $query->latest()->first();
-
-        if (! $order) {
-            return response()->json([
-                'success' => false,
-                'message' => 'No order found matching the provided order number or email.',
-            ], 404);
-        }
-
-        return response()->json(['success' => true, 'data' => $this->orderPayload($order)]);
-    }
-
     public function update(Request $request, $id)
     {
         $item = $this->resolveOrderForUser($request, $id);

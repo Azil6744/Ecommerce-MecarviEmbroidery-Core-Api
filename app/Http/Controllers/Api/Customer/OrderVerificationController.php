@@ -34,7 +34,7 @@ class OrderVerificationController extends Controller
         }
 
         $query = EcommerceOrderVerification::query()
-            ->with(['order.items'])
+            ->with(['order.items.product'])
             ->where(function($q) use ($user) {
                 $q->where('user_id', $user->id)
                   ->orWhereHas('order', function($oq) use ($user) {
@@ -72,7 +72,7 @@ class OrderVerificationController extends Controller
             ->get();
 
         $totalRequests = $userVerifications->count();
-        $pendingCount = $userVerifications->whereIn('status', ['pending', 'pending_documents', 'reviewing'])->count();
+        $pendingCount = $userVerifications->whereIn('status', ['pending', 'pending_documents', 'reviewing', 'submitted', 'under_review'])->count();
         $completedCount = $userVerifications->whereIn('status', ['verified', 'completed', 'cleared'])->count();
         $actionRequiredCount = $userVerifications->where('status', 'action_required')->count();
         $declinedCount = $userVerifications->where('status', 'declined')->count();
@@ -95,7 +95,7 @@ class OrderVerificationController extends Controller
      */
     protected function findVerificationForUser($id, $user)
     {
-        return EcommerceOrderVerification::with(['order.items'])
+        return EcommerceOrderVerification::with(['order.items.product'])
             ->where(function($q) use ($id) {
                 $q->where('order_number', (string) $id);
                 if (is_numeric($id)) {
@@ -155,8 +155,20 @@ class OrderVerificationController extends Controller
         ]);
 
         $submittedDocs = $verification->submitted_documents ?? [];
+        if (empty($submittedDocs) && !empty($verification->required_documents)) {
+            foreach ($verification->required_documents as $rIdx => $reqDocName) {
+                $reqLower = strtolower($reqDocName);
+                $submittedDocs[] = [
+                    'id' => 'req_' . ($rIdx + 1),
+                    'name' => $reqDocName,
+                    'type' => str_contains($reqLower, 'card') ? 'card' : (str_contains($reqLower, 'id') ? 'id' : 'document'),
+                    'status' => 'pending',
+                ];
+            }
+        }
         $uploadedUrls = [];
         $fileTypes = $request->input('file_types', []);
+        $fileLabels = $request->input('file_labels', []);
 
         if ($request->hasFile('files')) {
             foreach ($request->file('files') as $idx => $file) {
@@ -164,23 +176,31 @@ class OrderVerificationController extends Controller
                 $category = isset($fileTypes[$idx]) && !empty($fileTypes[$idx])
                     ? $fileTypes[$idx]
                     : $request->input('document_type', $file->getClientOriginalName());
-                
-                $docName = $category . ' (' . $file->getClientOriginalName() . ')';
+                $sideLabel = isset($fileLabels[$idx]) && !empty($fileLabels[$idx])
+                    ? trim((string) $fileLabels[$idx])
+                    : '';
+
+                $docName = $category . ($sideLabel !== '' ? ' [' . $sideLabel . ']' : '') . ' (' . $file->getClientOriginalName() . ')';
                 $type = strtolower(str_contains($category, 'Card') ? 'card' : (str_contains($category, 'ID') ? 'id' : 'document'));
 
                 $newDoc = [
                     'id' => 'doc_' . uniqid(),
                     'name' => $docName,
                     'category' => $category,
+                    'label' => $sideLabel ?: null,
                     'type' => $type,
                     'file_url' => Storage::disk('public')->url($path),
                     'status' => 'submitted',
                     'submitted_at' => Carbon::now()->format('M d, Y • h:i A')
                 ];
 
-                // Match existing placeholder by category
+                // Match existing pending/rejected placeholder by category without overwriting already-submitted files
                 $matchedIndex = -1;
                 foreach ($submittedDocs as $sIdx => $sDoc) {
+                    $sStatus = $sDoc['status'] ?? '';
+                    if (!in_array($sStatus, ['pending', 'rejected'], true)) {
+                        continue;
+                    }
                     $sName = $sDoc['name'] ?? '';
                     if (stripos($sName, $category) !== false || stripos($category, $sName) !== false) {
                         $matchedIndex = $sIdx;
@@ -225,12 +245,19 @@ class OrderVerificationController extends Controller
 
         // Check if all required documents now have at least one submitted file
         $requiredDocs = $verification->required_documents ?? [];
-        $allSubmitted = true;
+        $missingDocs = [];
+
+        foreach ($submittedDocs as $sd) {
+            if (in_array($sd['status'] ?? '', ['pending', 'rejected'], true)) {
+                $missingDocs[] = $sd['name'] ?? 'Required Document';
+            }
+        }
+
         if (!empty($requiredDocs)) {
             foreach ($requiredDocs as $req) {
                 $found = false;
                 foreach ($submittedDocs as $sd) {
-                    if (($sd['status'] ?? '') === 'submitted' && (
+                    if (in_array($sd['status'] ?? '', ['submitted', 'verified'], true) && (
                         stripos($sd['name'] ?? '', $req) !== false ||
                         stripos($req, $sd['name'] ?? '') !== false ||
                         stripos($sd['category'] ?? '', $req) !== false
@@ -239,11 +266,19 @@ class OrderVerificationController extends Controller
                         break;
                     }
                 }
-                if (!$found) {
-                    $allSubmitted = false;
-                    break;
+                if (!$found && !in_array($req, $missingDocs, true)) {
+                    $missingDocs[] = $req;
                 }
             }
+        }
+
+        $allowPartial = $verification->allow_partial ?? true;
+        if (!$allowPartial && !empty($missingDocs)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'All required documents must be uploaded together. Missing: ' . implode(', ', $missingDocs) . '.',
+                'missing_documents' => array_values($missingDocs),
+            ], 422);
         }
 
         // Update Timeline
@@ -269,11 +304,15 @@ class OrderVerificationController extends Controller
         }
 
         if ($verification->order) {
-            $verification->order->recordStatusEvent(
-                'verification_submitted',
-                'Customer submitted verification documents for review',
-                $request->input('note')
-            );
+            try {
+                $verification->order->recordStatusEvent(
+                    'verification_submitted',
+                    'Customer submitted verification documents for review',
+                    $request->input('note')
+                );
+            } catch (\Throwable $e) {
+                \Illuminate\Support\Facades\Log::warning('Failed to record order status event on verification upload: ' . $e->getMessage());
+            }
         }
 
         return response()->json([
