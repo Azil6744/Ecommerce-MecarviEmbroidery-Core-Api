@@ -34,3 +34,42 @@ Artisan::command('mecarvi-cash:sweep', function () {
     $this->info("Applied $n scheduled/inactivity wallet disable(s).");
 })->purpose('Apply scheduled and inactivity-based Mecarvi Cash wallet disables');
 
+Artisan::command('replacements:expire-overdue', function () {
+    $settings = \App\Services\ReplacementSettingsService::get();
+    if (empty($settings['auto_expire_enabled'])) {
+        $this->info('Automatic replacement expiration is disabled.');
+        return;
+    }
+
+    $notifier = app(\App\Services\ReplacementNotificationService::class);
+    $count = 0;
+
+    $overdue = \App\Models\EcommerceReplacement::where(function ($q) {
+        $q->where('status', \App\Models\EcommerceReplacement::STATUS_AWAITING_CUSTOMER_RESPONSE)
+          ->whereNotNull('customer_response_deadline_at')
+          ->where('customer_response_deadline_at', '<', now());
+    })->orWhere(function ($q) {
+        $q->where('status', \App\Models\EcommerceReplacement::STATUS_AWAITING_PRODUCT_RETURN)
+          ->whereNotNull('return_deadline_at')
+          ->where('return_deadline_at', '<', now());
+    })->get();
+
+    foreach ($overdue as $rep) {
+        $oldStatus = $rep->status;
+        $rep->update([
+            'status' => \App\Models\EcommerceReplacement::STATUS_EXPIRED,
+            'expires_at' => now(),
+        ]);
+        $rep->recordAudit('expired', ['status' => $oldStatus], ['status' => \App\Models\EcommerceReplacement::STATUS_EXPIRED]);
+        $notifier->notifyCustomer(
+            $rep,
+            'expired',
+            "Replacement Request {$rep->request_number} Expired",
+            'Your replacement request has expired because the response or return deadline passed.'
+        );
+        $count++;
+    }
+
+    $this->info("Expired {$count} overdue replacement request(s).");
+})->purpose('Automatically expire overdue replacement requests');
+

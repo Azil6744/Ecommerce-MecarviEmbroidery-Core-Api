@@ -29,6 +29,7 @@ class EcommerceOrder extends Model
         'shipped_at' => 'datetime',
         'delivered_at' => 'datetime',
         'metadata' => 'array',
+        'is_replacement' => 'boolean',
     ];
 
     // Relationship with user
@@ -46,6 +47,26 @@ class EcommerceOrder extends Model
     public function returns()
     {
         return $this->hasMany(EcommerceReturn::class, 'order_id');
+    }
+
+    public function replacements()
+    {
+        return $this->hasMany(EcommerceReplacement::class, 'order_id');
+    }
+
+    public function parentOrder()
+    {
+        return $this->belongsTo(self::class, 'parent_order_id');
+    }
+
+    public function replacementOrders()
+    {
+        return $this->hasMany(self::class, 'parent_order_id');
+    }
+
+    public function replacementRequest()
+    {
+        return $this->belongsTo(EcommerceReplacement::class, 'replacement_request_id');
     }
 
     // Generate order number
@@ -106,6 +127,11 @@ class EcommerceOrder extends Model
     protected static function booted()
     {
         $processCommission = function ($order) {
+            // Replacement orders must never generate affiliate commissions
+            if ($order->is_replacement || ($order->order_type ?? 'standard') === 'replacement') {
+                return;
+            }
+
             $settings = \App\Services\AffiliateCommissionService::settings();
             $eligible = $settings['commission_eligible'] ?? 'After Order Is Completed';
             $isPaid = strtolower((string) $order->payment_status) === 'paid';
@@ -164,9 +190,9 @@ class EcommerceOrder extends Model
                 $currentStatus = strtolower((string) ($order->status ?: $order->order_status));
                 $currentPaymentStatus = strtolower((string) $order->payment_status);
 
-                // 1. Award Points After Order Completion — prevents awarding points for unpaid or incomplete orders
+                // 1. Award Points After Order Completion — prevents awarding points for unpaid, incomplete, or replacement orders
                 // The service decides (admin-configured availability trigger: after payment / production / shipped / completed / manual).
-                if ($currentPaymentStatus === 'paid') {
+                if ($currentPaymentStatus === 'paid' && ! $order->is_replacement && ($order->order_type ?? 'standard') !== 'replacement') {
                     try {
                         \App\Services\LoyaltyService::releasePendingPoints($order);
                     } catch (\Throwable $e) {

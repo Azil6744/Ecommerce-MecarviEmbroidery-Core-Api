@@ -107,6 +107,13 @@ class AdminOrderIntakeController extends Controller
             $orderNumber = 'OI-' . now()->format('Ymd') . sprintf('%03d', rand(100, 999));
         }
 
+        if (OrderIntake::where('order_number', $orderNumber)->exists()) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Order number already exists. Please use a different order number.',
+            ], 422);
+        }
+
         $status = $validated['status'] ?? 'In Progress';
         $accentColor = $validated['accent_color'] ?? $validated['accentColor'] ?? $this->accentForStatus($status);
 

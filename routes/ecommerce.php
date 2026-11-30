@@ -228,6 +228,8 @@ Route::prefix('ecommerce')->group(function () {
             ->middleware('pin.verified:checkout_payment');
         Route::get('/orders/{order}/invoice', [\App\Http\Controllers\Api\Ecommerce\EcommerceOrderController::class, 'invoice']);
         Route::post('/orders/{order}/reorder', [\App\Http\Controllers\Api\Ecommerce\EcommerceOrderController::class, 'reorder']);
+        Route::patch('/orders/{order}/notes', [\App\Http\Controllers\Api\Ecommerce\EcommerceOrderController::class, 'updateNotes']);
+        Route::patch('/orders/{order}/address', [\App\Http\Controllers\Api\Ecommerce\EcommerceOrderController::class, 'updateAddress']);
         Route::apiResource('orders', \App\Http\Controllers\Api\Ecommerce\EcommerceOrderController::class);
 
         // Account Profile & Addresses
@@ -310,6 +312,14 @@ Route::prefix('ecommerce')->group(function () {
         Route::post('returns/{id}/respond-details', [\App\Http\Controllers\Api\Ecommerce\EcommerceReturnController::class, 'respondMoreDetails']);
         Route::post('returns/{id}/tracking', [\App\Http\Controllers\Api\Ecommerce\EcommerceReturnController::class, 'uploadTracking']);
         Route::apiResource('returns', \App\Http\Controllers\Api\Ecommerce\EcommerceReturnController::class);
+
+        // Order Replacements (Customer / Business)
+        Route::get('replacements/policy', [\App\Http\Controllers\Api\Ecommerce\EcommerceReplacementController::class, 'policy']);
+        Route::get('replacements/stats', [\App\Http\Controllers\Api\Ecommerce\EcommerceReplacementController::class, 'stats']);
+        Route::post('replacements/{id}/respond', [\App\Http\Controllers\Api\Ecommerce\EcommerceReplacementController::class, 'respond']);
+        Route::post('replacements/{id}/tracking', [\App\Http\Controllers\Api\Ecommerce\EcommerceReplacementController::class, 'uploadReturnTracking']);
+        Route::post('replacements/{id}/withdraw', [\App\Http\Controllers\Api\Ecommerce\EcommerceReplacementController::class, 'withdraw']);
+        Route::apiResource('replacements', \App\Http\Controllers\Api\Ecommerce\EcommerceReplacementController::class)->except(['update']);
         // Gift cards are a separate balance and are never converted into the wallet (no redeem-to-wallet).
         // User / business panel Gift Cards page (rows = gift card orders + stand-alone cards)
         Route::get('/gift-card-panel', [\App\Http\Controllers\Api\Ecommerce\GiftCardPanelController::class, 'index']);
@@ -450,14 +460,31 @@ Route::prefix('ecommerce')->group(function () {
         Route::post('/admin/returns/{return}/request-info', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'requestInfo']);
         Route::put('/admin/returns/{return}/note', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'updateNote']);
 
+        // Order Intakes Management
+        Route::get('/admin/order-intakes', [\App\Http\Controllers\Api\Admin\AdminOrderIntakeController::class, 'index']);
+        Route::post('/admin/order-intakes', [\App\Http\Controllers\Api\Admin\AdminOrderIntakeController::class, 'store']);
+        Route::get('/admin/order-intakes/{id}', [\App\Http\Controllers\Api\Admin\AdminOrderIntakeController::class, 'show']);
+        Route::put('/admin/order-intakes/{id}', [\App\Http\Controllers\Api\Admin\AdminOrderIntakeController::class, 'update']);
+        Route::delete('/admin/order-intakes/{id}', [\App\Http\Controllers\Api\Admin\AdminOrderIntakeController::class, 'destroy']);
+
         // Replacements Management
+        Route::get('/admin/replacements/settings', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'getSettings']);
+        Route::post('/admin/replacements/settings', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'saveSettings']);
         Route::get('/admin/replacements/stats', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'stats']);
         Route::get('/admin/replacements', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'index']);
         Route::get('/admin/replacements/{id}', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'show']);
+        Route::post('/admin/replacements/{id}/review', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'startReview']);
         Route::post('/admin/replacements/{id}/approve', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'approve']);
+        Route::post('/admin/replacements/{id}/confirm-return-received', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'confirmReturnReceived']);
         Route::post('/admin/replacements/{id}/decline', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'decline']);
+        Route::post('/admin/replacements/{id}/request-details', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'requestDetails']);
+        Route::post('/admin/replacements/{id}/escalate', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'escalate']);
+        Route::post('/admin/replacements/{id}/ship', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'ship']);
+        Route::post('/admin/replacements/{id}/complete', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'complete']);
+        Route::post('/admin/replacements/{id}/messages', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'sendMessage']);
         Route::put('/admin/replacements/{id}/note', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'updateNote']);
         Route::post('/admin/replacements/{id}/supporting-docs', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'uploadSupportingDocs']);
+        Route::delete('/admin/replacements/{id}', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'destroy']);
 
         // Dedicated Refunds Routes
         Route::get('/admin/refunds/stats', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'stats']);

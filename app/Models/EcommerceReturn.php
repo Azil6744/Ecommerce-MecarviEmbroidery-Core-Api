@@ -107,6 +107,12 @@ class EcommerceReturn extends Model
         static::updated(function ($return) {
             $trigger = ['approved', 'completed', 'refunded'];
 
+            // Replacements must never trigger refund commission clawbacks
+            if (in_array(strtolower((string) $return->resolution), ['replacement', 'different_product'], true)
+                || strtolower((string) $return->claim_type) === 'replacement') {
+                return;
+            }
+
             // Deduct once per return: only on the transition INTO approved/completed/refunded,
             // never on later moves between them (previously every move deducted again).
             if (!$return->wasChanged('status')

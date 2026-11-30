@@ -46,6 +46,7 @@ class SiteSetting extends Model
         'referral_reward_referrer',
         'referral_reward_referee',
         'shipping_config_settings',
+        'replacement_settings',
     ];
 
     protected $casts = [
@@ -59,6 +60,7 @@ class SiteSetting extends Model
         'referral_reward_referee' => 'decimal:2',
         'referral_commission_percentage' => 'decimal:2',
         'affiliate_settings' => 'array',
+        'replacement_settings' => 'array',
     ];
 
     /**

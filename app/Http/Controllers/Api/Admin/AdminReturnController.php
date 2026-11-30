@@ -39,7 +39,11 @@ class AdminReturnController extends Controller
             $found = EcommerceReturn::where('id', (int) $m[1])->first();
         }
 
-        return $found ?: EcommerceReturn::firstOrFail();
+        if (! $found) {
+            abort(404, 'Return request not found.');
+        }
+
+        return $found;
     }
 
     /**
@@ -79,21 +83,65 @@ class AdminReturnController extends Controller
 
         // Items
         $items = [];
+        $returnedOrderItemIds = [];
+        $orderItemsById = collect();
+        if ($order) {
+            $order->loadMissing('items.product');
+            $orderItemsById = $order->items->keyBy('id');
+        }
+
         if (!empty($return->return_items) && is_array($return->return_items)) {
             foreach ($return->return_items as $idx => $it) {
+                $oid = !empty($it['order_item_id']) ? (int) $it['order_item_id'] : null;
+                $origItem = $oid ? $orderItemsById->get($oid) : null;
+                $unitPrice = $origItem
+                    ? (float) $origItem->unit_price
+                    : (float) ($it['unitPrice'] ?? $it['unit_price'] ?? $it['price'] ?? 0);
+                $qty = (int) ($it['quantity'] ?? $it['qty'] ?? 1);
+                if ($oid) {
+                    $returnedOrderItemIds[] = $oid;
+                }
                 $items[] = [
-                    'id' => $it['id'] ?? ('item-' . ($idx + 1)),
-                    'productName' => $it['productName'] ?? $it['name'] ?? $it['product_name'] ?? 'Mecarvi Product',
+                    'id' => $it['id'] ?? $oid ?? ('item-' . ($idx + 1)),
+                    'order_item_id' => $oid,
+                    'productName' => $origItem?->product_name ?? $it['productName'] ?? $it['product_name'] ?? $it['name'] ?? 'Mecarvi Product',
                     'variant' => $it['variant'] ?? $it['variant_title'] ?? 'Standard',
-                    'sku' => $it['sku'] ?? ('SKU-' . ($idx + 1)),
-                    'unitPrice' => (float) ($it['unitPrice'] ?? $it['price'] ?? 0),
-                    'quantity' => (int) ($it['quantity'] ?? $it['qty'] ?? 1),
-                    'refundAmount' => (float) ($it['refundAmount'] ?? (($it['quantity'] ?? 1) * ($it['unitPrice'] ?? 0))),
-                    'image' => $it['image'] ?? '/assets/images/returns/hoodie.png',
+                    'sku' => $origItem?->product_sku ?? $it['sku'] ?? $it['product_sku'] ?? ('SKU-' . ($idx + 1)),
+                    'unitPrice' => $unitPrice,
+                    'quantity' => $qty,
+                    'refundAmount' => round($qty * $unitPrice, 2),
+                    'image' => $origItem?->product?->image_url ?: ($it['image'] ?? '/assets/images/returns/hoodie.png'),
                     'approvedProofImage' => $it['approvedProofImage'] ?? null,
                     'isCustomized' => (bool) ($it['isCustomized'] ?? true),
                     'conditionStatus' => $it['conditionStatus'] ?? $return->inspection_condition ?? 'Passed',
                     'conditionNote' => $it['conditionNote'] ?? $return->inspection_notes ?? 'Verified condition',
+                ];
+            }
+        }
+
+        $computedItemsSubtotal = count($items) > 0
+            ? round(array_reduce($items, fn ($sum, $it) => $sum + ($it['unitPrice'] * $it['quantity']), 0.0), 2)
+            : (float) ($return->items_subtotal ?: $return->refund_amount ?: 0);
+
+        $orderItems = [];
+        if ($order) {
+            $order->loadMissing('items.product');
+            foreach ($order->items as $oi) {
+                $opts = is_array($oi->product_options) ? $oi->product_options : [];
+                $variantParts = array_filter([
+                    $opts['color'] ?? null,
+                    $opts['size'] ?? null,
+                ]);
+                $orderItems[] = [
+                    'id' => $oi->id,
+                    'productName' => $oi->product_name,
+                    'sku' => $oi->product_sku ?: 'MC-ITEM',
+                    'variant' => !empty($variantParts) ? implode(' | ', $variantParts) : 'Standard',
+                    'quantity' => (int) $oi->quantity,
+                    'unitPrice' => (float) $oi->unit_price,
+                    'totalPrice' => (float) $oi->total_price,
+                    'image' => $oi->product?->image_url ?? '',
+                    'isReturned' => in_array((int) $oi->id, $returnedOrderItemIds, true),
                 ];
             }
         }
@@ -126,13 +174,14 @@ class AdminReturnController extends Controller
                 'orderNumber' => $return->order_number ?: ('#ORD-' . $return->id),
                 'orderDate' => $return->order && $return->order->created_at ? $return->order->created_at->format('M d, Y') : ($return->created_at ? $return->created_at->format('M d, Y') : 'May 10, 2026'),
                 'totalAmount' => (float) ($return->order ? ($return->order->total_amount ?: $return->order->subtotal) : ($return->refund_amount * 1.4)),
-                'totalItems' => count($items) ?: 1,
+                'totalItems' => count($orderItems) ?: count($items) ?: 1,
+                'items' => $orderItems,
                 'deliveryDate' => $return->received_at ? $return->received_at->format('M d, Y') : null,
             ],
-            'refundAmount' => (float) ($return->refund_amount ?: $return->approved_amount ?: $return->items_subtotal ?: 0),
-            'refundAmountToProcess' => (float) ($return->approved_amount ?: $return->refund_amount ?: 0),
-            'itemsSubtotal' => (float) ($return->items_subtotal ?: $return->refund_amount ?: 0),
-            'estimatedRefundAmount' => (float) ($return->estimated_refund_amount ?: $return->refund_amount ?: 0),
+            'refundAmount' => (float) ($return->approved_amount ?: $computedItemsSubtotal ?: $return->refund_amount ?: 0),
+            'refundAmountToProcess' => (float) ($return->approved_amount ?: $computedItemsSubtotal ?: $return->refund_amount ?: 0),
+            'itemsSubtotal' => $computedItemsSubtotal,
+            'estimatedRefundAmount' => (float) ($computedItemsSubtotal ?: $return->estimated_refund_amount ?: $return->refund_amount ?: 0),
             'adjustmentSubtotal' => (float) (isset($return->adjustments['adjustmentSubtotal']) ? $return->adjustments['adjustmentSubtotal'] : 0),
             'refundType' => 'Partial Refund',
             'refundSource' => $refundSource,
@@ -155,11 +204,11 @@ class AdminReturnController extends Controller
             'customerNotificationMessage' => $return->status === 'approved' ? 'Refund request has been approved.' : 'Your request is under review.',
             'attachments' => $return->evidence_urls ?: [],
             'adjustments' => $return->adjustments ?: [
-                'restockingFee' => 5.00,
-                'restockingFeeTaxable' => true,
-                'originalShippingCost' => 6.99,
-                'originalShippingCostTaxable' => true,
-                'returnShippingCost' => 8.00,
+                'restockingFee' => 0.00,
+                'restockingFeeTaxable' => false,
+                'originalShippingCost' => 0.00,
+                'originalShippingCostTaxable' => false,
+                'returnShippingCost' => 0.00,
                 'returnShippingCostTaxable' => false,
                 'otherFee' => 0.00,
                 'otherFeeTaxable' => false,
@@ -353,7 +402,26 @@ class AdminReturnController extends Controller
             $whoPaysShipping = $request->get('who_pays_shipping', $return->who_pays_shipping ?: 'customer');
             $adminNote = $request->get('admin_note', $return->admin_note);
 
-            $return->update([
+            $restockingFee = (float) ($request->input('adjustments.restockingFee', $request->get('restocking_fee', 0)));
+            $returnShippingCost = (float) ($request->input('adjustments.returnShippingCost', $request->get('return_shipping_cost', $request->get('shipping_fee', $request->get('pickup_fee', 0)))));
+            $otherFee = (float) ($request->input('adjustments.otherFee', $request->get('additional_fees', 0)));
+            $itemsSubtotal = $request->filled('items_subtotal')
+                ? (float) $request->items_subtotal
+                : (float) ($return->items_subtotal ?: 0);
+            $estimatedRefund = $request->filled('estimated_refund_amount')
+                ? (float) $request->estimated_refund_amount
+                : ($request->filled('estimated_refund') ? (float) $request->estimated_refund : (float) ($return->estimated_refund_amount ?: $itemsSubtotal));
+
+            $adjustments = is_array($return->adjustments) ? $return->adjustments : [];
+            $adjustments['restockingFee'] = $restockingFee;
+            $adjustments['returnShippingCost'] = $returnShippingCost;
+            $adjustments['otherFee'] = $otherFee;
+            $adjustments['adjustmentSubtotal'] = round($restockingFee + $otherFee + ($whoPaysShipping === 'mecarvi' ? 0 : $returnShippingCost), 2);
+            if ($request->filled('adjustments.restockingFeePercent')) {
+                $adjustments['restockingFeePercent'] = (float) $request->input('adjustments.restockingFeePercent');
+            }
+
+            $updateData = [
                 'status' => 'approved',
                 'return_status' => 'Approved',
                 'return_status_detail' => 'Return authorized. Customer sent RMA and shipping instructions.',
@@ -361,11 +429,18 @@ class AdminReturnController extends Controller
                 'return_method' => $returnMethod,
                 'who_pays_shipping' => $whoPaysShipping,
                 'admin_note' => $adminNote,
+                'adjustments' => $adjustments,
+                'estimated_refund_amount' => $estimatedRefund,
                 'approved_at' => now(),
                 'approved_by' => optional(auth()->user())->name ?: 'Krista Calliste',
                 'return_window_days' => 7,
                 'return_window_deadline' => now()->addDays(7),
-            ]);
+            ];
+            if ($itemsSubtotal > 0) {
+                $updateData['items_subtotal'] = $itemsSubtotal;
+            }
+
+            $return->update($updateData);
 
             return response()->json([
                 'success' => true,
@@ -398,7 +473,9 @@ class AdminReturnController extends Controller
         $methodAmount = $split['other'];
 
         // Mecarvi Cash Settings → Refund Settings
-        if ($methodAmount > 0 && in_array(strtolower($refundMethod), ['wallet', 'mecarvi wallet', 'mecarvi_wallet'])) {
+        $walletMethods = ['wallet', 'mecarvi wallet', 'mecarvi_wallet', 'customer wallet', 'customer_wallet', 'refund to wallet'];
+        $isWalletMethod = in_array(strtolower($refundMethod), $walletMethods, true);
+        if ($methodAmount > 0 && $isWalletMethod) {
             $cash = \App\Services\MecarviCashService::settings();
             if (empty($cash['enabled']) || empty($cash['allow_refunds_to_wallet'])) {
                 return response()->json(['success' => false, 'message' => 'Refunds to wallet are turned off in Mecarvi Cash Settings. Choose another refund method.'], 422);
@@ -413,8 +490,8 @@ class AdminReturnController extends Controller
         }
 
         $return->update([
-            'status' => 'approved',
-            'return_status' => $request->get('return_status', 'Approved'),
+            'status' => 'refunded',
+            'return_status' => $request->get('return_status', 'Refunded'),
             'return_status_detail' => $request->get('return_status_detail', 'Items received and inspected. Refund processed.'),
             'approved_at' => now(),
             'approved_by' => $approvedBy,
@@ -451,23 +528,33 @@ class AdminReturnController extends Controller
         ])]);
 
         // Process refund to user wallet if requested (never includes the gift card / voucher share)
-        $isWalletMethod = in_array(strtolower($refundMethod), ['wallet', 'mecarvi wallet', 'mecarvi_wallet']);
         if ($return->user_id && $methodAmount > 0 && $isWalletMethod) {
             try {
-                \App\Services\WalletService::adjustWallet(
+                $credited = \App\Services\WalletService::adjustWallet(
                     $return->user_id,
                     $methodAmount,
                     'Refund credit',
                     'Refund for returned order #' . $return->order_number,
-                    $return->order_id
+                    (string) $return->order_id
                 );
+                if (!$credited) {
+                    \Illuminate\Support\Facades\Log::warning('Wallet credit returned false on refund approval for return #' . $return->return_number);
+                }
             } catch (\Throwable $e) {
                 \Illuminate\Support\Facades\Log::warning('Wallet credit failed on refund approval: ' . $e->getMessage());
             }
         }
 
         // Process store credit (gift card) if requested
-        $isGiftCardMethod = in_array(strtolower($refundMethod), ['gift_card', 'store_credit', 'store credit (gift card)']);
+        $isGiftCardMethod = in_array(strtolower($refundMethod), [
+            'gift card',
+            'gift_card',
+            'store_credit',
+            'store credit',
+            'store credit (gift card)',
+            'voucher',
+            'refund to voucher',
+        ]);
         if ($methodAmount > 0 && $isGiftCardMethod) {
             try {
                 $email = optional($return->user)->email ?: optional($return->order)->customer_email;
@@ -511,21 +598,23 @@ class AdminReturnController extends Controller
         }
 
         // Trigger refund email notifications
-        try {
-            $email = optional($return->user)->email ?: optional($return->order)->customer_email;
-            if ($email) {
-                $service = app(\App\Services\EmailNotificationService::class);
-                $payload = [
-                    'customer_name' => $return->customer_name ?: optional($return->user)->name ?: 'Customer',
-                    'customer_email' => $email,
-                    'order_number' => $return->order_number,
-                    'amount' => '$' . number_format($approvedAmount, 2),
-                    'site_name' => config('app.name', 'Mecarvi Embroidery'),
-                ];
-                $service->sendEvent('customer_refund', $payload, $email);
+        if ($request->boolean('notify_customer', true)) {
+            try {
+                $email = optional($return->user)->email ?: optional($return->order)->customer_email;
+                if ($email) {
+                    $service = app(\App\Services\EmailNotificationService::class);
+                    $payload = [
+                        'customer_name' => $return->customer_name ?: optional($return->user)->name ?: 'Customer',
+                        'customer_email' => $email,
+                        'order_number' => $return->order_number,
+                        'amount' => '$' . number_format($approvedAmount, 2),
+                        'site_name' => config('app.name', 'Mecarvi Embroidery'),
+                    ];
+                    $service->sendEvent('customer_refund', $payload, $email);
+                }
+            } catch (\Throwable $e) {
+                \Illuminate\Support\Facades\Log::warning('Failed sending return refund emails: ' . $e->getMessage());
             }
-        } catch (\Throwable $e) {
-            \Illuminate\Support\Facades\Log::warning('Failed sending return refund emails: ' . $e->getMessage());
         }
 
         $parts = [];

@@ -23,6 +23,7 @@ class Kernel extends ConsoleKernel
         // File Manager: permanently remove trash older than 30 days.
         $schedule->command('filemanager:purge-trash')->daily();
         $schedule->command('mecarvi-cash:sweep')->dailyAt('01:00');
+        $schedule->command('replacements:expire-overdue')->daily();
     }
 
     /**

@@ -233,9 +233,89 @@ class EcommerceOrderController extends Controller
 
     public function update(Request $request, $id)
     {
-        $item = EcommerceOrder::findOrFail($id);
-        $item->update($request->all());
-        return response()->json(['success' => true, 'data' => $item]);
+        $item = $this->resolveOrderForUser($request, $id);
+        $allowed = $request->only(['notes', 'shipping_address', 'billing_address']);
+        if (! empty($allowed)) {
+            $item->update($allowed);
+        }
+        return response()->json([
+            'success' => true,
+            'data' => $this->orderPayload($item->fresh(['items.product', 'proofs', 'verifications', 'statusEvents'])),
+        ]);
+    }
+
+    public function updateNotes(Request $request, $id)
+    {
+        $validated = $request->validate([
+            'notes' => ['required', 'string', 'max:2000'],
+        ]);
+
+        $order = $this->resolveOrderForUser($request, $id);
+        $order->forceFill(['notes' => trim($validated['notes'])])->save();
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Order notes updated successfully.',
+            'data' => $this->orderPayload($order->fresh(['items.product', 'proofs', 'verifications', 'statusEvents'])),
+        ]);
+    }
+
+    public function updateAddress(Request $request, $id)
+    {
+        $validated = $request->validate([
+            'type' => ['required', 'in:shipping,billing'],
+            'name' => ['required', 'string', 'max:255'],
+            'street' => ['required', 'string', 'max:255'],
+            'city_state_zip' => ['nullable', 'string', 'max:255'],
+            'city' => ['nullable', 'string', 'max:120'],
+            'state' => ['nullable', 'string', 'max:120'],
+            'zip' => ['nullable', 'string', 'max:40'],
+            'country' => ['required', 'string', 'max:120'],
+            'phone' => ['nullable', 'string', 'max:60'],
+        ]);
+
+        $order = $this->resolveOrderForUser($request, $id);
+        $nameParts = preg_split('/\s+/', trim($validated['name']), 2);
+
+        $cityStateZip = trim((string) ($validated['city_state_zip'] ?? ''));
+        $city = $validated['city'] ?? '';
+        $state = $validated['state'] ?? '';
+        $zip = $validated['zip'] ?? '';
+
+        if ($cityStateZip !== '' && ($city === '' && $state === '' && $zip === '')) {
+            if (preg_match('/^([^,]+),\s*([A-Za-z]{2,})\s+(.+)$/', $cityStateZip, $m)) {
+                $city = trim($m[1]);
+                $state = trim($m[2]);
+                $zip = trim($m[3]);
+            } else {
+                $city = $cityStateZip;
+            }
+        }
+
+        $addressPayload = [
+            'name' => trim($validated['name']),
+            'first_name' => $nameParts[0] ?? trim($validated['name']),
+            'last_name' => $nameParts[1] ?? '',
+            'street' => trim($validated['street']),
+            'address' => trim($validated['street']),
+            'address_line_1' => trim($validated['street']),
+            'city_state_zip' => $cityStateZip !== '' ? $cityStateZip : trim("{$city}, {$state} {$zip}"),
+            'city' => $city,
+            'state' => $state,
+            'zip' => $zip,
+            'zip_code' => $zip,
+            'country' => trim($validated['country']),
+            'phone' => trim((string) ($validated['phone'] ?? '')),
+        ];
+
+        $column = $validated['type'] === 'billing' ? 'billing_address' : 'shipping_address';
+        $order->forceFill([$column => $addressPayload])->save();
+
+        return response()->json([
+            'success' => true,
+            'message' => ucfirst($validated['type']) . ' address updated successfully.',
+            'data' => $this->orderPayload($order->fresh(['items.product', 'proofs', 'verifications', 'statusEvents'])),
+        ]);
     }
 
     public function destroy(Request $request, $id)
@@ -450,12 +530,24 @@ class EcommerceOrderController extends Controller
     {
         $query = EcommerceOrder::with(['items.product', 'proofs', 'verifications', 'statusEvents']);
 
-        if (is_numeric($id)) {
-            $query->where(function ($q) use ($id) {
-                $q->where('id', $id)->orWhere('order_number', $id);
+        $raw = trim((string) $id);
+        $clean = ltrim($raw, '#');
+
+        if (is_numeric($clean)) {
+            $query->where(function ($q) use ($clean, $raw) {
+                $q->where('id', (int) $clean)
+                  ->orWhere('order_number', $raw)
+                  ->orWhere('order_number', $clean)
+                  ->orWhere('order_number', '#' . $clean);
             });
         } else {
-            $query->where('order_number', $id);
+            $query->where(function ($q) use ($clean, $raw) {
+                $q->where('order_number', $raw)
+                  ->orWhere('order_number', $clean)
+                  ->orWhere('order_number', '#' . $clean)
+                  ->orWhereRaw('LOWER(order_number) = ?', [strtolower($clean)])
+                  ->orWhereRaw('LOWER(order_number) = ?', [strtolower($raw)]);
+            });
         }
 
         $user = $request->user();
@@ -476,35 +568,48 @@ class EcommerceOrderController extends Controller
 
     private function orderPayload(EcommerceOrder $order): array
     {
-        $order->loadMissing(['items.product', 'proofs', 'verifications', 'statusEvents']);
+        $order->loadMissing(['items.product', 'proofs', 'verifications', 'statusEvents', 'returns', 'replacements.items']);
         $subtotal = (float) ($order->subtotal ?: $order->items->sum('total_price'));
+
+        $returnedQtyByItem = [];
+        foreach ($order->returns as $ret) {
+            $st = strtolower((string) $ret->status);
+            if (in_array($st, ['rejected', 'cancelled', 'declined'], true)) {
+                continue;
+            }
+            foreach ((array) ($ret->return_items ?? []) as $ri) {
+                $oid = (int) ($ri['order_item_id'] ?? $ri['id'] ?? 0);
+                if ($oid > 0) {
+                    $returnedQtyByItem[$oid] = ($returnedQtyByItem[$oid] ?? 0) + (int) ($ri['quantity'] ?? $ri['qty'] ?? 1);
+                }
+            }
+        }
+        foreach ($order->replacements as $rep) {
+            if (in_array($rep->status, ['declined', 'withdrawn', 'expired'], true)) {
+                continue;
+            }
+            foreach ($rep->items as $ri) {
+                $oid = (int) ($ri->original_order_item_id ?? 0);
+                if ($oid > 0) {
+                    $returnedQtyByItem[$oid] = ($returnedQtyByItem[$oid] ?? 0) + (int) ($ri->approved_qty ?: $ri->requested_qty ?: 1);
+                }
+            }
+        }
 
         $shippingAddress = $order->shipping_address;
         if (is_string($shippingAddress) && str_starts_with(trim($shippingAddress), '{')) {
             $shippingAddress = json_decode($shippingAddress, true);
-        }
-        if (! $shippingAddress) {
-            $shippingAddress = [
-                'name' => $order->customer_name ?: 'Azil Adil',
-                'street' => '233 Stray Way Circle',
-                'suite' => 'Suite B',
-                'city' => 'McDonough',
-                'state' => 'GA',
-                'zip' => '30253',
-                'country' => 'United States',
-                'phone' => $order->customer_phone ?: '(678) 555-0198'
-            ];
         }
 
         $billingAddress = $order->billing_address;
         if (is_string($billingAddress) && str_starts_with(trim($billingAddress), '{')) {
             $billingAddress = json_decode($billingAddress, true);
         }
-        if (! $billingAddress) {
+        if (! $billingAddress && $shippingAddress) {
             $billingAddress = $shippingAddress;
         }
 
-        $items = $order->items->map(function ($item) {
+        $items = $order->items->map(function ($item) use ($returnedQtyByItem) {
             $options = $item->product_options ?? $item->options ?? [];
             $options = is_array($options) ? $options : (is_string($options) ? (json_decode($options, true) ?: []) : []);
             
@@ -592,6 +697,8 @@ class EcommerceOrderController extends Controller
                 $decoration = reset($decoration) ?: 'Standard';
             }
 
+            $returnedQty = (int) ($returnedQtyByItem[$item->id] ?? 0);
+
             return [
                 'id' => $item->id,
                 'product_id' => $item->product_id,
@@ -603,6 +710,8 @@ class EcommerceOrderController extends Controller
                 'size' => $size !== null ? (string) $size : null,
                 'decoration' => (string) $decoration,
                 'quantity' => (int) $item->quantity,
+                'returned_qty' => $returnedQty,
+                'already_returned' => $returnedQty >= (int) $item->quantity,
                 'unit_price' => (float) $item->unit_price,
                 'total_price' => (float) $item->total_price,
                 'image' => $img,
@@ -611,25 +720,35 @@ class EcommerceOrderController extends Controller
 
         $proofs = $order->proofs->map(function ($p, $idx) use ($order) {
             $meta = is_array($p->metadata) ? $p->metadata : [];
-            $previewUrl = $p->preview_url ?: $p->file_url ?: (
-                $idx === 0 ? '/assets/images/order-proof/polo-production-preview.png' :
-                ($idx === 1 ? '/assets/images/order-proof/digitized-proof.png' :
-                ($idx === 2 ? '/assets/images/order-proof/cap-mockup-preview.png' : '/assets/images/order-proof/sample-proof-14-b.png'))
-            );
+            $previewUrl = $p->preview_url ?: $p->file_url;
+            $status = strtolower((string) ($p->status ?: 'awaiting_approval'));
+            $statusLabel = match ($status) {
+                'approved' => 'Approved',
+                'revision_requested' => 'Revision Requested',
+                'rejected' => 'Rejected',
+                default => 'Awaiting Approval',
+            };
+            $title = $p->title ?: ($p->proof_type ?: 'Artwork Proof #' . ($idx + 1));
 
             return [
                 'id' => $p->id,
-                'title' => $p->title ?: ($idx === 0 ? 'Polo Shirt - Left Chest Logo' : ($idx === 1 ? 'Sleeve Logo' : ($idx === 2 ? 'Hat Logo' : 'Jacket Back'))),
-                'short_title' => $idx === 0 ? '1. Polo Shirt Logo' : ($idx === 1 ? '2. Sleeve Logo' : ($idx === 2 ? '3. Hat Logo' : '4. Jacket Back')),
-                'version' => $meta['version'] ?? ('Version ' . ($idx === 2 ? '1' : ($idx === 0 ? '2' : '1'))),
-                'status' => $p->status ?: ($idx <= 1 ? 'approved' : ($idx === 2 ? 'revision_requested' : 'awaiting_approval')),
-                'status_label' => $idx <= 1 ? 'Approved' : ($idx === 2 ? 'Revision Requested' : 'Awaiting Approval'),
-                'approved_on' => $p->approved_at ? $p->approved_at->format('M d, Y - h:i A') : 'May 12, 2026 - 12:30 PM',
-                'approved_by' => $meta['approved_by'] ?? ($order->customer_name ?: 'Azil Adil'),
-                'notes' => $p->rejection_reason ?: ($meta['notes'] ?? 'Looks great! Please proceed with production.'),
+                'title' => $title,
+                'short_title' => ($idx + 1) . '. ' . $title,
+                'version' => $meta['version'] ?? ('Version ' . ($p->version ?? 1)),
+                'status' => $status,
+                'status_label' => $statusLabel,
+                'approved_on' => $p->approved_at ? $p->approved_at->format('M d, Y - h:i A') : null,
+                'approved_by' => $meta['approved_by'] ?? ($p->approved_at ? ($order->customer_name ?: $order->user?->name) : null),
+                'notes' => $p->rejection_reason ?: ($meta['notes'] ?? null),
                 'preview_url' => $previewUrl,
                 'file_url' => $p->file_url ?: $previewUrl,
                 'proof_type' => $p->proof_type ?: 'Embroidery Mockup',
+                'history' => $meta['history'] ?? ($p->comments ? $p->comments->map(fn($c) => [
+                    'version' => $meta['version'] ?? 'v1',
+                    'date' => optional($c->created_at)->format('M d, Y - h:i A'),
+                    'action' => $c->comment,
+                    'user' => $c->user?->name ?: ($order->customer_name ?: 'Customer'),
+                ])->values()->all() : []),
             ];
         });
 
@@ -654,6 +773,11 @@ class EcommerceOrderController extends Controller
             'membership_benefits_snapshot' => $order->membership_benefits_snapshot,
             'membership_benefit_usage' => $order->membership_benefit_usage,
             'tax_amount' => (float) ($order->tax_amount ?? 0),
+            'tax_rate' => is_array($order->metadata) && isset($order->metadata['tax_rate'])
+                ? $order->metadata['tax_rate']
+                : (($subtotal - (float) ($order->discount_amount ?? 0)) > 0 && (float) ($order->tax_amount ?? 0) > 0
+                    ? round(((float) $order->tax_amount / max(1, ($subtotal - (float) ($order->discount_amount ?? 0)))) * 100, 4) . '%'
+                    : null),
             'tip_amount' => (float) ($order->tip_amount ?? 0),
             'donation_amount' => (float) ($order->donation_amount ?? 0),
             // Payment split: order / shipping per address / turnaround / tip / each donation
@@ -703,9 +827,9 @@ class EcommerceOrderController extends Controller
             'created_at' => optional($order->created_at)->toIso8601String(),
             'updated_at' => optional($order->updated_at)->toIso8601String(),
             'payment_type' => is_array($order->metadata) && isset($order->metadata['payment_type']) ? $order->metadata['payment_type'] : ($order->payment_method ?: 'Credit Card'),
-            'card_brand' => is_array($order->metadata) && isset($order->metadata['card_brand']) ? $order->metadata['card_brand'] : ($order->payment_method ?: 'Visa'),
-            'card_last_four' => is_array($order->metadata) && isset($order->metadata['card_last_four']) ? $order->metadata['card_last_four'] : '4242',
-            'card_expires' => is_array($order->metadata) && isset($order->metadata['card_expires']) ? $order->metadata['card_expires'] : '12/28',
+            'card_brand' => is_array($order->metadata) && isset($order->metadata['card_brand']) ? $order->metadata['card_brand'] : null,
+            'card_last_four' => is_array($order->metadata) && isset($order->metadata['card_last_four']) ? $order->metadata['card_last_four'] : null,
+            'card_expires' => is_array($order->metadata) && isset($order->metadata['card_expires']) ? $order->metadata['card_expires'] : null,
             'payment_date' => is_array($order->metadata) && isset($order->metadata['payment_date']) ? $order->metadata['payment_date'] : (optional($order->created_at ?: $order->order_date)->format('M d, Y h:i A')),
             'items' => $items,
             'proofs' => $proofs,
@@ -713,48 +837,64 @@ class EcommerceOrderController extends Controller
             'status_events' => $order->statusEvents,
             'returns' => $order->returns,
             'active_return' => $order->returns()->latest()->first(),
-            'timeline' => [
-                [
-                    'key' => 'placed',
-                    'title' => 'Order Placed',
-                    'date' => optional($order->created_at ?: $order->order_date)->format('M d, Y') ?: 'May 12, 2026',
-                    'time' => optional($order->created_at ?: $order->order_date)->format('h:i A') ?: '09:14 AM',
-                    'timestamp' => optional($order->created_at ?: $order->order_date)->format('M d, Y h:i A') ?: 'May 12, 2026 09:14 AM',
-                    'completed' => true,
-                ],
-                [
-                    'key' => 'payment_confirmed',
-                    'title' => 'Payment Confirmed',
-                    'date' => optional($order->created_at ?: $order->order_date)->format('M d, Y') ?: 'May 12, 2026',
-                    'time' => optional($order->created_at ?: $order->order_date)->addMinute()->format('h:i A') ?: '09:15 AM',
-                    'timestamp' => optional($order->created_at ?: $order->order_date)->addMinute()->format('M d, Y h:i A') ?: 'May 12, 2026 09:15 AM',
-                    'completed' => in_array(strtolower($order->status), ['confirmed', 'in_production', 'processing', 'shipped', 'out_for_delivery', 'delivered', 'completed'], true) || strtolower($order->payment_status) === 'paid',
-                ],
-                [
-                    'key' => 'in_production',
-                    'title' => 'In Production',
-                    'date' => optional($order->created_at ?: $order->order_date)->format('M d, Y') ?: 'May 12, 2026',
-                    'time' => optional($order->created_at ?: $order->order_date)->addHours(1)->addMinutes(16)->format('h:i A') ?: '10:30 AM',
-                    'timestamp' => optional($order->created_at ?: $order->order_date)->addHours(1)->addMinutes(16)->format('M d, Y h:i A') ?: 'May 12, 2026 10:30 AM',
-                    'completed' => in_array(strtolower($order->status), ['in_production', 'processing', 'shipped', 'out_for_delivery', 'delivered', 'completed'], true),
-                ],
-                [
-                    'key' => 'shipped',
-                    'title' => 'Shipped',
-                    'date' => optional($order->shipped_at ?: optional($order->created_at)->addDay())->format('M d, Y') ?: 'May 13, 2026',
-                    'time' => optional($order->shipped_at ?: optional($order->created_at)->addDay())->format('h:i A') ?: '04:45 PM',
-                    'timestamp' => optional($order->shipped_at ?: optional($order->created_at)->addDay())->format('M d, Y h:i A') ?: 'May 13, 2026 04:45 PM',
-                    'completed' => in_array(strtolower($order->status), ['shipped', 'out_for_delivery', 'delivered', 'completed'], true),
-                ],
-                [
-                    'key' => 'delivered',
-                    'title' => 'Delivered',
-                    'date' => optional($order->delivered_at ?: optional($order->created_at)->addDays(4))->format('M d, Y') ?: 'May 16, 2026',
-                    'time' => optional($order->delivered_at ?: optional($order->created_at)->addDays(4))->format('h:i A') ?: '02:15 PM',
-                    'timestamp' => optional($order->delivered_at ?: optional($order->created_at)->addDays(4))->format('M d, Y h:i A') ?: 'May 16, 2026 02:15 PM',
-                    'completed' => in_array(strtolower($order->status), ['delivered', 'completed'], true),
-                ],
-            ],
+            'timeline' => (function () use ($order) {
+                $placedAt = optional($order->order_date ?: $order->created_at)->copy();
+                $eventsByStatus = $order->statusEvents->keyBy(fn($e) => strtolower((string) $e->status));
+                $statusLower = strtolower((string) $order->status);
+                $paymentDone = in_array($statusLower, ['confirmed', 'in_production', 'processing', 'shipped', 'out_for_delivery', 'delivered', 'completed'], true)
+                    || strtolower((string) $order->payment_status) === 'paid';
+                $prodDone = in_array($statusLower, ['in_production', 'processing', 'shipped', 'out_for_delivery', 'delivered', 'completed'], true);
+                $shippedDone = in_array($statusLower, ['shipped', 'out_for_delivery', 'delivered', 'completed'], true);
+                $deliveredDone = in_array($statusLower, ['delivered', 'completed'], true);
+
+                $confirmedAt = optional($eventsByStatus->get('confirmed')?->created_at)->copy() ?? ($paymentDone ? $placedAt : null);
+                $prodAt = optional($eventsByStatus->get('in_production')?->created_at ?? $eventsByStatus->get('processing')?->created_at)->copy() ?? ($prodDone ? $placedAt : null);
+                $shippedAt = optional($order->shipped_at ?? $eventsByStatus->get('shipped')?->created_at)->copy();
+                $deliveredAt = optional($order->delivered_at ?? $eventsByStatus->get('delivered')?->created_at ?? $eventsByStatus->get('completed')?->created_at)->copy();
+
+                return [
+                    [
+                        'key' => 'placed',
+                        'title' => 'Order Placed',
+                        'date' => $placedAt?->format('M d, Y'),
+                        'time' => $placedAt?->format('h:i A'),
+                        'timestamp' => $placedAt?->format('M d, Y h:i A'),
+                        'completed' => true,
+                    ],
+                    [
+                        'key' => 'payment_confirmed',
+                        'title' => 'Payment Confirmed',
+                        'date' => $paymentDone ? $confirmedAt?->format('M d, Y') : null,
+                        'time' => $paymentDone ? $confirmedAt?->format('h:i A') : null,
+                        'timestamp' => $paymentDone ? $confirmedAt?->format('M d, Y h:i A') : null,
+                        'completed' => $paymentDone,
+                    ],
+                    [
+                        'key' => 'in_production',
+                        'title' => 'In Production',
+                        'date' => $prodDone ? $prodAt?->format('M d, Y') : null,
+                        'time' => $prodDone ? $prodAt?->format('h:i A') : null,
+                        'timestamp' => $prodDone ? $prodAt?->format('M d, Y h:i A') : null,
+                        'completed' => $prodDone,
+                    ],
+                    [
+                        'key' => 'shipped',
+                        'title' => 'Shipped',
+                        'date' => $shippedDone ? $shippedAt?->format('M d, Y') : null,
+                        'time' => $shippedDone ? $shippedAt?->format('h:i A') : null,
+                        'timestamp' => $shippedDone ? $shippedAt?->format('M d, Y h:i A') : null,
+                        'completed' => $shippedDone,
+                    ],
+                    [
+                        'key' => 'delivered',
+                        'title' => 'Delivered',
+                        'date' => $deliveredDone ? $deliveredAt?->format('M d, Y') : null,
+                        'time' => $deliveredDone ? $deliveredAt?->format('h:i A') : null,
+                        'timestamp' => $deliveredDone ? $deliveredAt?->format('M d, Y h:i A') : null,
+                        'completed' => $deliveredDone,
+                    ],
+                ];
+            })(),
             'can_cancel' => in_array(strtolower($order->status), self::CANCELABLE_STATUSES, true),
             'can_return' => in_array(strtolower($order->status), ['delivered', 'completed'], true),
             'can_dispute' => ! in_array(strtolower($order->status), ['cancelled', 'refunded'], true),

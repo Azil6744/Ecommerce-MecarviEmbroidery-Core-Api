@@ -134,30 +134,41 @@ class EcommerceReturnController extends Controller
         $order = $this->resolveOrder($request, $orderIdentifier);
 
         if (! $order) {
-            $orderNum = (string) ($validated['order_number'] ?: ($orderIdentifier ?: ('#ORD-' . date('Y') . '-' . rand(10000, 99999))));
-            $order = EcommerceOrder::create([
-                'order_number' => $orderNum,
-                'user_id' => optional($request->user())->id,
-                'customer_name' => optional($request->user())->name ?: 'Customer',
-                'customer_email' => optional($request->user())->email ?: 'customer@example.com',
-                'total_amount' => (float) ($validated['refund_amount'] ?: 89.98),
-                'subtotal' => (float) ($validated['refund_amount'] ?: 89.98),
-                'status' => 'delivered',
-                'payment_method' => $validated['refund_method'] ?: 'Visa ending in 4242',
-                'currency' => 'USD',
-            ]);
+            return response()->json([
+                'success' => false,
+                'message' => 'Order not found or does not belong to your account.',
+            ], 404);
         }
 
-        if ($this->hasOpenReturn($order)) {
-            $existing = EcommerceReturn::where('order_id', $order->id)
-                ->whereNotIn('status', ['rejected', 'cancelled'])
-                ->first();
-            if ($existing) {
-                return response()->json([
-                    'success' => true,
-                    'message' => 'Return request already exists for this order.',
-                    'data' => $this->returnPayload($existing),
-                ], 200);
+        $normalizedItems = $this->normalizeReturnItems($order, $validated['return_items'] ?? null);
+
+        // Per-item duplicate/quantity validation (allows returning other unreturned items from the same order)
+        $existingReturns = EcommerceReturn::where('order_id', $order->id)
+            ->whereNotIn(\DB::raw('LOWER(status)'), ['rejected', 'cancelled', 'declined'])
+            ->get();
+        $alreadyReturnedQty = [];
+        foreach ($existingReturns as $er) {
+            foreach ((array) ($er->return_items ?? []) as $eri) {
+                $oid = (int) ($eri['order_item_id'] ?? $eri['id'] ?? 0);
+                if ($oid > 0) {
+                    $alreadyReturnedQty[$oid] = ($alreadyReturnedQty[$oid] ?? 0) + (int) ($eri['quantity'] ?? $eri['qty'] ?? 1);
+                }
+            }
+        }
+
+        $orderItemsById = $order->items()->get()->keyBy('id');
+        foreach ($normalizedItems as $ni) {
+            $oid = (int) ($ni['order_item_id'] ?? 0);
+            if ($oid > 0 && $orderItemsById->has($oid)) {
+                $purchased = (int) $orderItemsById->get($oid)->quantity;
+                $prior = (int) ($alreadyReturnedQty[$oid] ?? 0);
+                $reqQty = (int) ($ni['quantity'] ?? 1);
+                if ($prior + $reqQty > $purchased) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => ($ni['product_name'] ?? 'This item') . ' has already been requested for return.',
+                    ], 422);
+                }
             }
         }
 
@@ -171,7 +182,6 @@ class EcommerceReturnController extends Controller
             $evidenceUrls = $request->photos;
         }
 
-        $normalizedItems = $this->normalizeReturnItems($order, $validated['return_items'] ?? null);
         $itemsSubtotal = 0;
         foreach ($normalizedItems as $it) {
             $qty = (int) ($it['quantity'] ?? 1);
@@ -179,10 +189,10 @@ class EcommerceReturnController extends Controller
             $itemsSubtotal += ($qty * $price);
         }
         if ($itemsSubtotal <= 0) {
-            $itemsSubtotal = (float) ($order->subtotal ?: $order->total_amount ?: 89.98);
+            $itemsSubtotal = (float) ($order->subtotal ?: $order->total_amount ?: 0);
         }
 
-        $refundAmount = isset($validated['refund_amount']) ? (float) $validated['refund_amount'] : $itemsSubtotal;
+        $refundAmount = $itemsSubtotal;
         $reason = $validated['reason'] ?: 'Return requested by customer';
         $customerNotes = $validated['customer_notes'] ?? $validated['additional_details'] ?? $validated['additionalDetails'] ?? null;
 
@@ -280,19 +290,10 @@ class EcommerceReturnController extends Controller
         ]);
 
         if (! $item) {
-            // Handle mock/demo return IDs gracefully
             return response()->json([
-                'success' => true,
-                'message' => 'Return request cancelled successfully.',
-                'data' => [
-                    'id' => $id,
-                    'return_number' => (string) $id,
-                    'status' => 'cancelled',
-                    'cancellation_reason' => $validated['cancellation_reason'] ?? 'Issue has been resolved',
-                    'cancellation_details' => $validated['cancellation_details'] ?? null,
-                    'cancelled_at' => now()->toIso8601String(),
-                ],
-            ]);
+                'success' => false,
+                'message' => 'Return request not found.',
+            ], 404);
         }
 
         if (! $this->canAccess($request, $item)) {
@@ -501,18 +502,10 @@ class EcommerceReturnController extends Controller
 
     public function destroy(Request $request, $id)
     {
-        $item = $this->resolveReturn($id);
-
-        if (! $item) {
-            return response()->json(['success' => false, 'message' => 'Return request not found.'], 404);
-        }
-
-        if (! $this->canAccess($request, $item)) {
-            return response()->json(['success' => false, 'message' => 'Unauthorized'], 403);
-        }
-
-        $item->delete();
-        return response()->json(['success' => true, 'message' => 'Deleted successfully']);
+        return response()->json([
+            'success' => false,
+            'message' => 'Return and replacement records cannot be permanently deleted.',
+        ], 403);
     }
 
     private function resolveOrder(Request $request, string|int|null $id): ?EcommerceOrder
@@ -610,7 +603,7 @@ class EcommerceReturnController extends Controller
     {
         $user = $request->user();
         if (! $user) {
-            return true;
+            return false;
         }
 
         $isAdmin = false;
@@ -622,7 +615,7 @@ class EcommerceReturnController extends Controller
             $isAdmin = in_array($user->role ?? null, ['super_admin', 'admin', 'editor']);
         }
 
-        return $isAdmin || ! $return->user_id || (int) $return->user_id === (int) $user->id;
+        return $isAdmin || ($return->user_id && (int) $return->user_id === (int) $user->id);
     }
 
     private function hasOpenReturn(EcommerceOrder $order): bool
@@ -639,17 +632,26 @@ class EcommerceReturnController extends Controller
     private function normalizeReturnItems(EcommerceOrder $order, ?array $items): array
     {
         if ($items) {
-            return array_values(array_map(function ($item) {
+            $order->loadMissing('items');
+            $byId = $order->items->keyBy('id');
+
+            return array_values(array_map(function ($item) use ($byId) {
+                $oid = $item['order_item_id'] ?? $item['id'] ?? null;
+                $orig = $oid ? $byId->get((int) $oid) : null;
+                $unitPrice = $orig
+                    ? (float) $orig->unit_price
+                    : (float) ($item['unit_price'] ?? $item['price'] ?? 0);
+
                 return [
-                    'order_item_id' => $item['order_item_id'] ?? $item['id'] ?? null,
-                    'product_name' => $item['product_name'] ?? $item['name'] ?? 'Mecarvi Custom Item',
-                    'product_sku' => $item['product_sku'] ?? $item['sku'] ?? 'SKU-001',
+                    'order_item_id' => $oid,
+                    'product_name' => $orig?->product_name ?? $item['product_name'] ?? $item['name'] ?? 'Mecarvi Custom Item',
+                    'product_sku' => $orig?->product_sku ?? $item['product_sku'] ?? $item['sku'] ?? 'SKU-001',
                     'variant' => $item['variant'] ?? 'Standard',
                     'quantity' => max(1, (int) ($item['quantity'] ?? $item['returnQty'] ?? $item['qty'] ?? 1)),
-                    'unit_price' => (float) ($item['unit_price'] ?? $item['price'] ?? 49.99),
-                    'price' => (float) ($item['unit_price'] ?? $item['price'] ?? 49.99),
+                    'unit_price' => $unitPrice,
+                    'price' => $unitPrice,
                     'reason' => $item['reason'] ?? 'Return requested',
-                    'image' => $item['image'] ?? 'https://images.unsplash.com/photo-1556905055-8f358a7a47b2?w=150&auto=format&fit=crop&q=80',
+                    'image' => $item['image'] ?? null,
                 ];
             }, $items));
         }
@@ -708,16 +710,21 @@ class EcommerceReturnController extends Controller
         $approvedOnTime = $approvedAt ? $approvedAt->format('h:i A') : '09:30 AM';
         $deadline = $return->return_window_deadline ? $return->return_window_deadline->format('M d, Y') : now()->addDays(7)->format('M d, Y');
 
+        $orderItemsById = $order ? $order->items->keyBy('id') : collect();
         // Formatted items array for Approved Return page
-        $approvedItems = array_map(function ($it, $idx) {
+        $approvedItems = array_map(function ($it, $idx) use ($orderItemsById) {
+            $oid = !empty($it['order_item_id']) ? (int) $it['order_item_id'] : null;
+            $orig = $oid ? $orderItemsById->get($oid) : null;
             $qty = (int) ($it['quantity'] ?? 1);
-            $price = (float) ($it['unit_price'] ?? $it['price'] ?? 49.99);
+            $price = $orig ? (float) $orig->unit_price : (float) ($it['unit_price'] ?? $it['price'] ?? 0);
+            $origImages = $orig?->product?->images;
+            $img = $orig?->product?->image_url ?? (is_array($origImages) ? ($origImages[0] ?? null) : null) ?? $it['image'] ?? null;
             return [
                 'id' => $it['order_item_id'] ?? ('item-' . ($idx + 1)),
-                'name' => $it['product_name'] ?? ('Mecarvi Custom Item #' . ($idx + 1)),
+                'name' => $orig?->product_name ?? $it['product_name'] ?? ('Mecarvi Custom Item #' . ($idx + 1)),
                 'variant' => $it['variant'] ?? 'Standard',
-                'sku' => $it['product_sku'] ?? ('SKU-' . rand(1000, 9999)),
-                'image' => $it['image'] ?? 'https://images.unsplash.com/photo-1556905055-8f358a7a47b2?w=150&auto=format&fit=crop&q=80',
+                'sku' => $orig?->product_sku ?? $it['product_sku'] ?? ('SKU-' . rand(1000, 9999)),
+                'image' => $img ?: '/assets/images/returns/hoodie.png',
                 'qty' => $qty,
                 'price' => $price,
                 'reason' => $it['reason'] ?? 'Return requested',
