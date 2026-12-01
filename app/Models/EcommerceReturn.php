@@ -105,7 +105,8 @@ class EcommerceReturn extends Model
     protected static function booted()
     {
         static::updated(function ($return) {
-            $trigger = ['approved', 'completed', 'refunded'];
+            // Approving a return only authorizes sending the item back; commission changes when money is refunded.
+            $trigger = ['completed', 'refunded'];
 
             // Replacements must never trigger refund commission clawbacks
             if (in_array(strtolower((string) $return->resolution), ['replacement', 'different_product'], true)
@@ -113,7 +114,7 @@ class EcommerceReturn extends Model
                 return;
             }
 
-            // Deduct once per return: only on the transition INTO approved/completed/refunded,
+            // Deduct once per return: only on the transition INTO completed/refunded,
             // never on later moves between them (previously every move deducted again).
             if (!$return->wasChanged('status')
                 || !in_array($return->status, $trigger, true)

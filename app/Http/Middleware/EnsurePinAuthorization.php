@@ -33,7 +33,7 @@ class EnsurePinAuthorization
             ?: $request->input('pin_authorization_token');
 
         if (! is_string($token) || trim($token) === '') {
-            if (config('app.env') === 'local' || config('app.env') === 'testing') {
+            if (\App\Support\LocalDevelopment::allowsOrTesting($request)) {
                 Log::info('Bypassing PIN verification in local/testing environment.');
                 return $next($request);
             }

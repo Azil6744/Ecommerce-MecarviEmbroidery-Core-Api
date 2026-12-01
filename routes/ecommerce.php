@@ -42,6 +42,7 @@ Route::prefix('ecommerce')->group(function () {
         ->middleware('central.auth:optional');
     Route::post('/deals/{idOrSlug}/view', [\App\Http\Controllers\Api\Admin\DealController::class, 'recordView'])
         ->middleware('throttle:30,1');
+    Route::get('/checkout/card-config', [\App\Http\Controllers\Api\Ecommerce\CheckoutController::class, 'cardConfig']);
     Route::post('/checkout/deal-preview', [\App\Http\Controllers\Api\Ecommerce\CheckoutController::class, 'dealPreview'])
         ->middleware('central.auth:optional');
     // Customer logo for the deal bundle builder (signed-in customers).
@@ -53,14 +54,11 @@ Route::prefix('ecommerce')->group(function () {
     Route::get('/charities', [\App\Http\Controllers\Api\Admin\CharityController::class, 'publicIndex']);
     Route::get('/tips-config', [\App\Http\Controllers\Api\Admin\EcommerceConfigController::class, 'getTips']);
     Route::get('/packaging-config', [\App\Http\Controllers\Api\Admin\EcommerceConfigController::class, 'getPackaging']);
-    Route::post('/packaging-config', [\App\Http\Controllers\Api\Admin\EcommerceConfigController::class, 'savePackaging'])
-        ->middleware('central.auth:optional');
+    // Saving prices is staff only: POST /admin/packaging-config.
     Route::get('/turnaround-config', [\App\Http\Controllers\Api\Admin\EcommerceConfigController::class, 'getTurnaround']);
-    Route::post('/turnaround-config', [\App\Http\Controllers\Api\Admin\EcommerceConfigController::class, 'saveTurnaround'])
-        ->middleware('central.auth:optional');
+    // Saving prices is staff only: POST /admin/turnaround-config.
     Route::get('/turnaround-times', [\App\Http\Controllers\Api\Admin\EcommerceConfigController::class, 'getTurnaround']);
-    Route::post('/turnaround-times', [\App\Http\Controllers\Api\Admin\EcommerceConfigController::class, 'saveTurnaround'])
-        ->middleware('central.auth:optional');
+    // Saving prices is staff only: POST /admin/turnaround-times.
     Route::get('/loyalty-config', [\App\Http\Controllers\Api\Admin\EcommerceConfigController::class, 'getLoyalty']);
     Route::get('/tax-config', [\App\Http\Controllers\Api\Admin\EcommerceConfigController::class, 'getPublicTaxConfig']);
     Route::post('/calculate-tax', [\App\Http\Controllers\Api\Ecommerce\CheckoutController::class, 'calculateTaxPreview'])
@@ -161,6 +159,8 @@ Route::prefix('ecommerce')->group(function () {
         ->middleware('central.auth:optional');
 
     // Order Verifications (Customer Routes)
+    Route::get('/order-verification-documents/{verification}/{document}', [\App\Http\Controllers\Api\Customer\OrderVerificationController::class, 'document'])
+        ->middleware('signed:relative')->whereNumber('verification')->name('order-verification.document');
     Route::get('/order-verifications', [\App\Http\Controllers\Api\Customer\OrderVerificationController::class, 'index'])
         ->middleware('central.auth:optional');
     Route::get('/order-verifications/{id}', [\App\Http\Controllers\Api\Customer\OrderVerificationController::class, 'show'])
@@ -313,6 +313,8 @@ Route::prefix('ecommerce')->group(function () {
         // Order Replacements (Customer / Business)
         Route::get('replacements/policy', [\App\Http\Controllers\Api\Ecommerce\EcommerceReplacementController::class, 'policy']);
         Route::get('replacements/stats', [\App\Http\Controllers\Api\Ecommerce\EcommerceReplacementController::class, 'stats']);
+        Route::get('replacements/eligibility/{order}', [\App\Http\Controllers\Api\Ecommerce\EcommerceReplacementController::class, 'eligibility']);
+        Route::post('replacements/{id}/messages', [\App\Http\Controllers\Api\Ecommerce\EcommerceReplacementController::class, 'message']);
         Route::post('replacements/{id}/respond', [\App\Http\Controllers\Api\Ecommerce\EcommerceReplacementController::class, 'respond']);
         Route::post('replacements/{id}/tracking', [\App\Http\Controllers\Api\Ecommerce\EcommerceReplacementController::class, 'uploadReturnTracking']);
         Route::post('replacements/{id}/withdraw', [\App\Http\Controllers\Api\Ecommerce\EcommerceReplacementController::class, 'withdraw']);
@@ -421,6 +423,7 @@ Route::prefix('ecommerce')->group(function () {
         Route::get('/admin/orders/stats', [\App\Http\Controllers\Api\Admin\AdminOrderController::class, 'stats']);
         Route::get('/admin/orders/{order}', [\App\Http\Controllers\Api\Admin\AdminOrderController::class, 'show']);
         Route::put('/admin/orders/{order}/status', [\App\Http\Controllers\Api\Admin\AdminOrderController::class, 'updateStatus']);
+        Route::put('/admin/orders/{order}/tracking', [\App\Http\Controllers\Api\Admin\AdminOrderController::class, 'updateTracking']);
         Route::delete('/admin/orders/{order}', [\App\Http\Controllers\Api\Admin\AdminOrderController::class, 'destroy']);
 
         // Reviews Management
@@ -448,14 +451,18 @@ Route::prefix('ecommerce')->group(function () {
         Route::get('/admin/moderation-logs', [\App\Http\Controllers\Api\Admin\ModerationActivityLogController::class, 'index']);
 
         // Returns & Refunds Management
-        Route::get('/admin/returns/stats', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'stats']);
-        Route::get('/admin/returns', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'index']);
-        Route::get('/admin/returns/{return}', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'show']);
-        Route::put('/admin/returns/{return}/status', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'updateStatus']);
-        Route::post('/admin/returns/{return}/approve', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'approve']);
-        Route::post('/admin/returns/{return}/decline', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'decline']);
-        Route::post('/admin/returns/{return}/request-info', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'requestInfo']);
-        Route::put('/admin/returns/{return}/note', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'updateNote']);
+        Route::withoutMiddleware(\App\Http\Middleware\AdminOnly::class)->group(function () {
+            Route::get('/admin/returns/stats', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'stats']);
+            Route::get('/admin/returns', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'index']);
+            Route::get('/admin/returns/{return}', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'show']);
+            Route::put('/admin/returns/{return}/status', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'updateStatus']);
+            Route::post('/admin/returns/{return}/approve', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'approve']);
+            Route::post('/admin/returns/{return}/decline', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'decline']);
+            Route::post('/admin/returns/{return}/receive', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'markReceived']);
+            Route::post('/admin/returns/{return}/inspect', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'recordInspection']);
+            Route::post('/admin/returns/{return}/request-info', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'requestInfo']);
+            Route::put('/admin/returns/{return}/note', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'updateNote']);
+        });
 
         // Order Intakes Management
         Route::get('/admin/order-intakes', [\App\Http\Controllers\Api\Admin\AdminOrderIntakeController::class, 'index']);
@@ -465,35 +472,48 @@ Route::prefix('ecommerce')->group(function () {
         Route::delete('/admin/order-intakes/{id}', [\App\Http\Controllers\Api\Admin\AdminOrderIntakeController::class, 'destroy']);
 
         // Replacements Management
-        Route::get('/admin/replacements/settings', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'getSettings']);
-        Route::post('/admin/replacements/settings', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'saveSettings']);
-        Route::get('/admin/replacements/stats', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'stats']);
-        Route::get('/admin/replacements', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'index']);
-        Route::get('/admin/replacements/{id}', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'show']);
-        Route::post('/admin/replacements/{id}/review', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'startReview']);
-        Route::post('/admin/replacements/{id}/approve', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'approve']);
-        Route::post('/admin/replacements/{id}/confirm-return-received', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'confirmReturnReceived']);
-        Route::post('/admin/replacements/{id}/decline', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'decline']);
-        Route::post('/admin/replacements/{id}/request-details', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'requestDetails']);
-        Route::post('/admin/replacements/{id}/escalate', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'escalate']);
-        Route::post('/admin/replacements/{id}/ship', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'ship']);
-        Route::post('/admin/replacements/{id}/complete', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'complete']);
-        Route::post('/admin/replacements/{id}/messages', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'sendMessage']);
-        Route::put('/admin/replacements/{id}/note', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'updateNote']);
-        Route::post('/admin/replacements/{id}/supporting-docs', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'uploadSupportingDocs']);
-        Route::delete('/admin/replacements/{id}', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'destroy']);
+        Route::withoutMiddleware(\App\Http\Middleware\AdminOnly::class)->group(function () {
+            Route::get('/admin/replacements/settings', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'getSettings']);
+            Route::post('/admin/replacements/settings', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'saveSettings']);
+            Route::get('/admin/replacements/exceptions', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'exceptions']);
+            Route::post('/admin/replacements/exceptions', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'grantException']);
+            Route::get('/admin/replacements/stats', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'stats']);
+            Route::get('/admin/replacements', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'index']);
+            Route::get('/admin/replacements/{id}', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'show']);
+            Route::post('/admin/replacements/{id}/review', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'startReview']);
+            Route::post('/admin/replacements/{id}/approve', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'approve']);
+            Route::post('/admin/replacements/{id}/confirm-return-received', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'confirmReturnReceived']);
+            Route::post('/admin/replacements/{id}/decline', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'decline']);
+            Route::post('/admin/replacements/{id}/request-details', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'requestDetails']);
+            Route::post('/admin/replacements/{id}/escalate', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'escalate']);
+            Route::post('/admin/replacements/{id}/return-to-review', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'returnToReview']);
+            Route::post('/admin/replacements/{id}/verify-address', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'verifyAddress']);
+            Route::post('/admin/replacements/{id}/shipping-fee', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'shippingFee']);
+            Route::post('/admin/replacements/{id}/advance', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'advance']);
+            Route::post('/admin/replacements/{id}/account-flag', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'accountFlag']);
+            Route::post('/admin/replacements/{id}/ship', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'ship']);
+            Route::post('/admin/replacements/{id}/complete', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'complete']);
+            Route::post('/admin/replacements/{id}/messages', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'sendMessage']);
+            Route::put('/admin/replacements/{id}/note', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'updateNote']);
+            Route::post('/admin/replacements/{id}/supporting-docs', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'uploadSupportingDocs']);
+            Route::delete('/admin/replacements/{id}', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'destroy']);
+        });
 
         // Dedicated Refunds Routes
-        Route::get('/admin/refunds/stats', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'stats']);
-        Route::get('/admin/refunds/settings', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'getSettings']);
-        Route::post('/admin/refunds/settings', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'saveSettings']);
-        Route::get('/admin/refunds', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'index']);
-        Route::get('/admin/refunds/{return}', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'show']);
-        Route::put('/admin/refunds/{return}/status', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'updateStatus']);
-        Route::post('/admin/refunds/{return}/approve', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'approve']);
-        Route::post('/admin/refunds/{return}/decline', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'decline']);
-        Route::post('/admin/refunds/{return}/request-info', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'requestInfo']);
-        Route::put('/admin/refunds/{return}/note', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'updateNote']);
+        Route::withoutMiddleware(\App\Http\Middleware\AdminOnly::class)->group(function () {
+            Route::get('/admin/refunds/stats', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'stats']);
+            Route::get('/admin/refunds/settings', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'getSettings']);
+            Route::post('/admin/refunds/settings', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'saveSettings']);
+            Route::get('/admin/refunds', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'index']);
+            Route::get('/admin/refunds/{return}', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'show']);
+            Route::put('/admin/refunds/{return}/status', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'updateStatus']);
+            Route::post('/admin/refunds/{return}/approve', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'approve']);
+            Route::post('/admin/refunds/{return}/decline', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'decline']);
+            Route::post('/admin/refunds/{return}/receive', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'markReceived']);
+            Route::post('/admin/refunds/{return}/inspect', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'recordInspection']);
+            Route::post('/admin/refunds/{return}/request-info', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'requestInfo']);
+            Route::put('/admin/refunds/{return}/note', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'updateNote']);
+        });
 
         // Quotations Management
         Route::get('/admin/quotations', [\App\Http\Controllers\Api\Admin\AdminQuotationController::class, 'index']);

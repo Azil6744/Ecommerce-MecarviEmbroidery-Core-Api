@@ -1144,6 +1144,7 @@ Route::prefix('v1')->group(function () {
         Route::get('/admin/orders/stats', [AdminOrderController::class, 'stats']);
         Route::get('/admin/orders/{id}', [AdminOrderController::class, 'show']);
         Route::match(['put', 'patch'], '/admin/orders/{id}/status', [AdminOrderController::class, 'updateStatus']);
+        Route::put('/admin/orders/{id}/tracking', [AdminOrderController::class, 'updateTracking']);
         Route::post('/admin/orders/{id}/notes', [AdminOrderController::class, 'addNote']);
         Route::delete('/admin/orders/{id}', [AdminOrderController::class, 'destroy']);
 
@@ -1165,15 +1166,17 @@ Route::prefix('v1')->group(function () {
         Route::post('/order-verifications/{id}/documents', [\App\Http\Controllers\Api\Customer\OrderVerificationController::class, 'uploadDocuments']);
         Route::post('/order-verifications/{id}/notes', [\App\Http\Controllers\Api\Customer\OrderVerificationController::class, 'addNote']);
 
-        Route::get('/admin/order-verifications', [\App\Http\Controllers\Api\Admin\OrderVerificationController::class, 'index']);
-        Route::post('/admin/order-verifications', [\App\Http\Controllers\Api\Admin\OrderVerificationController::class, 'store']);
-        Route::get('/admin/order-verifications/{id}', [\App\Http\Controllers\Api\Admin\OrderVerificationController::class, 'show']);
-        Route::put('/admin/order-verifications/{id}/status', [\App\Http\Controllers\Api\Admin\OrderVerificationController::class, 'updateStatus']);
-        Route::post('/admin/order-verifications/{id}/approve', [\App\Http\Controllers\Api\Admin\OrderVerificationController::class, 'approve']);
-        Route::post('/admin/order-verifications/{id}/decline', [\App\Http\Controllers\Api\Admin\OrderVerificationController::class, 'decline']);
-        Route::post('/admin/order-verifications/{id}/request-additional', [\App\Http\Controllers\Api\Admin\OrderVerificationController::class, 'requestAdditional']);
-        Route::post('/admin/order-verifications/{id}/notes', [\App\Http\Controllers\Api\Admin\OrderVerificationController::class, 'addNote']);
-        Route::delete('/admin/order-verifications/{id}', [\App\Http\Controllers\Api\Admin\OrderVerificationController::class, 'destroy']);
+        Route::withoutMiddleware(\App\Http\Middleware\AdminOnly::class)->middleware(\App\Http\Middleware\EnsureAdminMfaVerified::class)->group(function () {
+            Route::get('/admin/order-verifications', [\App\Http\Controllers\Api\Admin\OrderVerificationController::class, 'index']);
+            Route::post('/admin/order-verifications', [\App\Http\Controllers\Api\Admin\OrderVerificationController::class, 'store']);
+            Route::get('/admin/order-verifications/{id}', [\App\Http\Controllers\Api\Admin\OrderVerificationController::class, 'show']);
+            Route::put('/admin/order-verifications/{id}/status', [\App\Http\Controllers\Api\Admin\OrderVerificationController::class, 'updateStatus']);
+            Route::post('/admin/order-verifications/{id}/approve', [\App\Http\Controllers\Api\Admin\OrderVerificationController::class, 'approve']);
+            Route::post('/admin/order-verifications/{id}/decline', [\App\Http\Controllers\Api\Admin\OrderVerificationController::class, 'decline']);
+            Route::post('/admin/order-verifications/{id}/request-additional', [\App\Http\Controllers\Api\Admin\OrderVerificationController::class, 'requestAdditional']);
+            Route::post('/admin/order-verifications/{id}/notes', [\App\Http\Controllers\Api\Admin\OrderVerificationController::class, 'addNote']);
+            Route::delete('/admin/order-verifications/{id}', [\App\Http\Controllers\Api\Admin\OrderVerificationController::class, 'destroy']);
+        });
 
         // Customer Verifications
         Route::get('/admin/customer-verifications/stats', [\App\Http\Controllers\Api\Admin\CustomerVerificationController::class, 'stats']);
@@ -3235,9 +3238,11 @@ Route::prefix('v1')->group(function () {
             Route::get('/admin/moderation-logs', [\App\Http\Controllers\Api\Admin\ModerationActivityLogController::class, 'index']);
 
             // Admin Order Replacements Management (v1)
-            Route::prefix('admin/replacements')->group(function () {
+            Route::prefix('admin/replacements')->withoutMiddleware(\App\Http\Middleware\AdminOnly::class)->middleware(\App\Http\Middleware\EnsureAdminMfaVerified::class)->group(function () {
                 Route::get('/settings', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'getSettings']);
                 Route::post('/settings', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'saveSettings']);
+                Route::get('/exceptions', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'exceptions']);
+                Route::post('/exceptions', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'grantException']);
                 Route::get('/stats', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'stats']);
                 Route::get('/', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'index']);
                 Route::get('/{id}', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'show']);
@@ -3247,6 +3252,11 @@ Route::prefix('v1')->group(function () {
                 Route::post('/{id}/decline', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'decline']);
                 Route::post('/{id}/request-details', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'requestDetails']);
                 Route::post('/{id}/escalate', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'escalate']);
+                Route::post('/{id}/return-to-review', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'returnToReview']);
+                Route::post('/{id}/verify-address', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'verifyAddress']);
+                Route::post('/{id}/shipping-fee', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'shippingFee']);
+                Route::post('/{id}/advance', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'advance']);
+                Route::post('/{id}/account-flag', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'accountFlag']);
                 Route::post('/{id}/ship', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'ship']);
                 Route::post('/{id}/complete', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'complete']);
                 Route::post('/{id}/messages', [\App\Http\Controllers\Api\Admin\AdminReplacementController::class, 'sendMessage']);

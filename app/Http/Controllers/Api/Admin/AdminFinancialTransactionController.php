@@ -293,7 +293,7 @@ class AdminFinancialTransactionController extends Controller
                 'source_id' => $return->id,
                 'reference' => $return->return_number ?: $return->order_number,
                 'type' => 'Refund',
-                'direction' => in_array(strtolower($return->status), ['approved', 'completed', 'refunded'], true) ? 'outgoing' : 'neutral',
+                'direction' => in_array(strtolower($return->status), ['completed', 'refunded'], true) ? 'outgoing' : 'neutral',
                 'customer_name' => $return->customer_name ?: optional($return->user)->name,
                 'customer_email' => optional($return->user)->email,
                 'description' => $return->reason ?: 'Return refund',

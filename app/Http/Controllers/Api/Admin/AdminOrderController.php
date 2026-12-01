@@ -17,8 +17,12 @@ class AdminOrderController extends Controller
         'proof_ready',
         'proof_revision',
         'approved',
+        'on_hold',
         'in_production',
+        'quality_control',
+        'ready_for_pickup',
         'shipped',
+        'out_for_delivery',
         'delivered',
         'completed',
         'cancelled',
@@ -148,7 +152,7 @@ class AdminOrderController extends Controller
         try {
             $request->validate([
                 'status' => 'required|in:' . implode(',', self::ORDER_STATUSES),
-                'payment_status' => 'nullable|in:unpaid,paid,failed,refunded,partially_refunded,voided',
+                'payment_status' => 'nullable|in:unpaid,paid,failed,refunded,partially_refunded,voided,complimentary',
                 'tracking_carrier' => 'nullable|string|max:255',
                 'tracking_number' => 'nullable|string|max:255',
                 'tracking_url' => 'nullable|string|max:1000',
@@ -160,6 +164,22 @@ class AdminOrderController extends Controller
             if (! $order) {
                 return response()->json(['success' => false, 'message' => 'Order not found.'], 404);
             }
+            if ($order->is_replacement) {
+                // Zero balance, so there is no payment status to change; stages cannot be skipped.
+                $request->offsetUnset('payment_status');
+                try {
+                    app(\App\Services\ReplacementOrderService::class)->assertTransition($order, (string) $order->status, (string) $request->status);
+                } catch (\App\Exceptions\ReplacementException $e) {
+                    return $e->render();
+                }
+            }
+            try {
+                $this->assertStatusChange($order, strtolower((string) $request->status));
+                \App\Services\OrderVerificationService::assertNotHeld($order, (string) $request->status);
+                \App\Services\ReplacementOrderService::assertOriginalMayClose($order, (string) $request->status, (string) ($request->payment_status ?? $order->payment_status));
+            } catch (\App\Exceptions\ReplacementException $e) {
+                return $e->render();
+            }
             $previousStatus = strtolower((string) $order->status);
             $previousPaymentStatus = strtolower((string) $order->payment_status);
             $payload = $request->only([
@@ -170,6 +190,8 @@ class AdminOrderController extends Controller
                 'tracking_url',
                 'estimated_delivery_at',
             ]);
+
+            $payload = array_filter($payload, fn ($value) => $value !== null && $value !== '');
 
             if ($request->status === 'shipped' && ! $order->shipped_at) {
                 $payload['shipped_at'] = now();
@@ -312,9 +334,62 @@ class AdminOrderController extends Controller
                 'message' => 'Order status updated.',
                 'data' => ['order' => $this->orderPayload($order->fresh(['user', 'items.product', 'proofs', 'verifications', 'statusEvents']))],
             ]);
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            throw $e;
         } catch (\Exception $e) {
             return response()->json(['success' => false, 'message' => 'Failed to update order.', 'error' => config('app.debug') ? $e->getMessage() : null], 500);
         }
+    }
+
+    /** A finished order is not reopened, and a closed one stays closed. */
+    private function assertStatusChange(EcommerceOrder $order, string $to): void
+    {
+        $from = strtolower((string) $order->status);
+        $closed = ['cancelled', 'refunded', 'voided', 'void'];
+        if ($from === $to) {
+            return;
+        }
+        if (in_array($from, $closed, true) && ! in_array($to, $closed, true)) {
+            throw new \App\Exceptions\OrderRuleException('This order is closed ("' . $from . '") and cannot be reopened.');
+        }
+        if (in_array($from, ['delivered', 'completed'], true) && ! in_array($to, array_merge(['delivered', 'completed'], $closed), true)) {
+            throw new \App\Exceptions\OrderRuleException('This order was already delivered, so it cannot go back to "' . str_replace('_', ' ', $to) . '".');
+        }
+    }
+
+    /** Carrier, tracking number and delivery date, without changing the status. */
+    public function updateTracking(Request $request, $id)
+    {
+        $validated = $request->validate([
+            'tracking_carrier' => 'required|string|max:255',
+            'tracking_number' => 'required|string|max:255',
+            'tracking_url' => 'nullable|url:http,https|max:1000',
+            'estimated_delivery_at' => 'nullable|date',
+        ]);
+        $order = $this->resolveOrder($id);
+        if (! $order) {
+            return response()->json(['success' => false, 'message' => 'Order not found.'], 404);
+        }
+        if (! in_array(strtolower((string) $order->status), ['shipped', 'out_for_delivery', 'delivered', 'completed'], true)) {
+            return response()->json(['success' => false, 'message' => 'Tracking can be added once the order is shipped.'], 422);
+        }
+        $order->update($validated);
+        if ($order->is_replacement && $order->replacementRequest) {
+            $order->replacementRequest->update(['replacement_tracking_carrier' => $validated['tracking_carrier'], 'replacement_tracking_number' => $validated['tracking_number']]);
+            $order->replacementRequest->recordAudit('tracking_updated', null, $validated, $request->user());
+        }
+        $order->statusEvents()->create([
+            'user_id' => $request->user()?->id,
+            'status' => strtolower((string) $order->status),
+            'label' => 'Tracking updated',
+            'note' => $validated['tracking_carrier'] . ': ' . $validated['tracking_number'],
+        ]);
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Tracking saved.',
+            'data' => ['order' => $this->orderPayload($order->fresh(['user', 'items.product', 'proofs', 'verifications', 'statusEvents']))],
+        ]);
     }
 
     /**
@@ -398,7 +473,7 @@ class AdminOrderController extends Controller
         try {
             $total = EcommerceOrder::count();
             $pending = EcommerceOrder::whereIn('status', ['pending', 'payment_pending', 'confirmed'])->count();
-            $processing = EcommerceOrder::whereIn('status', ['processing', 'in_production', 'proof_ready', 'proof_revision', 'approved'])->count();
+            $processing = EcommerceOrder::whereIn('status', ['processing', 'in_production', 'quality_control', 'ready_for_pickup', 'proof_ready', 'proof_revision', 'approved'])->count();
             $shipped = EcommerceOrder::whereIn('status', ['shipped', 'out_for_delivery'])->count();
             $delivered = EcommerceOrder::whereIn('status', ['delivered', 'completed'])->count();
             $cancelled = EcommerceOrder::whereIn('status', ['cancelled', 'refunded', 'voided', 'void'])->count();
@@ -612,7 +687,7 @@ class AdminOrderController extends Controller
                 'created_at' => optional($p->created_at)->toIso8601String(),
                 'updated_at' => optional($p->updated_at)->toIso8601String(),
             ])->values() : [],
-            'verifications' => $order->verifications,
+            'verifications' => $order->verifications ? $order->verifications->map(fn ($v) => \App\Services\OrderVerificationService::adminPayload($v->setRelation('order', null)))->values() : [],
             'status_events' => $order->statusEvents ? $order->statusEvents->map(fn ($ev) => [
                 'id' => $ev->id,
                 'order_id' => $ev->order_id,

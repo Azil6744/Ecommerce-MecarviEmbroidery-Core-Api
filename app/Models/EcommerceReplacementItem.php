@@ -12,6 +12,7 @@ class EcommerceReplacementItem extends Model
     protected $fillable = [
         'replacement_id',
         'original_order_item_id',
+        'root_order_item_id',
         'product_id',
         'product_name',
         'sku',
@@ -34,6 +35,14 @@ class EcommerceReplacementItem extends Model
         'approved_qty' => 'integer',
         'unit_price' => 'decimal:2',
     ];
+
+    protected static function booted(): void
+    {
+        static::creating(function (self $item) {
+            $item->root_order_item_id ??= $item->original_order_item_id;
+        });
+        static::deleting(fn () => throw new \LogicException('Replacement records cannot be deleted.'));
+    }
 
     public function replacement()
     {

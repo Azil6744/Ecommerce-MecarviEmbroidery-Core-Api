@@ -97,10 +97,12 @@ class WalletSystemIntegrationTest extends TestCase
             ], 200),
         ]);
 
+        \App\Models\ShippingMethod::firstOrCreate(['code' => 'express'], ['name' => 'Express', 'base_rate' => 10, 'is_active' => true]);
         $checkoutResponse = $this
             ->withHeaders($this->centralAuthHeadersFor($customer))
             ->postJson('/api/ecommerce/checkout', [
                 'payment_method' => 'wallet',
+                'shipping_method' => 'express',
                 'shipping_amount' => 10.00,
                 'tax_amount' => 5.00,
                 'total_amount' => 65.00,
@@ -153,10 +155,12 @@ class WalletSystemIntegrationTest extends TestCase
             ], 200),
         ]);
 
+        \App\Models\ShippingMethod::firstOrCreate(['code' => 'express'], ['name' => 'Express', 'base_rate' => 10, 'is_active' => true]);
         $checkoutResponse = $this
             ->withHeaders($this->centralAuthHeadersFor($customer))
             ->postJson('/api/ecommerce/checkout', [
                 'payment_method' => 'wallet',
+                'shipping_method' => 'express',
                 'shipping_amount' => 10.00,
                 'tax_amount' => 5.00,
                 'total_amount' => 60.00,
@@ -276,6 +280,7 @@ class WalletSystemIntegrationTest extends TestCase
             ->postJson('/api/ecommerce/checkout', [
                 'payment_method' => 'wallet',
                 'payment_status' => 'paid',
+                'shipping_method' => 'Store Pickup',
                 'shipping_amount' => 0.00,
                 'tax_amount' => 0.00,
                 'total_amount' => 50.00,
@@ -350,6 +355,7 @@ class WalletSystemIntegrationTest extends TestCase
             ->withHeaders($this->centralAuthHeadersFor($user))
             ->postJson('/api/ecommerce/checkout', [
                 'payment_method' => 'wallet',
+                'shipping_method' => 'Store Pickup',
                 'shipping_amount' => 0.00,
                 'tax_amount' => 0.00,
                 'total_amount' => 20.00,

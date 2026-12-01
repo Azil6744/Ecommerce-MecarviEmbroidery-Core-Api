@@ -590,6 +590,17 @@ class AdminShippingManagerController extends Controller
         $stored = $this->getStoredSettings();
         $packages = $stored['packages'];
 
+        // The storefront names the products, so their weight and size come from the products themselves.
+        $quoted = [];
+        foreach ((array) $request->input('items', []) as $row) {
+            if (is_array($row) && is_numeric($row['product_id'] ?? null) && (int) ($row['quantity'] ?? 0) > 0) {
+                $quoted[(int) $row['product_id']] = ($quoted[(int) $row['product_id']] ?? 0) + min(10000, (int) $row['quantity']);
+            }
+        }
+        if ($quoted) {
+            $request->merge(\App\Services\Shipping\ShippingRateService::parcelFor($quoted));
+        }
+
         $rawWeight = (float) $request->input('weight', 0.5);
         $weightUnit = strtolower((string) $request->input('weightUnit', 'lb'));
         $weightInLbs = $rawWeight;
@@ -648,6 +659,7 @@ class AdminShippingManagerController extends Controller
             'height' => $height,
             'destination' => $dest,
             'originLocationId' => $request->input('shipFromId'),
+            'items' => $quoted,
         ]);
 
         $rates = array_map(function ($r) use ($billableWeight, $dimWeight, $weightInLbs) {

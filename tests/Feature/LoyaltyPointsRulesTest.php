@@ -231,6 +231,7 @@ class LoyaltyPointsRulesTest extends TestCase
         // The admin settings screen clears the in-memory copy; saving the row directly does not.
         LoyaltyService::flushSettingsCache();
 
+        $hoodie = \App\Models\Product::create(['name' => 'Custom Embroidery Hoodie', 'sku' => 'HOODIE-1', 'description' => 'x', 'price' => 200, 'is_active' => true, 'stock_quantity' => 100]);
         // Attempt checkout redeeming 2,000 points (exceeds 1,000 max points per order)
         $token = $user->createToken('loyalty-test')->plainTextToken;
         $response = $this->actingAs($user, 'sanctum')->withHeaders([
@@ -239,12 +240,13 @@ class LoyaltyPointsRulesTest extends TestCase
             'X-Central-Auth-Token' => $token,
         ])->postJson('/api/ecommerce/checkout', [
             'payment_method' => 'card',
+            'shipping_method' => 'Store Pickup',
             'customer_name' => $user->name,
             'customer_email' => $user->email,
             'points_redeemed' => 2000,
             'items' => [
                 [
-                    'product_id' => null,
+                    'product_id' => $hoodie->id,
                     'product_name' => 'Custom Embroidery Hoodie',
                     'quantity' => 1,
                     'unit_price' => 200.00,
@@ -271,13 +273,15 @@ class LoyaltyPointsRulesTest extends TestCase
         $balance->available_points = 5000;
         $balance->save();
 
+        $hoodie = \App\Models\Product::create(['name' => 'Custom Embroidery Hoodie', 'sku' => 'HOODIE-1', 'description' => 'x', 'price' => 50, 'is_active' => true, 'stock_quantity' => 100]);
         $response = $this->withHeaders(['Accept' => 'application/json'])->postJson('/api/ecommerce/checkout', [
             'payment_method' => 'card',
+            'shipping_method' => 'Store Pickup',
             'customer_name' => 'Someone Else',
             'customer_email' => $user->email,
             'points_redeemed' => 500,
             'items' => [[
-                'product_id' => null,
+                'product_id' => $hoodie->id,
                 'product_name' => 'Custom Embroidery Hoodie',
                 'quantity' => 1,
                 'unit_price' => 50.00,

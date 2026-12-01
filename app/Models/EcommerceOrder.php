@@ -181,7 +181,29 @@ class EcommerceOrder extends Model
             $processCommission($order);
         });
 
+        static::deleting(function ($order) {
+            if ($order->is_replacement) {
+                throw new \App\Exceptions\ReplacementException('Replacement orders cannot be deleted.', 403);
+            }
+        });
+
+        static::updating(function ($order) {
+            if ($order->is_replacement) {
+                \App\Services\ReplacementOrderService::guardUpdate($order);
+            } elseif ($order->isDirty(['status', 'payment_status'])) {
+                \App\Services\OrderVerificationService::assertNotHeld($order, (string) $order->status);
+                \App\Services\ReplacementOrderService::assertOriginalMayClose($order, (string) $order->status, (string) $order->payment_status);
+            }
+        });
+
         static::updated(function ($order) use ($processCommission) {
+            if ($order->is_replacement) {
+                // Complimentary: no commission, points or refunds. Its request follows its status.
+                \App\Services\ReplacementOrderService::syncRequest($order);
+
+                return;
+            }
+
             $statusChanged = $order->wasChanged(['status', 'order_status', 'payment_status']);
 
             if ($statusChanged) {

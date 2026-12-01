@@ -92,7 +92,8 @@ class GiftCardVoucherRefundTest extends TestCase
     {
         $return = EcommerceReturn::create([
             'user_id' => $this->customer->id, 'order_id' => $this->order->id, 'refund_amount' => 100,
-            'status' => 'pending', 'return_number' => 'RET-GV-1', 'reason' => 'Damaged',
+            'status' => 'inspection', 'return_number' => 'RET-GV-1', 'reason' => 'Damaged',
+            'received_at' => now(), 'inspection_condition' => 'Good',
         ]);
 
         $admin = User::factory()->create(['role' => 'super_admin']);

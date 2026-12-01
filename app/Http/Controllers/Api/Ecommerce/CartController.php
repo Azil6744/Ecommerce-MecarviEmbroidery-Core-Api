@@ -61,10 +61,28 @@ class CartController extends Controller
         // Prune orphaned cart items where the product no longer exists in the database
         $cart->items()->whereDoesntHave('product')->delete();
 
+        // Prices follow the product and the picked options, never what the browser stored.
+        $prices = app(\App\Services\ProductPriceService::class);
+        foreach ($cart->items()->with('product')->get() as $item) {
+            try {
+                [$unit, $lineTotal] = $prices->line($item->product, (int) $item->quantity, $this->optionsOf($item));
+            } catch (\App\Exceptions\OrderRuleException) {
+                continue; // an option that is no longer offered: checkout says so
+            }
+            if (abs((float) $item->unit_price - $unit) > 0.0001 || abs((float) $item->total_price - $lineTotal) > 0.001) {
+                $item->update(['unit_price' => $unit, 'total_price' => $lineTotal]);
+            }
+        }
+
         $total = $cart->items()->sum('total_price');
         $cart->forceFill(['total_amount' => $total])->save();
 
         return $cart->load('items.product');
+    }
+
+    private function optionsOf($item): array
+    {
+        return is_array($item->options) ? $item->options : (json_decode((string) $item->options, true) ?: []);
     }
 
     /**
@@ -99,15 +117,9 @@ class CartController extends Controller
         $quantity = (int) $request->quantity;
         
         $options = $request->input('options', $request->input('attributes', []));
-        // options.total_price is the configurator's grand total for the whole quantity being added,
-        // so convert it to a per-piece price before storing it as unit_price.
-        $customPrice = isset($options['total_price']) && (float) $options['total_price'] > 0
-            ? round((float) $options['total_price'] / max(1, $quantity), 4)
-            : ($request->filled('unit_price') ? (float) $request->input('unit_price') : null);
-
-        $unitPrice = ($customPrice !== null && $customPrice > 0)
-            ? $customPrice
-            : ($product ? $product->effectiveUnitPrice() : (float) ($request->input('unit_price', 0)));
+        $options = is_array($options) ? $options : [];
+        $prices = app(\App\Services\ProductPriceService::class);
+        [$unitPrice] = $prices->line($product, $quantity, $options);
         $cart = $this->activeCartFor($request);
 
         $normalizedOptions = is_array($options) ? $options : [];
@@ -132,10 +144,11 @@ class CartController extends Controller
                         : "Only {$product->stock_quantity} available in stock for \"{$product->name}\".",
                 ], 422);
             }
+            [$unitPrice, $lineTotal] = $prices->line($product, $nextQuantity, $options);
             $cartItem->update([
                 'quantity' => $nextQuantity,
                 'unit_price' => $unitPrice,
-                'total_price' => round($unitPrice * $nextQuantity, 2),
+                'total_price' => $lineTotal,
             ]);
         } else {
             if ($product && !$product->is_digital && strtolower((string) $product->product_type) !== 'quotation' && $product->stock_quantity !== null && (int) $product->stock_quantity < $quantity) {
@@ -188,68 +201,11 @@ class CartController extends Controller
                     : "Only {$product->stock_quantity} available in stock for \"{$product->name}\".",
             ], 422);
         }
-        $options = is_array($cartItem->options) ? $cartItem->options : (json_decode($cartItem->options, true) ?: []);
-        $tiers = $options['wholesale_tiers'] ?? ($product?->attributes['quantityPricing'] ?? ($product?->attributes['quantity_pricing'] ?? null));
-        
-        $unitPrice = (float) $cartItem->unit_price;
-        if (!empty($tiers) && is_array($tiers)) {
-            $matchedTierPrice = null;
-            $highestTierPrice = null;
-            $maxUpper = -1;
-
-            foreach ($tiers as $tier) {
-                if (empty($tier['range']) || !isset($tier['price'])) continue;
-                $p = (float) $tier['price'];
-                if ($p <= 0) continue;
-                
-                $rangeStr = (string) $tier['range'];
-                $min = 1; $max = PHP_FLOAT_MAX;
-                if (preg_match('/(\d+)\s*[-–to]+\s*(\d+)/i', $rangeStr, $m)) {
-                    $min = (int) $m[1];
-                    $max = (int) $m[2];
-                } elseif (preg_match('/(\d+)\s*\+/', $rangeStr, $m)) {
-                    $min = (int) $m[1];
-                    $max = PHP_FLOAT_MAX;
-                } elseif (preg_match('/(\d+)/', $rangeStr, $m)) {
-                    $min = (int) $m[1];
-                    $max = (int) $m[1];
-                }
-
-                if ($quantity >= $min && $quantity <= $max) {
-                    $matchedTierPrice = $p;
-                    break;
-                }
-
-                $upper = $max === PHP_FLOAT_MAX ? $min : $max;
-                if ($upper > $maxUpper) {
-                    $maxUpper = $upper;
-                    if ($quantity >= $min) {
-                        $highestTierPrice = $p;
-                    }
-                }
-            }
-
-            $activeTierPrice = $matchedTierPrice ?? $highestTierPrice;
-            if ($activeTierPrice !== null) {
-                $perItemExtra = isset($options['per_item_extra']) ? (float) $options['per_item_extra'] : 0;
-                $wholeOrderExtra = isset($options['whole_order_extra']) ? (float) $options['whole_order_extra'] : 0;
-                if ($perItemExtra > 0 || $wholeOrderExtra > 0) {
-                    $unitPrice = round($activeTierPrice + $perItemExtra + ($wholeOrderExtra / max(1, $quantity)), 4);
-                } else {
-                    $unitPrice = $activeTierPrice;
-                }
-            }
-        }
-
-        $cartItem->update([
-            'quantity' => $quantity,
-            'unit_price' => $unitPrice,
-            'total_price' => round($unitPrice * $quantity, 2),
-        ]);
+        $cartItem->update(['quantity' => $quantity]);
 
         $this->refreshCartTotals($cart);
 
-        return response()->json($cartItem->load('product'));
+        return response()->json($cartItem->fresh()->load('product'));
     }
 
     /**

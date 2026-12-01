@@ -37,7 +37,7 @@ class StripeWebhookController extends Controller
     public function handle(Request $request): JsonResponse
     {
         $endpointSecret = (string) config('services.stripe.webhook_secret');
-        $mustVerify = ! app()->environment(['local', 'testing']);
+        $mustVerify = ! \App\Support\LocalDevelopment::allowsOrTesting($request);
 
         if ($endpointSecret !== '') {
             if (! $this->verifyStripeSignature($request, $endpointSecret)) {

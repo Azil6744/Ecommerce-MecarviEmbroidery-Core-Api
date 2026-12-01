@@ -35,41 +35,49 @@ Artisan::command('mecarvi-cash:sweep', function () {
 })->purpose('Apply scheduled and inactivity-based Mecarvi Cash wallet disables');
 
 Artisan::command('replacements:expire-overdue', function () {
-    $settings = \App\Services\ReplacementSettingsService::get();
-    if (empty($settings['auto_expire_enabled'])) {
+    if (empty(\App\Services\ReplacementSettingsService::get()['auto_expire_enabled'])) {
         $this->info('Automatic replacement expiration is disabled.');
         return;
     }
 
-    $notifier = app(\App\Services\ReplacementNotificationService::class);
+    $deadlines = [
+        'awaiting_customer_response' => ['customer_response_deadline_at', 'the response deadline passed'],
+        // A return already on its way is not expired.
+        'awaiting_product_return' => ['return_deadline_at', 'the original merchandise was not returned in time'],
+        'pending_review' => ['expires_at', 'the request period ended'],
+    ];
     $count = 0;
+    foreach ($deadlines as $status => [$column, $why]) {
+        $ids = \App\Models\EcommerceReplacement::where('status', $status)->whereNotNull($column)->where($column, '<', now())
+            ->when($status === 'awaiting_product_return', fn ($q) => $q->whereNull('return_tracking_number'))
+            ->pluck('id');
+        foreach ($ids as $id) {
+            try {
+                $rep = \Illuminate\Support\Facades\DB::transaction(function () use ($id, $status, $why) {
+                    $rep = \App\Models\EcommerceReplacement::whereKey($id)->where('status', $status)->lockForUpdate()->first();
+                    if (! $rep) {
+                        return null;
+                    }
+                    app(\App\Services\ReplacementOrderService::class)->cancel($rep, "Replacement request expired: {$why}.");
+                    $rep->update(['status' => \App\Models\EcommerceReplacement::STATUS_EXPIRED, 'expired_at' => now()]);
+                    $rep->recordAudit('expired', ['status' => $status], ['status' => $rep->status, 'reason' => $why]);
 
-    $overdue = \App\Models\EcommerceReplacement::where(function ($q) {
-        $q->where('status', \App\Models\EcommerceReplacement::STATUS_AWAITING_CUSTOMER_RESPONSE)
-          ->whereNotNull('customer_response_deadline_at')
-          ->where('customer_response_deadline_at', '<', now());
-    })->orWhere(function ($q) {
-        $q->where('status', \App\Models\EcommerceReplacement::STATUS_AWAITING_PRODUCT_RETURN)
-          ->whereNotNull('return_deadline_at')
-          ->where('return_deadline_at', '<', now());
-    })->get();
-
-    foreach ($overdue as $rep) {
-        $oldStatus = $rep->status;
-        $rep->update([
-            'status' => \App\Models\EcommerceReplacement::STATUS_EXPIRED,
-            'expires_at' => now(),
-        ]);
-        $rep->recordAudit('expired', ['status' => $oldStatus], ['status' => \App\Models\EcommerceReplacement::STATUS_EXPIRED]);
-        $notifier->notifyCustomer(
-            $rep,
-            'expired',
-            "Replacement Request {$rep->request_number} Expired",
-            'Your replacement request has expired because the response or return deadline passed.'
-        );
-        $count++;
+                    return $rep;
+                });
+            } catch (\Throwable $e) {
+                \Illuminate\Support\Facades\Log::error("Replacement {$id} could not be expired: " . $e->getMessage());
+                continue;
+            }
+            if ($rep) {
+                app(\App\Services\ReplacementNotificationService::class)->notifyCustomer($rep, 'expired', "Replacement Request {$rep->request_number} Expired", "Your replacement request has expired because {$why}.");
+                $count++;
+            }
+        }
     }
 
     $this->info("Expired {$count} overdue replacement request(s).");
 })->purpose('Automatically expire overdue replacement requests');
 
+Artisan::command('order-verifications:expire-overdue', function () {
+    $this->info('Expired ' . \App\Services\OrderVerificationService::expireOverdue() . ' order verification(s).');
+})->purpose('Close order verifications whose deadline passed');

@@ -2,449 +2,316 @@
 
 namespace App\Http\Controllers\Api\Admin;
 
+use App\Exceptions\OrderRuleException;
+use App\Http\Controllers\Api\Concerns\ChecksStaffPermission;
 use App\Http\Controllers\Controller;
-use App\Models\EcommerceOrderVerification;
 use App\Models\EcommerceOrder;
+use App\Models\EcommerceOrderVerification;
+use App\Services\OrderVerificationService;
 use Illuminate\Http\Request;
-use Carbon\Carbon;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
 
 class OrderVerificationController extends Controller
 {
-    /**
-     * List all order verifications with search, status filters & summary stats
-     */
+    use ChecksStaffPermission;
+
+    private const GROUPS = [
+        'pending' => ['pending', 'pending_documents', 'action_required', 'reviewing', 'submitted', 'under_review'],
+        'verified' => ['verified', 'cleared', 'completed'],
+        'needs_attention' => ['declined', 'expired'],
+    ];
+
+    public function __construct()
+    {
+        $this->guardStaff(['view-orders', 'orders-management'], ['manage-order-proofs-verification'], ['index', 'show']);
+    }
+
+    private function find($id): EcommerceOrderVerification
+    {
+        $clean = ltrim((string) $id, '#');
+        $found = EcommerceOrderVerification::where(function ($q) use ($clean) {
+            $q->whereIn('order_number', [$clean, '#' . $clean]);
+            if (ctype_digit($clean)) {
+                $q->orWhere('id', (int) $clean);
+            }
+        })->latest('id')->first();
+        if (! $found) {
+            throw new OrderRuleException('Verification request not found.', 404);
+        }
+
+        return $found;
+    }
+
+    /** Runs a change on a locked, current record that is still in one of the allowed statuses. */
+    private function change($id, array $allowed, string $doing, callable $work): EcommerceOrderVerification
+    {
+        return DB::transaction(function () use ($id, $allowed, $doing, $work) {
+            $v = EcommerceOrderVerification::whereKey($this->find($id)->id)->lockForUpdate()->first();
+            if (! in_array($v->status, $allowed, true)) {
+                throw new OrderRuleException("Cannot {$doing} a verification that is \"" . str_replace('_', ' ', (string) $v->status) . '".');
+            }
+            $work($v);
+
+            return $v;
+        });
+    }
+
+    private function done(EcommerceOrderVerification $v, string $message)
+    {
+        return response()->json(['success' => true, 'message' => $message, 'data' => OrderVerificationService::adminPayload($v->fresh())]);
+    }
+
     public function index(Request $request)
     {
         $query = EcommerceOrderVerification::with(['order.items.product', 'user']);
-
         if ($request->filled('status')) {
-            $status = $request->get('status');
-            if ($status === 'pending') {
-                $query->whereIn('status', ['pending', 'pending_documents', 'action_required']);
-            } elseif ($status === 'verified') {
-                $query->whereIn('status', ['verified', 'cleared', 'completed']);
-            } elseif ($status === 'needs_attention') {
-                $query->whereIn('status', ['action_required', 'declined']);
-            } else {
-                $query->where('status', $status);
-            }
+            $status = (string) $request->input('status');
+            $query->whereIn('status', self::GROUPS[$status] ?? [$status]);
         }
-
         if ($request->filled('search')) {
-            $search = $request->get('search');
-            $query->where(function($q) use ($search) {
-                $q->where('order_number', 'like', "%{$search}%")
-                  ->orWhere('flag_reason', 'like', "%{$search}%")
-                  ->orWhere('reason_text', 'like', "%{$search}%")
-                  ->orWhere('product_name', 'like', "%{$search}%")
-                  ->orWhereHas('user', function($uq) use ($search) {
-                      $uq->where('name', 'like', "%{$search}%")
-                        ->orWhere('email', 'like', "%{$search}%");
-                  });
+            $search = '%' . strtolower(trim((string) $request->input('search'))) . '%';
+            $query->where(function ($q) use ($search) {
+                foreach (['order_number', 'flag_reason', 'reason_text', 'product_name'] as $column) {
+                    $q->orWhereRaw("LOWER({$column}) LIKE ?", [$search]);
+                }
+                $q->orWhereHas('user', fn ($u) => $u->whereRaw('LOWER(name) LIKE ?', [$search])->orWhereRaw('LOWER(email) LIKE ?', [$search]));
             });
         }
-
         if ($request->filled('risk_level')) {
-            $query->where('risk_level', $request->get('risk_level'));
+            $query->where('risk_level', $request->input('risk_level'));
         }
 
-        $perPage = (int) $request->get('per_page', 15);
-        $verifications = $query->latest()->paginate($perPage);
-
-        // Calculate summary counts
-        $all = EcommerceOrderVerification::all();
-        $totalCount = $all->count();
-        $pendingCount = $all->whereIn('status', ['pending', 'pending_documents', 'action_required'])->count();
-        $verifiedCount = $all->whereIn('status', ['verified', 'cleared', 'completed'])->count();
-        $needsAttentionCount = $all->whereIn('status', ['action_required', 'declined'])->count();
+        $page = $query->latest()->paginate(max(1, min(200, (int) $request->input('per_page', 15))));
+        $counts = EcommerceOrderVerification::selectRaw('status, COUNT(*) as total')->groupBy('status')->pluck('total', 'status');
+        $sum = fn (string $group) => (int) collect(self::GROUPS[$group])->sum(fn ($s) => $counts[$s] ?? 0);
 
         return response()->json([
             'success' => true,
-            'data' => $verifications->items(),
-            'current_page' => $verifications->currentPage(),
-            'last_page' => $verifications->lastPage(),
-            'total' => $verifications->total(),
-            'per_page' => $verifications->perPage(),
+            'data' => collect($page->items())->map(fn ($v) => OrderVerificationService::adminPayload($v)),
+            'current_page' => $page->currentPage(),
+            'last_page' => $page->lastPage(),
+            'total' => $page->total(),
+            'per_page' => $page->perPage(),
             'stats' => [
-                'total' => $totalCount,
-                'pending' => $pendingCount,
-                'verified' => $verifiedCount,
-                'needs_attention' => $needsAttentionCount,
-            ]
+                'total' => (int) $counts->sum(),
+                'pending' => $sum('pending'),
+                'verified' => $sum('verified'),
+                'needs_attention' => $sum('needs_attention'),
+            ],
         ]);
     }
 
-    /**
-     * PostgreSQL safe finder for verification by ID or order_number
-     */
-    protected function findVerification($id, array $with = [])
-    {
-        $query = EcommerceOrderVerification::query();
-        if (!empty($with)) {
-            $query->with($with);
-        }
-
-        return $query->where(function($q) use ($id) {
-            $q->where('order_number', (string) $id);
-            if (is_numeric($id)) {
-                $q->orWhere('id', (int) $id);
-            }
-        })->firstOrFail();
-    }
-
-    /**
-     * Show single verification detail
-     */
     public function show($id)
     {
-        $verification = $this->findVerification($id, ['order.items.product', 'user']);
-
-        return response()->json([
-            'success' => true,
-            'data' => $verification
-        ]);
+        return response()->json(['success' => true, 'data' => OrderVerificationService::adminPayload($this->find($id))]);
     }
 
-    /**
-     * Admin creates verification request for an order
-     */
+    /** Start a verification and put the order on hold. */
     public function store(Request $request)
     {
-        $request->validate([
-            'order_number' => 'required|string',
+        $validated = $request->validate([
+            'order_number' => 'required|string|max:100',
             'risk_level' => 'nullable|string|in:high,medium,low',
-            'reason_text' => 'nullable|string',
-            'required_documents' => 'nullable|array',
+            'flag_reason' => 'nullable|string|max:255',
+            'reason_text' => 'nullable|string|max:3000',
+            'required_documents' => 'nullable|array|max:20',
+            'required_documents.*' => 'string|max:150|distinct:ignore_case',
             'allow_partial' => 'nullable|boolean',
             'allowPartial' => 'nullable|boolean',
-            'deadline_days' => 'nullable|integer',
+            'deadline_days' => 'nullable|integer|min:1|max:90',
         ]);
 
-        $orderNumber = $request->order_number;
-        $days = (int) $request->get('deadline_days', 3);
-        $deadline = Carbon::now()->addDays($days);
-
-        $order = EcommerceOrder::with('items.product')->where(function($q) use ($orderNumber) {
-            $q->where('order_number', (string) $orderNumber);
-            if (is_numeric($orderNumber)) {
-                $q->orWhere('id', (int) $orderNumber);
-            }
-        })->first();
-
-        $firstItem = $order ? $order->items->first() : null;
-        $reqDocs = $request->get('required_documents');
-        if (empty($reqDocs) || !is_array($reqDocs)) {
-            $reqDocs = ['Payment Card (Front & Back)'];
+        $clean = ltrim(trim($validated['order_number']), '#');
+        $order = EcommerceOrder::with('items.product')->whereIn('order_number', [$clean, '#' . $clean])->first();
+        if (! $order && ctype_digit($clean)) {
+            $order = EcommerceOrder::with('items.product')->find((int) $clean);
+        }
+        if (! $order) {
+            throw new OrderRuleException('Order not found.', 404);
         }
 
-        // Prepare pending submitted_documents matching exactly the requested documents
-        $initialSubmittedDocs = array_map(function($docName, $idx) {
-            $type = strtolower(str_contains($docName, 'Card') ? 'card' : (str_contains($docName, 'ID') ? 'id' : 'document'));
-            return [
-                'id' => 'd' . ($idx + 1),
-                'name' => $docName,
-                'type' => $type,
-                'status' => 'pending'
-            ];
-        }, $reqDocs, array_keys($reqDocs));
+        $documents = array_values($validated['required_documents'] ?? []) ?: ['Payment Card (Front & Back)'];
+        $item = $order->items->first();
+        $options = collect(is_array($item?->product_options) ? $item->product_options : [])->filter(fn ($v) => is_scalar($v) && $v !== '')->values();
+        $actor = $request->user()?->name ?: 'Admin';
 
-        $productSpecs = 'Standard Customization';
-        if ($firstItem && is_array($firstItem->product_options) && !empty($firstItem->product_options)) {
-            $flatOpts = array_filter(array_map(function($v) {
-                return is_scalar($v) ? (string) $v : '';
-            }, array_values($firstItem->product_options)));
-            if (!empty($flatOpts)) {
-                $productSpecs = implode(' • ', $flatOpts);
+        $v = DB::transaction(function () use ($request, $validated, $order, $documents, $item, $options, $actor) {
+            $order = EcommerceOrder::whereKey($order->id)->lockForUpdate()->first();
+            OrderVerificationService::assertCanStart($order);
+            if (EcommerceOrderVerification::where('order_id', $order->id)->whereIn('status', OrderVerificationService::OPEN)->exists()) {
+                throw new OrderRuleException('This order already has an open verification. Use "Request more documents" on it.');
             }
-        }
-
-        $verification = EcommerceOrderVerification::updateOrCreate(
-            ['order_number' => $order ? $order->order_number : $orderNumber],
-            [
-                'order_id' => $order ? $order->id : null,
-                'user_id' => $order ? $order->user_id : ($request->input('user_id') ?: auth()->id()),
-                'site_slug' => $request->get('site_slug', 'embroidery'),
-                'risk_level' => $request->get('risk_level', 'medium'),
-                'flag_reason' => $request->get('flag_reason') ?: 'Admin requested identity verification.',
+            $v = EcommerceOrderVerification::create([
+                'order_id' => $order->id,
+                'order_number' => $order->order_number,
+                'user_id' => $order->user_id,
+                'site_slug' => $request->input('site_slug', 'embroidery'),
+                'risk_level' => $validated['risk_level'] ?? 'medium',
+                'flag_reason' => ($validated['flag_reason'] ?? null) ?: 'Admin requested identity verification.',
                 'reason_title' => 'Why do I need to verify my order?',
-                'reason_text' => $request->get('reason_text') ?: 'Please submit requested documents to continue order processing.',
+                'reason_text' => ($validated['reason_text'] ?? null) ?: 'Please submit the requested documents to continue order processing.',
                 'status' => 'action_required',
-                'deadline_at' => $deadline,
-                'total_amount' => $order ? $order->total_amount : ($request->input('total_amount') ?? 0),
-                'payment_method' => $order ? ($order->payment_method ?: 'Card') : ($request->input('payment_method') ?: 'Card'),
-                'product_name' => $firstItem ? $firstItem->product_name : ($request->input('product_name') ?: 'Custom Order'),
-                'product_specs' => $productSpecs,
-                'item_count' => $order ? $order->items->sum('quantity') : 1,
-                'product_image' => ($firstItem && $firstItem->product && $firstItem->product->image_url)
-                    ? $firstItem->product->image_url
-                    : $request->input('product_image'),
-                'required_documents' => array_values($reqDocs),
-                'allow_partial' => $request->has('allow_partial')
-                    ? (bool) $request->input('allow_partial')
-                    : ($request->has('allowPartial') ? (bool) $request->input('allowPartial') : true),
-                'submitted_documents' => $initialSubmittedDocs,
-                'timeline' => [
-                    ['title' => 'Verification Request Sent', 'date' => Carbon::now()->format('M d, Y • h:i A'), 'completed' => true],
-                    ['title' => 'Response Received', 'date' => null, 'completed' => false],
-                    ['title' => 'Review In Progress', 'date' => null, 'completed' => false],
-                ],
-                'internal_notes' => [
-                    'Request updated by Administrator on ' . Carbon::now()->format('M d, Y h:i A')
-                ],
-            ]
-        );
+                'deadline_at' => Carbon::now()->addDays((int) ($validated['deadline_days'] ?? 3)),
+                'total_amount' => $order->total_amount,
+                'payment_method' => $order->payment_method ?: 'Card',
+                'product_name' => $item?->product_name ?: 'Custom Order',
+                'product_specs' => $options->implode(' • ') ?: 'Standard Customization',
+                'item_count' => $order->items()->sum('quantity'),
+                'product_image' => $item?->product?->image_url,
+                'required_documents' => $documents,
+                'allow_partial' => (bool) ($validated['allow_partial'] ?? $validated['allowPartial'] ?? true),
+                'submitted_documents' => array_map(fn ($name, $i) => OrderVerificationService::placeholder($name, 'req_' . ($i + 1)), $documents, array_keys($documents)),
+                'internal_notes' => [],
+                'timeline' => [],
+            ]);
+            $v->update([
+                'timeline' => OrderVerificationService::timeline($v, 'Verification Request Sent'),
+                'internal_notes' => OrderVerificationService::notes($v, 'Verification requested. ' . $v->flag_reason, $actor),
+            ]);
+            OrderVerificationService::hold($order);
+            $order->recordStatusEvent('pending_verification', 'Order on hold for verification', $v->reason_text);
 
-        // Notify customer that verification is required & record order status event
-        try {
-            app(\App\Services\EmailNotificationService::class)->sendVerificationEvent('order_verification_required', $verification);
-        } catch (\Throwable $e) {
-            \Illuminate\Support\Facades\Log::error('Failed to notify customer of verification requirement: ' . $e->getMessage());
-        }
+            return $v;
+        });
 
-        if ($order) {
-            $order->recordStatusEvent(
-                'pending_verification',
-                'Order flagged for verification: ' . ($verification->flag_reason ?: 'Identity verification required'),
-                $verification->reason_text
-            );
-        }
+        OrderVerificationService::notify($v, 'order_verification_required', "Verification needed for {$v->order_number}", $v->reason_text . ' Please upload: ' . implode(', ', $documents) . '.');
 
-        return response()->json([
-            'success' => true,
-            'message' => 'Verification request saved and sent successfully.',
-            'data' => $verification
-        ], 200);
+        return $this->done($v, 'Verification request saved and sent successfully.');
     }
 
-    /**
-     * Update verification status
-     */
+    /** Mark as being reviewed. Every other status has its own action. */
     public function updateStatus(Request $request, $id)
     {
-        $verification = $this->findVerification($id);
+        $request->validate(['status' => 'required|in:under_review']);
+        $v = $this->change($id, OrderVerificationService::OPEN, 'review', fn ($v) => $v->update([
+            'status' => 'under_review',
+            'internal_notes' => OrderVerificationService::notes($v, 'Review started.', $request->user()?->name),
+        ]));
 
-        $request->validate([
-            'status' => 'required|string',
-        ]);
-
-        $verification->update([
-            'status' => $request->status,
-        ]);
-
-        return response()->json([
-            'success' => true,
-            'data' => $verification
-        ]);
+        return $this->done($v, 'Verification is under review.');
     }
 
-    /**
-     * Approve verification
-     */
     public function approve(Request $request, $id)
     {
-        $verification = $this->findVerification($id);
+        $validated = $request->validate(['override_reason' => 'nullable|string|max:1000']);
+        $actor = $request->user()?->name ?: 'Admin';
+        $override = trim((string) ($validated['override_reason'] ?? ''));
 
-        $timeline = $verification->timeline ?? [];
-        $timeline[] = [
-            'title' => 'Verification Approved',
-            'date' => Carbon::now()->format('M d, Y • h:i A'),
-            'completed' => true
-        ];
-
-        // Mark all submitted documents as verified
-        $submittedDocs = $verification->submitted_documents ?? [];
-        $verifiedDocs = array_map(function($doc) {
-            $doc['status'] = 'verified';
-            return $doc;
-        }, $submittedDocs);
-
-        $notes = $verification->internal_notes ?? [];
-        $notes[] = 'Verification Approved by Admin on ' . Carbon::now()->format('M d, Y h:i A');
-
-        $verification->update([
-            'status' => 'verified',
-            'verified_at' => Carbon::now(),
-            'submitted_documents' => $verifiedDocs,
-            'timeline' => $timeline,
-            'internal_notes' => $notes,
-        ]);
-
-        // Notify customer that verification was approved
-        try {
-            app(\App\Services\EmailNotificationService::class)->sendVerificationEvent('order_verification_approved', $verification);
-        } catch (\Throwable $e) {
-            \Illuminate\Support\Facades\Log::error('Failed to notify customer of verification approval: ' . $e->getMessage());
-        }
-
-        if ($verification->order) {
-            $verification->order->recordStatusEvent(
-                'verification_approved',
-                'Order verification approved and cleared by administrator'
-            );
-
-            // If order was pending verification, return status to processing
-            if (in_array(strtolower((string) $verification->order->status), ['pending_verification', 'verification', 'action_required'], true)) {
-                $verification->order->update(['status' => 'processing']);
+        $v = $this->change($id, array_merge(OrderVerificationService::OPEN, ['expired']), 'approve', function ($v) use ($actor, $override) {
+            $missing = OrderVerificationService::missing($v);
+            if ($missing && $override === '') {
+                throw new OrderRuleException('Not all required documents were received: ' . implode(', ', $missing) . '. Give a reason to approve without them.');
             }
-        }
+            $v->update([
+                'status' => 'verified',
+                'verified_at' => Carbon::now(),
+                'submitted_documents' => array_map(
+                    fn ($doc) => ($doc['status'] ?? '') === 'submitted' ? array_merge($doc, ['status' => 'verified']) : $doc,
+                    (array) ($v->submitted_documents ?? [])
+                ),
+                'timeline' => OrderVerificationService::timeline($v, 'Verification Approved'),
+                'internal_notes' => OrderVerificationService::notes($v, 'Approved.' . ($missing ? ' Without: ' . implode(', ', $missing) . ". Reason: {$override}" : ''), $actor),
+            ]);
+            if ($v->order) {
+                $v->order->recordStatusEvent('verification_approved', 'Order verification approved');
+                OrderVerificationService::release($v->order);
+            }
+        });
+        OrderVerificationService::notify($v, 'order_verification_approved', "Verification approved for {$v->order_number}", 'Thank you. Your order has been verified and continues.');
 
-        return response()->json([
-            'success' => true,
-            'message' => 'Order verification approved successfully.',
-            'data' => $verification
-        ]);
+        return $this->done($v, 'Order verification approved successfully.');
     }
 
-    /**
-     * Decline verification (Final Decision)
-     */
+    /** Final. The order stays on hold until staff cancel or refund it. */
     public function decline(Request $request, $id)
     {
-        $verification = $this->findVerification($id);
+        $validated = $request->validate(['decline_reason' => 'required|string|max:1000'], ['decline_reason.required' => 'A decline reason is mandatory.']);
+        $actor = $request->user()?->name ?: 'Admin';
 
-        $declineReason = $request->input('decline_reason', 'Unable to verify payment method ownership and/or supporting documents.');
-
-        $timeline = $verification->timeline ?? [];
-        $timeline[] = [
-            'title' => 'Decision Made (Declined)',
-            'date' => Carbon::now()->format('M d, Y • h:i A'),
-            'completed' => true
-        ];
-
-        $notes = $verification->internal_notes ?? [];
-        $notes[] = 'Verification Declined (Final) on ' . Carbon::now()->format('M d, Y h:i A') . '. Reason: ' . $declineReason;
-
-        $verification->update([
-            'status' => 'declined',
-            'declined_at' => Carbon::now(),
-            'decline_reason' => $declineReason,
-            'timeline' => $timeline,
-            'internal_notes' => $notes,
-        ]);
-
-        // Notify customer that verification was declined
-        try {
-            app(\App\Services\EmailNotificationService::class)->sendVerificationEvent('order_verification_declined', $verification, [
-                'decline_reason' => $declineReason,
+        $v = $this->change($id, array_merge(OrderVerificationService::OPEN, ['expired']), 'decline', function ($v) use ($validated, $actor) {
+            $v->update([
+                'status' => 'declined',
+                'declined_at' => Carbon::now(),
+                'decline_reason' => $validated['decline_reason'],
+                'timeline' => OrderVerificationService::timeline($v, 'Decision Made (Declined)'),
+                'internal_notes' => OrderVerificationService::notes($v, 'Declined (final). Reason: ' . $validated['decline_reason'], $actor),
             ]);
-        } catch (\Throwable $e) {
-            \Illuminate\Support\Facades\Log::error('Failed to notify customer of verification decline: ' . $e->getMessage());
-        }
+            if ($v->order) {
+                OrderVerificationService::hold($v->order);
+                $v->order->recordStatusEvent('verification_declined', 'Order verification declined', $validated['decline_reason']);
+            }
+        });
+        OrderVerificationService::notify($v, 'order_verification_declined', "Verification declined for {$v->order_number}", $validated['decline_reason'], ['decline_reason' => $validated['decline_reason']]);
 
-        if ($verification->order) {
-            $verification->order->recordStatusEvent(
-                'declined',
-                'Order verification declined: ' . $declineReason,
-                $declineReason
-            );
-        }
-
-        return response()->json([
-            'success' => true,
-            'message' => 'Order verification declined (final decision recorded).',
-            'data' => $verification
-        ]);
+        return $this->done($v, 'Verification declined. The order stays on hold: cancel or refund it on the Orders page.');
     }
 
-    /**
-     * Request additional documents
-     */
+    /** Ask for more documents. What was already uploaded, and all notes, are kept. */
     public function requestAdditional(Request $request, $id)
     {
-        $verification = $this->findVerification($id);
-
-        $request->validate([
-            'requested_documents' => 'nullable|array',
-            'reason_text' => 'nullable|string',
+        $validated = $request->validate([
+            'requested_documents' => 'required|array|min:1|max:20',
+            'requested_documents.*' => 'string|max:150|distinct:ignore_case',
+            'reason_text' => 'nullable|string|max:3000',
+            'note' => 'nullable|string|max:1000',
+            'deadline_days' => 'nullable|integer|min:1|max:90',
+            'allow_partial' => 'nullable|boolean',
         ]);
+        $actor = $request->user()?->name ?: 'Admin';
+        $reason = ($validated['reason_text'] ?? null) ?: 'After reviewing your response, we need additional documents to complete the verification.';
 
-        $timeline = $verification->timeline ?? [];
-        $timeline[] = [
-            'title' => 'Additional Documents Requested',
-            'date' => Carbon::now()->format('M d, Y • h:i A'),
-            'completed' => true
-        ];
-
-        $notes = $verification->internal_notes ?? [];
-        $notes[] = 'Additional documents requested on ' . Carbon::now()->format('M d, Y h:i A');
-
-        $reqDocs = $request->input('requested_documents', $verification->required_documents);
-        $reasonText = $request->input('reason_text', 'After reviewing your response, we need additional document(s) or details to complete the verification.');
-
-        $verification->update([
-            'status' => 'pending_documents',
-            'reason_title' => 'We Need More Information',
-            'reason_text' => $reasonText,
-            'required_documents' => $reqDocs,
-            'timeline' => $timeline,
-            'internal_notes' => $notes,
-        ]);
-
-        // Notify customer that additional documents are required
-        try {
-            $reqDocsFormatted = is_array($reqDocs) ? implode(', ', $reqDocs) : (string) $reqDocs;
-            app(\App\Services\EmailNotificationService::class)->sendVerificationEvent('order_verification_more_info', $verification, [
-                'notes' => $reasonText,
-                'required_documents' => $reqDocsFormatted,
-            ]);
-        } catch (\Throwable $e) {
-            \Illuminate\Support\Facades\Log::error('Failed to notify customer of additional verification documents: ' . $e->getMessage());
-        }
-
-        if ($verification->order) {
-            $verification->order->recordStatusEvent(
-                'verification_more_info',
-                'Additional verification documents requested from customer',
-                $reasonText
+        $v = $this->change($id, array_merge(OrderVerificationService::OPEN, ['expired']), 'request more documents for', function ($v) use ($validated, $actor, $reason) {
+            $asked = $validated['requested_documents'];
+            $lower = array_map('strtolower', $asked);
+            // Asking again for a document means the one received was not good enough.
+            $documents = array_map(
+                fn ($doc) => in_array(strtolower((string) ($doc['category'] ?? '')), $lower, true) && ($doc['status'] ?? '') === 'submitted'
+                    ? array_merge($doc, ['status' => 'rejected']) : $doc,
+                (array) ($v->submitted_documents ?? [])
             );
-        }
+            $waiting = collect($documents)->whereIn('status', ['pending', 'rejected'])->map(fn ($d) => strtolower((string) ($d['category'] ?? $d['name'] ?? '')))->all();
+            foreach ($asked as $i => $name) {
+                if (! in_array(strtolower($name), $waiting, true)) {
+                    $documents[] = OrderVerificationService::placeholder($name, 'req_' . time() . "_{$i}");
+                }
+            }
+            $required = collect((array) ($v->required_documents ?? []))->merge($asked)->unique(fn ($n) => strtolower($n))->values()->all();
+            $v->update([
+                'status' => 'action_required',
+                'reason_title' => 'We Need More Information',
+                'reason_text' => $reason,
+                'required_documents' => $required,
+                'submitted_documents' => array_values($documents),
+                'allow_partial' => $validated['allow_partial'] ?? $v->allow_partial,
+                'deadline_at' => Carbon::now()->addDays((int) ($validated['deadline_days'] ?? 3)),
+                'timeline' => OrderVerificationService::timeline($v, 'Additional Documents Requested'),
+                'internal_notes' => OrderVerificationService::notes($v, 'Requested: ' . implode(', ', $asked) . '. ' . ($validated['note'] ?? ''), $actor),
+            ]);
+            $v->order?->recordStatusEvent('verification_more_info', 'Additional verification documents requested', $reason);
+        });
+        OrderVerificationService::notify(
+            $v,
+            'order_verification_more_info',
+            "More documents needed for {$v->order_number}",
+            $reason . ' Please upload: ' . implode(', ', $validated['requested_documents']) . '.',
+            ['notes' => $reason, 'required_documents' => implode(', ', $validated['requested_documents'])]
+        );
 
-        return response()->json([
-            'success' => true,
-            'message' => 'Additional documents requested from customer.',
-            'data' => $verification
-        ]);
+        return $this->done($v, 'Additional documents requested from customer.');
     }
 
-    /**
-     * Add admin internal note
-     */
     public function addNote(Request $request, $id)
     {
-        $verification = $this->findVerification($id);
+        $validated = $request->validate(['note' => 'required|string|max:2000']);
+        $v = $this->find($id);
+        $v->update(['internal_notes' => OrderVerificationService::notes($v, $validated['note'], 'Admin Note - ' . ($request->user()?->name ?: 'Admin'))]);
 
-        $request->validate([
-            'note' => 'required|string'
-        ]);
-
-        $notes = $verification->internal_notes ?? [];
-        $adminName = $request->user()?->name;
-        $prefix = $adminName ? "Admin Note - {$adminName}" : 'Admin Note';
-        $notes[] = $prefix . ' (' . Carbon::now()->format('M d, Y h:i A') . '): ' . $request->input('note');
-
-        $verification->update([
-            'internal_notes' => $notes,
-        ]);
-
-        return response()->json([
-            'success' => true,
-            'message' => 'Internal note added.',
-            'data' => $verification->fresh()
-        ]);
+        return $this->done($v, 'Internal note added.');
     }
 
-    /**
-     * Delete verification record
-     */
-    public function destroy($id)
+    public function destroy()
     {
-        $verification = $this->findVerification($id);
-
-        $verification->delete();
-
-        return response()->json([
-            'success' => true,
-            'message' => 'Verification deleted successfully.'
-        ]);
+        throw new OrderRuleException('Verification records cannot be deleted.', 403);
     }
 }

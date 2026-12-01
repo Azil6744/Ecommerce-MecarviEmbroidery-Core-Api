@@ -32,7 +32,7 @@ class CentralAuthTokenMiddleware
                 return $next($request);
             }
 
-            if (config('app.env') === 'local' || app()->environment('local')) {
+            if (\App\Support\LocalDevelopment::allows($request)) {
                 $devAdmin = User::whereIn('role', ['super_admin', 'admin', 'editor'])->first();
                 if (! $devAdmin) {
                     $devAdmin = User::firstOrCreate(
@@ -102,7 +102,7 @@ class CentralAuthTokenMiddleware
                     return $next($request);
                 }
 
-                if (config('app.env') === 'local' || app()->environment('local')) {
+                if (\App\Support\LocalDevelopment::allows($request)) {
                     $devAdmin = User::whereIn('role', ['super_admin', 'admin', 'editor'])->first();
                     if (! $devAdmin) {
                         $devAdmin = User::firstOrCreate(
@@ -210,7 +210,7 @@ class CentralAuthTokenMiddleware
         } catch (\Exception $e) {
             \Log::error('CentralAuthTokenMiddleware: Exception during validation: ' . $e->getMessage());
 
-            if (config('app.env') === 'local' || app()->environment('local')) {
+            if (\App\Support\LocalDevelopment::allows($request)) {
                 $devAdmin = User::whereIn('role', ['super_admin', 'admin', 'editor'])->first();
                 if ($devAdmin) {
                     if (! $devAdmin->hasRole(['super_admin', 'admin', 'editor'])) {

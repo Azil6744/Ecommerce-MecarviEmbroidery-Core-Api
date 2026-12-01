@@ -1,0 +1,232 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\EcommerceOrder;
+use App\Models\EcommerceOrderVerification;
+use App\Models\EcommerceReturn;
+use App\Models\User;
+use App\Models\UserNotification;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Storage;
+use Spatie\Permission\Models\Permission;
+use Spatie\Permission\Models\Role;
+use Tests\TestCase;
+
+class OrderSecurityAndVerificationTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private const ADMIN = '/api/v1/admin/order-verifications';
+
+    private const MINE = '/api/ecommerce/order-verifications';
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        Mail::fake();
+        Storage::fake('public');
+        Storage::fake('local');
+        Http::fake(fn () => Http::response([], 500)); // Central Auth unreachable: local tokens are used
+    }
+
+    private function user(string $role): User
+    {
+        $user = User::factory()->create(['role' => $role]);
+        Role::firstOrCreate(['name' => $role, 'guard_name' => 'web']);
+        $user->assignRole($role);
+
+        return $user;
+    }
+
+    private function actAs(User $user)
+    {
+        app('auth')->forgetGuards();
+        $token = $user->createToken('t')->plainTextToken;
+
+        return $this->withHeaders(['Authorization' => "Bearer {$token}", 'X-Central-Auth-Token' => $token, 'Accept' => 'application/json']);
+    }
+
+    private function order(User $customer, string $status = 'processing', array $extra = []): EcommerceOrder
+    {
+        $order = EcommerceOrder::create($extra + [
+            'order_number' => 'ORD-' . random_int(100000, 999999), 'user_id' => $customer->id, 'customer_name' => 'x', 'customer_email' => $customer->email,
+            'status' => $status, 'payment_status' => 'paid', 'total_amount' => 40, 'subtotal' => 40, 'order_date' => now(), 'shipping_address' => json_encode(['street' => '1 A St']),
+        ]);
+        $order->items()->create(['product_name' => 'Cap', 'product_sku' => 'C', 'quantity' => 2, 'unit_price' => 20, 'total_price' => 40]);
+
+        return $order;
+    }
+
+    private function start(User $admin, EcommerceOrder $order, array $extra = []): int
+    {
+        return $this->actAs($admin)->postJson(self::ADMIN, $extra + [
+            'order_number' => $order->order_number, 'flag_reason' => 'SECRETFLAG', 'reason_text' => 'Please upload', 'required_documents' => ['Photo ID', 'Payment Card (Front & Back)'],
+        ])->assertOk()->json('data.id');
+    }
+
+    private function upload(User $customer, int $id, array $types, $file = null)
+    {
+        return $this->actAs($customer)->post(self::MINE . "/{$id}/documents", [
+            'files' => array_map(fn () => $file ?: UploadedFile::fake()->image('a.jpg'), $types), 'file_types' => $types,
+        ], ['Accept' => 'application/json']);
+    }
+
+    public function test_customers_cannot_delete_or_make_orders_or_move_them_after_production(): void
+    {
+        $owner = $this->user('customer');
+        $other = $this->user('customer');
+        $order = $this->order($owner);
+
+        $this->actAs($other)->deleteJson("/api/ecommerce/orders/{$order->id}")->assertStatus(403);
+        $this->actAs($owner)->deleteJson("/api/ecommerce/orders/{$order->id}")->assertStatus(403);
+        $this->assertTrue(EcommerceOrder::whereKey($order->id)->exists());
+        $this->actAs($other)->postJson('/api/ecommerce/orders', ['order_number' => 'FAKE', 'status' => 'delivered', 'payment_status' => 'paid', 'total_amount' => 500, 'customer_email' => 'x@example.test', 'customer_name' => 'x', 'order_date' => now()])->assertStatus(403);
+        $this->assertFalse(EcommerceOrder::where('order_number', 'FAKE')->exists());
+
+        $address = ['type' => 'shipping', 'name' => 'x', 'street' => '9 New', 'city' => 'Miami', 'zip' => '33101', 'country' => 'US'];
+        $this->actAs($owner)->patchJson("/api/ecommerce/orders/{$order->id}/address", $address)->assertOk();
+        foreach (['shipped', 'in_production', 'on_hold'] as $status) {
+            $this->actAs($owner)->patchJson('/api/ecommerce/orders/' . $this->order($owner, $status)->id . '/address', $address)->assertStatus(422);
+        }
+        $replacement = $this->order($owner, 'confirmed', ['is_replacement' => true, 'order_type' => 'replacement', 'payment_status' => 'complimentary', 'total_amount' => 0]);
+        $this->actAs($owner)->patchJson("/api/ecommerce/orders/{$replacement->id}/address", $address)->assertStatus(422);
+        $shipped = $this->order($owner, 'shipped');
+        $this->actAs($owner)->putJson("/api/ecommerce/orders/{$shipped->id}", ['shipping_address' => 'elsewhere', 'notes' => 'hi']);
+        $this->assertStringNotContainsString('elsewhere', (string) $shipped->fresh()->shipping_address);
+
+        // An order of another account with my email on it is not mine.
+        $theirs = $this->order($other, 'delivered', ['customer_email' => $owner->email]);
+        $this->actAs($owner)->getJson("/api/ecommerce/orders/{$theirs->id}")->assertStatus(404);
+    }
+
+    public function test_private_notes_and_documents_stay_private(): void
+    {
+        $customer = $this->user('customer');
+        $admin = $this->user('super_admin');
+        $order = $this->order($customer);
+        $id = $this->start($admin, $order);
+        $this->actAs($admin)->postJson(self::ADMIN . "/{$id}/notes", ['note' => 'SECRETNOTE'])->assertOk()->assertSee('SECRETNOTE');
+        EcommerceReturn::create(['return_number' => '#RTN-1', 'user_id' => $customer->id, 'order_id' => $order->id, 'order_number' => $order->order_number, 'customer_name' => 'x', 'reason' => 'x', 'status' => 'pending', 'refund_amount' => 1, 'admin_note' => 'SECRETRETURN', 'adjustments' => ['audit_log' => [['action' => 'SECRETAUDIT']]]]);
+        $order->update(['metadata' => array_merge((array) $order->fresh()->metadata, ['admin_notes' => ['SECRETORDER']])]);
+
+        foreach ([self::MINE . "/{$id}", self::MINE, "/api/ecommerce/orders/{$order->id}", '/api/ecommerce/returns'] as $url) {
+            $body = $this->actAs($customer)->getJson($url)->assertOk()->getContent();
+            foreach (['SECRETFLAG', 'SECRETNOTE', 'SECRETRETURN', 'SECRETAUDIT', 'SECRETORDER', '6.99'] as $secret) {
+                $this->assertStringNotContainsString($secret, $body, "{$secret} in {$url}");
+            }
+        }
+
+        $this->upload($customer, $id, ['Photo ID'], UploadedFile::fake()->createWithContent('id.html', '<script>1</script>'))->assertStatus(422);
+        $this->upload($customer, $id, ['Photo ID'])->assertOk();
+        $this->assertSame([], Storage::disk('public')->allFiles());
+        $url = $this->actAs($customer)->getJson(self::MINE . "/{$id}")->json('data.submitted_documents.1.file_url')
+            ?? $this->actAs($customer)->getJson(self::MINE . "/{$id}")->json('data.submitted_documents.0.file_url');
+        $path = parse_url($url, PHP_URL_PATH) . '?' . parse_url($url, PHP_URL_QUERY);
+        $this->get($path)->assertOk();
+        $this->get(parse_url($url, PHP_URL_PATH))->assertStatus(403);
+        $this->travel(31)->minutes();
+        $this->get($path)->assertStatus(403);
+    }
+
+    public function test_order_is_held_until_verification_is_approved(): void
+    {
+        $customer = $this->user('customer');
+        $admin = $this->user('super_admin');
+        $order = $this->order($customer, 'processing');
+        $status = fn (string $to) => $this->actAs($admin)->putJson("/api/ecommerce/admin/orders/{$order->id}/status", ['status' => $to]);
+        $id = $this->start($admin, $order, ['allow_partial' => false]);
+        $this->assertSame('on_hold', $order->fresh()->status);
+        $status('shipped')->assertStatus(422);
+        $status('in_production')->assertStatus(422);
+        $this->actAs($admin)->postJson(self::ADMIN, ['order_number' => $order->order_number])->assertStatus(422);
+
+        $this->actAs($customer)->postJson(self::MINE . "/{$id}/documents", ['document_type' => 'Photo ID'])->assertStatus(422);
+        $this->upload($customer, $id, ['Photo ID'])->assertStatus(422); // all together
+        $this->actAs($admin)->postJson(self::ADMIN . "/{$id}/approve")->assertStatus(422);
+        $this->upload($customer, $id, ['Photo ID', 'Payment Card (Front & Back)'])->assertOk()->assertJsonPath('data.status', 'under_review');
+
+        // More documents: earlier files and notes are kept, the customer must act.
+        $this->actAs($admin)->postJson(self::ADMIN . "/{$id}/request-additional", ['requested_documents' => ['Bank Statement'], 'reason_text' => 'one more'])->assertOk();
+        $v = EcommerceOrderVerification::find($id);
+        $this->assertSame('action_required', $v->status);
+        $this->assertCount(3, $v->submitted_documents);
+        $this->upload($customer, $id, ['Bank Statement'])->assertOk()->assertJsonPath('data.status', 'under_review');
+
+        $this->actAs($admin)->postJson(self::ADMIN . "/{$id}/approve")->assertOk();
+        $this->assertSame('processing', $order->fresh()->status);
+        $this->upload($customer, $id, ['Photo ID'])->assertStatus(422);
+        $this->actAs($admin)->postJson(self::ADMIN . "/{$id}/decline", ['decline_reason' => 'x'])->assertStatus(422);
+        $status('in_production')->assertOk();
+        foreach (['required', 'submitted', 'more_info', 'approved'] as $event) {
+            $this->assertTrue(UserNotification::where('user_id', $customer->id)->where('type', "order_verification_{$event}")->exists(), $event);
+        }
+    }
+
+    public function test_decline_deadline_and_permissions(): void
+    {
+        $customer = $this->user('customer');
+        $admin = $this->user('super_admin');
+        $editor = $this->user('editor');
+        $manager = $this->user('manager');
+        Permission::firstOrCreate(['name' => 'manage-order-proofs-verification', 'guard_name' => 'web']);
+        $manager->givePermissionTo('manage-order-proofs-verification');
+        $order = $this->order($customer);
+        $id = $this->start($manager, $order);
+
+        $this->actAs($editor)->postJson(self::ADMIN . "/{$id}/approve", ['override_reason' => 'x'])->assertStatus(403);
+        $this->actAs($customer)->postJson(self::ADMIN . "/{$id}/approve", ['override_reason' => 'x'])->assertStatus(403);
+        $this->actAs($manager)->deleteJson(self::ADMIN . "/{$id}")->assertStatus(403);
+        $this->actAs($manager)->putJson(self::ADMIN . "/{$id}/status", ['status' => 'banana'])->assertStatus(422);
+        $this->actAs($manager)->postJson(self::ADMIN . "/{$id}/decline")->assertStatus(422);
+        $this->actAs($manager)->postJson(self::ADMIN . "/{$id}/decline", ['decline_reason' => 'Card does not match'])->assertOk();
+        $this->assertSame('on_hold', $order->fresh()->status);
+        $this->actAs($admin)->putJson("/api/ecommerce/admin/orders/{$order->id}/status", ['status' => 'processing'])->assertStatus(422);
+        $this->actAs($manager)->postJson(self::ADMIN . "/{$id}/approve", ['override_reason' => 'x'])->assertStatus(422);
+        $this->actAs($admin)->putJson("/api/ecommerce/admin/orders/{$order->id}/status", ['status' => 'cancelled'])->assertOk();
+        $this->actAs($admin)->putJson("/api/ecommerce/admin/orders/{$order->id}/status", ['status' => 'processing'])->assertStatus(422);
+
+        $this->actAs($manager)->postJson(self::ADMIN, ['order_number' => 'NOPE-1'])->assertStatus(404);
+        $this->actAs($manager)->postJson(self::ADMIN, ['order_number' => $this->order($customer, 'delivered')->order_number])->assertStatus(422);
+
+        // Deadline, and a guest order with the email in capitals.
+        $guest = $this->order($customer, 'processing', ['user_id' => null, 'customer_email' => strtoupper($customer->email)]);
+        $id = $this->start($manager, $guest);
+        $this->actAs($customer)->getJson(self::MINE . "/{$id}")->assertOk();
+        EcommerceOrderVerification::whereKey($id)->update(['deadline_at' => now()->subHour()]);
+        $this->upload($customer, $id, ['Photo ID'])->assertStatus(422);
+        Artisan::call('order-verifications:expire-overdue');
+        $this->assertSame('expired', EcommerceOrderVerification::find($id)->status);
+        $this->assertSame('on_hold', $guest->fresh()->status);
+        $this->actAs($manager)->postJson(self::ADMIN . "/{$id}/approve", ['override_reason' => 'Verified by phone'])->assertOk();
+        $this->assertSame('processing', $guest->fresh()->status);
+    }
+
+    public function test_tracking_status_rules_filters_and_timeline(): void
+    {
+        $customer = $this->user('customer');
+        $admin = $this->user('super_admin');
+        $order = $this->order($customer, 'quality_control');
+        $tracking = ['tracking_carrier' => 'UPS', 'tracking_number' => '1Z', 'estimated_delivery_at' => now()->addDays(3)->toDateString()];
+        $this->actAs($admin)->putJson("/api/ecommerce/admin/orders/{$order->id}/tracking", $tracking)->assertStatus(422);
+        $this->actAs($admin)->putJson("/api/ecommerce/admin/orders/{$order->id}/status", ['status' => 'shipped'] + $tracking)->assertOk();
+        $this->actAs($admin)->putJson("/api/v1/admin/orders/{$order->id}/tracking", ['tracking_number' => '1Z2'] + $tracking)->assertOk();
+        $this->assertSame('1Z2', $this->actAs($customer)->getJson("/api/ecommerce/orders/{$order->id}")->json('data.tracking_number'));
+
+        $done = $this->order($customer, 'delivered');
+        $this->actAs($admin)->putJson("/api/ecommerce/admin/orders/{$done->id}/status", ['status' => 'pending'])->assertStatus(422);
+        foreach (['quality_control', 'ready_for_pickup'] as $status) {
+            $steps = $this->actAs($customer)->getJson('/api/ecommerce/orders/' . $this->order($customer, $status)->id)->json('data.timeline');
+            $this->assertTrue(collect($steps)->firstWhere('key', 'in_production')['completed'], $status);
+        }
+        $this->order($customer, 'pending');
+        $statuses = fn (string $filter) => collect($this->actAs($customer)->getJson("/api/ecommerce/orders?status={$filter}&per_page=50")->json('data.data') ?? [])->pluck('status')->unique()->sort()->values()->all();
+        $this->assertNotContains('pending', $statuses('processing'));
+        $this->assertSame(['delivered'], $statuses('completed'));
+        $this->assertNotEmpty($this->actAs($customer)->getJson('/api/ecommerce/orders?search=' . strtolower($order->order_number))->json('data.data'));
+    }
+}

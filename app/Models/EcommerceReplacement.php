@@ -48,6 +48,24 @@ class EcommerceReplacement extends Model
         self::STATUS_PENDING_REVIEW,
         self::STATUS_UNDER_REVIEW,
         self::STATUS_AWAITING_CUSTOMER_RESPONSE,
+        self::STATUS_ESCALATED,
+    ];
+
+    /** Statuses in which staff can still approve, decline, escalate or ask for details. */
+    public const DECIDABLE_STATUSES = self::WITHDRAWABLE_STATUSES;
+
+    /** Approved and still being produced, shipped or waiting for the original item. */
+    public const IN_PROGRESS_STATUSES = [
+        self::STATUS_APPROVED,
+        self::STATUS_PARTIALLY_APPROVED,
+        self::STATUS_AWAITING_PRODUCT_RETURN,
+    ];
+
+    /** Closed without a replacement being provided. */
+    public const REJECTED_STATUSES = [
+        self::STATUS_DECLINED,
+        self::STATUS_WITHDRAWN,
+        self::STATUS_EXPIRED,
     ];
 
     protected $fillable = [
@@ -92,9 +110,28 @@ class EcommerceReplacement extends Model
         'supporting_documents',
         'withdrawn_at',
         'completed_at',
+        'review_flags',
+        'original_shipping_address',
+        'shipping_address_verified_by',
+        'shipping_address_verified_at',
+        'shipping_fee',
+        'shipping_fee_status',
+        'shipping_fee_reference',
+        'fulfillment_method',
+        'expired_at',
     ];
 
+    protected static function booted(): void
+    {
+        static::deleting(fn () => throw new \LogicException('Replacement records cannot be deleted.'));
+    }
+
     protected $casts = [
+        'review_flags' => 'array',
+        'original_shipping_address' => 'array',
+        'shipping_address_verified_at' => 'datetime',
+        'shipping_fee' => 'decimal:2',
+        'expired_at' => 'datetime',
         'evidence_urls' => 'array',
         'shipping_address' => 'array',
         'supporting_documents' => 'array',
@@ -173,6 +210,13 @@ class EcommerceReplacement extends Model
         } while (self::withTrashed()->where('request_number', $num)->exists());
 
         return $num;
+    }
+
+    public function addReviewFlag(string $code, string $message): void
+    {
+        $flags = collect($this->review_flags ?? [])->reject(fn ($f) => ($f['code'] ?? '') === $code)->values()->all();
+        $flags[] = ['code' => $code, 'message' => $message];
+        $this->review_flags = $flags;
     }
 
     public function recordAudit(string $action, ?array $oldValues = null, ?array $newValues = null, ?User $actor = null): EcommerceReplacementAuditLog

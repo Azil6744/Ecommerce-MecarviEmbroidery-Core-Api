@@ -17,15 +17,77 @@ use App\Services\MembershipBenefitService;
 use App\Services\DealPricingService;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use App\Exceptions\CheckoutPaymentException;
+use App\Services\CheckoutCardPaymentService;
+use App\Services\OrderPaymentReference;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Carbon;
 
 class CheckoutController extends Controller
 {
+    /** Money taken or held during this checkout, to be given back if the order fails. */
+    private ?array $heldCard = null;
+
+    private ?array $walletDebit = null;
+
+    /** Public: how the checkout page takes cards (Stripe key, or local test mode). */
+    public function cardConfig(CheckoutCardPaymentService $cards)
+    {
+        return response()->json(['success' => true, 'data' => $cards->config()]);
+    }
+
+    /**
+     * Place the order once: a double click or a repeated request of the same checkout
+     * answers with the order already made instead of charging again.
+     */
+    public function process(Request $request)
+    {
+        $token = substr(preg_replace('/[^A-Za-z0-9_-]/', '', (string) $request->input('checkout_token')), 0, 64);
+        if ($token === '') {
+            return $this->placeOrder($request);
+        }
+
+        $key = 'checkout_' . sha1(($request->user()?->id ?? 'guest') . '|' . $token);
+        $lock = Cache::lock($key . '_lock', 120);
+        if (! $lock->get()) {
+            return response()->json(['success' => false, 'message' => 'Your order is already being placed. Please wait a moment.'], 409);
+        }
+        try {
+            if ($placed = EcommerceOrder::with('items.product')->find(Cache::get($key))) {
+                return response()->json(['success' => true, 'message' => 'Order placed successfully.', 'order' => $placed, 'data' => $placed], 201);
+            }
+            $response = $this->placeOrder($request);
+            if ($response->getStatusCode() === 201) {
+                Cache::put($key, $response->getData(true)['order']['id'] ?? null, now()->addDay());
+            }
+
+            return $response;
+        } finally {
+            $lock->release();
+        }
+    }
+
+    /** Nothing is kept from a customer whose order was not placed. */
+    private function undoPayments(): void
+    {
+        if ($this->heldCard) {
+            app(CheckoutCardPaymentService::class)->undo($this->heldCard);
+            $this->heldCard = null;
+        }
+        if ($this->walletDebit) {
+            [$userId, $amount, $orderNumber] = $this->walletDebit;
+            $this->walletDebit = null;
+            if (! \App\Services\WalletService::adjustWallet($userId, $amount, 'refund', "Order #{$orderNumber} was not placed", $orderNumber, true, ['category' => 'refund'])) {
+                \Log::critical("Wallet debit of {$amount} for failed order {$orderNumber} (user {$userId}) could not be returned.");
+            }
+        }
+    }
+
     /**
      * Process the checkout request and generate an order.
      */
-    public function process(Request $request)
+    private function placeOrder(Request $request)
     {
         $validated = $request->validate([
             'items' => 'nullable|array',
@@ -110,6 +172,9 @@ class CheckoutController extends Controller
                 ], 422);
             }
 
+            // Every price is the server's: what the browser sends is only compared with it further down.
+            [$requestItems, $lineSetups, $physical] = $this->priceLines($cartItems, $requestItems);
+
             // 1. Fetch settings and calculate points-to-dollar discount ratio
             $settings = \App\Models\SiteSetting::first();
             $loyaltySettings = \App\Services\LoyaltyService::getSettings();
@@ -180,7 +245,8 @@ class CheckoutController extends Controller
 
             // Validation moved below where variables are resolved
 
-            $shippingAmount = round((float) ($validated['shipping_amount'] ?? 0), 2);
+            $validated['shipping_amount'] = $this->deliveryAmount($request, $validated, $user, $physical);
+            $shippingAmount = round((float) $validated['shipping_amount'], 2);
             $rawShippingAmount = $shippingAmount; // before coupon shipping discounts
             // The discount is always calculated on the server. A client-sent discount_amount is ignored,
             // otherwise any customer could send an arbitrary discount.
@@ -348,6 +414,7 @@ class CheckoutController extends Controller
                 $destCountry = (string) ($addr['country'] ?? 'United States');
                 $groups = is_array($validated['shipping_groups'] ?? null) ? $validated['shipping_groups'] : [];
                 $tokenPrice = null;
+                $quotes = [];
 
                 if (count($groups) > 1 && collect($groups)->every(fn ($g) => !empty($g['rate_token']))) {
                     $sum = 0.0;
@@ -360,6 +427,7 @@ class CheckoutController extends Controller
                             $allValid = false;
                             break;
                         }
+                        $quotes[] = $vr;
                         $sum += (float) $vr['price'];
                     }
                     if ($allValid) {
@@ -368,6 +436,16 @@ class CheckoutController extends Controller
                 } else {
                     $verifiedRate = \App\Services\Shipping\ShippingRateService::verifyRateToken((string) ($validated['shipping_rate_token'] ?? ''), $destZip, $destCountry);
                     $tokenPrice = $verifiedRate ? (float) $verifiedRate['price'] : null;
+                    $quotes = array_filter([$verifiedRate]);
+                }
+
+                // A quote for one light item cannot ship a heavier order.
+                $goods = [];
+                foreach ($cartItems->isNotEmpty() ? $cartItems : $requestItems as $goodsLine) {
+                    $goods[(int) $goodsLine['product_id']] = ($goods[(int) $goodsLine['product_id']] ?? 0) + (int) $goodsLine['quantity'];
+                }
+                if ($tokenPrice !== null && ! \App\Services\Shipping\ShippingRateService::covers($quotes, $goods)) {
+                    $tokenPrice = null;
                 }
 
                 // The only shipping amounts accepted are the verified quote, or the quote less the
@@ -457,8 +535,23 @@ class CheckoutController extends Controller
 
             $tipAmount = round((float) ($validated['tip_amount'] ?? 0), 2);
             $donationAmount = round((float) ($validated['donation_amount'] ?? 0), 2);
-            $packagingAmount = round((float) ($validated['packaging_amount'] ?? 0), 2);
-            $turnaroundAmount = round((float) ($validated['turnaround_amount'] ?? 0), 2);
+            $fees = app(\App\Services\CheckoutFeeService::class);
+            $packagingAmount = $fees->packaging($validated);
+            $turnaround = $fees->turnaround($lineSetups, $validated['turnaround_time_id'] ?? null, $validated['turnaround_time'] ?? null);
+            $turnaroundAmount = $turnaround['fee'];
+            $validated['turnaround_time'] = $turnaround['name'] ?? $validated['turnaround_time'] ?? null;
+            $validated['packaging_amount'] = $packagingAmount;
+            $validated['turnaround_amount'] = $turnaroundAmount;
+            // Paid extras count only when they were really picked.
+            $pickedExtras = implode(' ', $fees->packagingExtras($validated));
+            foreach (['add_thank_you_card' => '/card|greeting/', 'add_extra_protection' => '/protect/', 'add_package_insurance' => '/insur/'] as $flag => $name) {
+                $validated[$flag] = ! empty($validated[$flag]) && preg_match($name, $pickedExtras);
+            }
+            foreach (['tip_amount' => $tipAmount, 'donation_amount' => $donationAmount] as $amount) {
+                if ($amount < 0) {
+                    throw new \App\Exceptions\OrderRuleException('Amounts cannot be negative.');
+                }
+            }
 
             $charityEnabled = $settings ? (bool)$settings->charity_donation_enabled : true;
             if ($donationAmount > 0 && !$charityEnabled) {
@@ -570,6 +663,18 @@ class CheckoutController extends Controller
             }
 
 
+            // Never charge more than the customer saw. (A tampered, lower price ends here as well.)
+            if ($request->filled('checkout_token') && $request->filled('total_amount') && $totalAmount > (float) $validated['total_amount'] + 0.02) {
+                DB::rollBack();
+                return response()->json([
+                    'success' => false,
+                    'price_changed' => true,
+                    'message' => 'A price has changed and your order now costs $' . number_format($totalAmount, 2) . '. Please check your cart and pay again.',
+                    'total' => $totalAmount,
+                    'unit_prices' => $cartItems->isEmpty() ? $requestItems->map(fn ($i) => (float) $i['unit_price'])->values() : [],
+                ]);
+            }
+
             // 3. Estimated loyalty points. The binding award is created by
             //    LoyaltyService::awardPendingOrderPoints() once the order exists.
             $pointsEarned = 0;
@@ -590,7 +695,17 @@ class CheckoutController extends Controller
                 $pointsEarned = (int) $earnEstimate['total'];
             }
 
-            $isWalletPayment = strtolower((string)($validated['payment_method'] ?? '')) === 'wallet';
+            $paymentMethod = strtolower((string) $validated['payment_method']);
+            // The storefront pays while placing the order. The panels place it first (unpaid) and pay on the next page.
+            $payNow = $request->filled('checkout_token') || $request->hasAny(['stripe_payment_method', 'payment_intent_id']);
+            if ($totalAmount > 0) {
+                if (in_array($paymentMethod, ['voucher', 'giftcard', 'gift_card'], true)) {
+                    throw new CheckoutPaymentException('Choose a payment method for the remaining $' . number_format($totalAmount, 2) . '.', 422);
+                }
+                if ($payNow && $paymentMethod === 'paypal' && ! app(PaymentController::class)->paypalReady()) {
+                    throw new CheckoutPaymentException('PayPal is not available right now. Please choose another payment method.', 503);
+                }
+            }
 
             $pickupLocationId = null;
             if (!empty($validated['pickup_location_id']) && is_numeric($validated['pickup_location_id'])) {
@@ -605,9 +720,8 @@ class CheckoutController extends Controller
                 'customer_name' => $user?->name ?? $validated['customer_name'] ?? 'Guest Customer',
                 'customer_email' => $user?->email ?? $validated['customer_email'] ?? 'guest@example.com',
                 'status' => 'pending',
-                'payment_status' => $isWalletPayment
-                    ? 'unpaid'
-                    : ($request->input('payment_status') ?: (in_array(strtolower((string)($validated['payment_method'] ?? '')), ['stripe', 'saved_card', 'paypal', 'apple_pay', 'google_pay', 'cashapp', 'card']) ? 'paid' : 'unpaid')),
+                // Only real money makes an order paid (below); what the browser says never counts.
+                'payment_status' => $totalAmount <= 0 ? 'paid' : 'unpaid',
                 'total_amount' => $totalAmount,
                 'subtotal' => round($itemsSubtotal, 2),
                 'shipping_amount' => $shippingAmount,
@@ -930,9 +1044,31 @@ class CheckoutController extends Controller
             $metaAfterStock['stock_deducted'] = true;
             $order->update(['metadata' => $metaAfterStock]);
 
+            $due = round((float) $order->total_amount, 2);
+            $cardDue = $payNow && $order->payment_status !== 'paid' && in_array($paymentMethod, CheckoutCardPaymentService::METHODS, true) ? $due : 0.0;
+            $partialWallet = $paymentMethod === 'wallet' && $request->filled('wallet_amount') ? round((float) $validated['wallet_amount'], 2) : 0.0;
+            if ($partialWallet > 0 && $partialWallet < $due - 0.009) {
+                $secondary = strtolower((string) ($validated['wallet_secondary_method'] ?? ''));
+                if ($secondary !== '' && ! in_array($secondary, CheckoutCardPaymentService::METHODS, true)) {
+                    throw new CheckoutPaymentException('The part not paid from your wallet can only be paid by card.', 422);
+                }
+                $cardDue = $secondary !== '' ? round($due - $partialWallet, 2) : 0.0;
+            }
+            if ($cardDue > 0) {
+                // Held now, taken as the very last step.
+                $this->heldCard = app(CheckoutCardPaymentService::class)->authorize(
+                    $request->user(),
+                    $request->only(['stripe_payment_method', 'saved_payment_method_id', 'payment_intent_id']),
+                    $cardDue,
+                    (string) $order->order_number,
+                    (string) $request->input('checkout_token', '')
+                );
+            }
+
             // If paying with Wallet, verify balance and adjust centrally
             if (strtolower($validated['payment_method'] ?? '') === 'wallet') {
-                if (!$user) {
+                // Only the signed-in customer's own wallet, never one matched by a typed email.
+                if (! $request->user()) {
                     throw new \Exception('Authentication required to pay with wallet. Please log in to your account or choose another payment method.');
                 }
 
@@ -972,6 +1108,8 @@ class CheckoutController extends Controller
                         throw new \Exception('Failed to deduct payment from your wallet. Please try again.');
                     }
 
+                    $this->walletDebit = [$user->id, $walletAmount, $order->order_number];
+
                     $walletMeta = is_array($order->metadata) ? $order->metadata : [];
                     $walletMeta['wallet_amount'] = $walletAmount;
                     if ($isPartial) {
@@ -995,6 +1133,7 @@ class CheckoutController extends Controller
                         \App\Services\LoyaltyService::redeemPoints($user, $pointsRedeemed, $order);
                     } catch (\App\Services\LoyaltyException $loyaltyEx) {
                         DB::rollBack();
+                        $this->undoPayments();
                         return response()->json([
                             'success' => false,
                             'message' => $loyaltyEx->getMessage(),
@@ -1008,7 +1147,20 @@ class CheckoutController extends Controller
                 }
             }
 
+            $paypalRedirect = null;
+            if ($payNow && $paymentMethod === 'paypal' && $order->payment_status !== 'paid') {
+                // The order stays unpaid until PayPal confirms the payment.
+                $paypalRedirect = app(PaymentController::class)->startPaypal($order);
+            }
+            if ($this->heldCard) {
+                app(CheckoutCardPaymentService::class)->capture($this->heldCard);
+                OrderPaymentReference::set($order, 'stripe', $this->heldCard['reference'], $cardDue);
+                $order->payment_status = 'paid';
+                $order->save();
+            }
+
             DB::commit();
+            $this->heldCard = $this->walletDebit = null;
 
             if ($order->user_id && $order->customer_email) {
                 $customerEmail = strtolower(trim((string) $order->customer_email));
@@ -1042,16 +1194,27 @@ class CheckoutController extends Controller
                 'message' => 'Order placed successfully.',
                 'order' => $order->load('items.product'),
                 'data' => $order->load('items.product'),
+                'redirect_url' => $paypalRedirect,
             ], 201);
 
+        } catch (\App\Exceptions\ReplacementException $e) {
+            DB::rollBack();
+            $this->undoPayments();
+            return $e->render();
+        } catch (CheckoutPaymentException $e) {
+            DB::rollBack();
+            $this->undoPayments();
+            return response()->json(['success' => false, 'message' => $e->getMessage()] + $e->extra, $e->httpStatus);
         } catch (\RuntimeException $stockEx) {
             DB::rollBack();
+            $this->undoPayments();
             return response()->json([
                 'success' => false,
                 'message' => $stockEx->getMessage(),
             ], 422);
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
             DB::rollBack();
+            $this->undoPayments();
             \Log::error('Checkout processing failed: ' . $e->getMessage(), [
                 'exception' => $e->getMessage(),
                 'trace' => $e->getTraceAsString(),
@@ -1061,6 +1224,125 @@ class CheckoutController extends Controller
                 'message' => 'Failed to process checkout: ' . $e->getMessage()
             ], 500);
         }
+    }
+
+    /**
+     * Put the server's price on every line (cart lines are changed in place).
+     *
+     * @return array{0: \Illuminate\Support\Collection, 1: array, 2: bool} request lines, product setups, has physical goods
+     */
+    private function priceLines($cartItems, $requestItems): array
+    {
+        $prices = app(\App\Services\ProductPriceService::class);
+        $setups = [];
+        $physical = false;
+        $known = function (?\App\Models\Product $product, string $name) use ($prices, &$setups, &$physical): \App\Models\Product {
+            if (! $product || $product->is_active === false) {
+                throw new \App\Exceptions\OrderRuleException(($name !== '' ? "\"{$name}\"" : 'A product in your cart') . ' is no longer available. Please remove it from your cart.');
+            }
+            $setups[] = $prices->setup($product);
+            $physical = $physical || ! ($product->is_digital || strtolower((string) $product->product_type) === 'digital');
+
+            return $product;
+        };
+
+        foreach ($cartItems as $item) {
+            $product = $known($item->product, (string) ($item->product?->name ?? ''));
+            $options = is_array($item->options) ? $item->options : (json_decode((string) $item->options, true) ?: []);
+            [$item->unit_price, $item->total_price] = $prices->line($product, (int) $item->quantity, $options);
+        }
+        if ($cartItems->isNotEmpty()) {
+            return [$requestItems, $setups, $physical];
+        }
+
+        $lines = $requestItems->map(function ($item) use ($prices, $known) {
+            $name = trim((string) ($item['product_name'] ?? $item['name'] ?? ''));
+            $sku = trim((string) ($item['product_sku'] ?? $item['sku'] ?? ''));
+            $product = is_numeric($item['product_id'] ?? null) ? \App\Models\Product::find((int) $item['product_id']) : null;
+            $product ??= $sku !== '' ? \App\Models\Product::where('sku', $sku)->first() : null;
+            $product ??= $name !== '' ? \App\Models\Product::whereRaw('LOWER(name) = ?', [mb_strtolower($name)])->first() : null;
+            $product = $known($product, $name);
+
+            $quantity = max(1, (int) ($item['quantity'] ?? 1));
+            $options = $item['product_options'] ?? $item['options'] ?? [];
+            [$unit, $total] = $prices->line($product, $quantity, is_array($options) ? $options : []);
+
+            return array_merge($item, ['product_id' => $product->id, 'quantity' => $quantity, 'unit_price' => $unit, 'price' => $unit, 'total_price' => $total]);
+        });
+
+        return [$lines, $setups, $physical];
+    }
+
+    /** What delivery costs. Carrier shipping is checked against its signed quote further down. */
+    private function deliveryAmount(Request $request, array $validated, $user, bool $physical): float
+    {
+        $sent = max(0, round((float) ($validated['shipping_amount'] ?? 0), 2));
+        $type = $validated['shipping_type'] ?? null;
+        if ($type === 'shipping') {
+            return $sent;
+        }
+        $fees = app(\App\Services\CheckoutFeeService::class);
+        $method = isset($validated['shipping_method']) ? (string) $validated['shipping_method'] : null;
+
+        if (! in_array($type, ['delivery', 'pickup'], true)) {
+            if (! $physical || str_contains(strtolower((string) $method), 'pickup')) {
+                return 0.0;
+            }
+
+            return $fees->flatMethod($method) ?? throw new \App\Exceptions\OrderRuleException('Please choose a delivery method.');
+        }
+
+        $groups = array_values(array_filter((array) ($validated['shipping_groups'] ?? []), 'is_array'));
+        $address = is_numeric($validated['shipping_address_id'] ?? null) ? $this->addressForUser($user?->id, $validated['shipping_address_id']) : null;
+        $address ??= $validated['guest_shipping_address'] ?? null;
+        $expected = 0.0;
+        $standard = true;
+        foreach ($groups as $g) {
+            $carrier = strtolower((string) ($g['carrier'] ?? ''));
+            if (in_array($carrier, ['store_pickup', 'pickup'], true)) {
+                continue;
+            }
+            if ($type === 'pickup') {
+                throw new \App\Exceptions\OrderRuleException('Some packages are not picked up at the store. Please choose Delivery or Shipping for them.');
+            }
+            if (! empty($g['rate_token']) || in_array($carrier, ['usps', 'ups', 'fedex', 'dhl', 'easypost', 'shippo'], true)) {
+                $quote = \App\Services\Shipping\ShippingRateService::verifyRateToken((string) ($g['rate_token'] ?? ''), trim((string) ($g['zip'] ?? '')), (string) ($g['country'] ?? 'United States'));
+                if (! $quote) {
+                    throw new \App\Exceptions\OrderRuleException('A shipping rate has expired. Please re-select a shipping option.');
+                }
+                $expected += (float) $quote['price'];
+                $standard = false;
+                continue;
+            }
+            $service = (string) (($g['service'] ?? '') ?: $method);
+            $price = $fees->localDelivery(count($groups) === 1 && $address ? $address : ($g['address'] ?? null), $service);
+            if ($price === null) {
+                throw new \App\Exceptions\OrderRuleException('Local delivery is not available for this address. Please choose Shipping or Store Pick Up.');
+            }
+            $expected += $price;
+            $standard = $standard && $fees->isStandardRun($service);
+        }
+        $expected = round($expected, 2);
+        if ($type === 'pickup' || ! $groups) {
+            return 0.0; // delivery without an address is refused further down
+        }
+
+        // A membership's own delivery benefit may already be taken off; it is worked out here, not taken from the browser.
+        $allowed = [$expected];
+        $memberships = $this->activeCentralMemberships($request);
+        if (collect($memberships)->isNotEmpty()) {
+            $benefit = (float) app(MembershipBenefitService::class)->evaluate($memberships, 0.0, $expected, config('services.mccarvy_site.slug', 'embroidery'), false, $request->user()?->id)['membership_discount_amount'];
+            if ($benefit > 0 && ($standard || $benefit < $expected)) {
+                $allowed[] = round(max(0, $expected - $benefit), 2);
+            }
+        }
+        foreach ($allowed as $amount) {
+            if (abs($sent - $amount) < 0.01) {
+                return $amount;
+            }
+        }
+
+        return $expected;
     }
 
     private function addressForUser(?int $userId, mixed $addressId): ?EcommerceAddress

@@ -24,6 +24,7 @@ class Kernel extends ConsoleKernel
         $schedule->command('filemanager:purge-trash')->daily();
         $schedule->command('mecarvi-cash:sweep')->dailyAt('01:00');
         $schedule->command('replacements:expire-overdue')->daily();
+        $schedule->command('order-verifications:expire-overdue')->hourly();
     }
 
     /**

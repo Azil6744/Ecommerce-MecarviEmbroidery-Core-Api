@@ -3,7 +3,9 @@
 namespace App\Http\Controllers\Api\Ecommerce;
 
 use App\Http\Controllers\Controller;
+use App\Services\OrderPaymentReference;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 use Omnipay\Omnipay;
 use App\Models\EcommerceOrder;
 use App\Models\EcommerceGiftCardOrder;
@@ -141,8 +143,8 @@ class PaymentController extends Controller
                 'donation_amount' => (float) ($item->donation_amount ?? 0),
                 'packaging_amount' => (float) ($item->metadata['packaging_amount'] ?? 0),
                 'membership_plan_name' => $item->membership_plan_name,
-                'metadata' => $item->metadata,
-                'transaction_id' => $item->metadata['transaction_id'] ?? ($item->order_number ? 'tx_' . strtolower(str_replace(['-', ' '], '', $item->order_number)) : null),
+                'metadata' => OrderPaymentReference::hide((array) ($item->metadata ?? [])),
+                'transaction_id' => ($item->order_number ? 'tx_' . strtolower(str_replace(['-', ' '], '', $item->order_number)) : null),
                 'loyalty_points_earned' => (int) ($item->loyalty_points_earned ?? 0),
                 'tip_amount' => (float) ($item->tip_amount ?? 0),
                 'estimated_delivery_at' => optional($item->estimated_delivery_at)->toIso8601String(),
@@ -177,7 +179,8 @@ class PaymentController extends Controller
         } else {
             $order = EcommerceOrder::findOrFail($request->order_id);
 
-            if ($order->status === 'paid') {
+            // A saved payment reference means the money was really taken: never charge twice.
+            if ($order->status === 'paid' || $order->payment_status === 'paid' || filled(OrderPaymentReference::get($order))) {
                 return response()->json([
                     'success' => false,
                     'message' => 'Order is already paid.'
@@ -239,9 +242,10 @@ class PaymentController extends Controller
                     $order->transaction_id = (string) $response->getTransactionReference();
                     $order->paid_at = now();
                 } else {
-                    $order->status = 'paid';
-                    $order->payment_status = 'paid';
+                    $this->markPaid($order);
                     $order->payment_method = 'stripe';
+                    // Stripe charge id (ch_…): refunds are made against it.
+                    OrderPaymentReference::set($order, 'stripe', (string) $response->getTransactionReference(), (float) $amount);
                 }
                 $order->save();
 
@@ -308,8 +312,7 @@ class PaymentController extends Controller
                 'pending'
             );
         } else {
-            $order->status = 'paid';
-            $order->payment_status = 'paid';
+            $this->markPaid($order);
             $order->payment_method = 'stripe';
             $order->save();
         }
@@ -320,6 +323,31 @@ class PaymentController extends Controller
             'transaction_reference' => $testReference,
             'test_mode' => true,
         ]);
+    }
+
+    /** A paid order that was only waiting moves on; an order on hold or in production keeps its status. */
+    private function markPaid(EcommerceOrder $order): void
+    {
+        $order->payment_status = 'paid';
+        if (in_array(strtolower((string) $order->status), ['', 'pending', 'payment_pending'], true)) {
+            $order->status = 'confirmed';
+        }
+    }
+
+    public function paypalReady(): bool
+    {
+        return (bool) $this->paypalGateway;
+    }
+
+    /** The PayPal page where the customer approves the payment of this order. */
+    public function startPaypal(EcommerceOrder $order): string
+    {
+        $answer = $this->processPayPal($order)->getData(true);
+        if (empty($answer['redirect_url'])) {
+            throw new \App\Exceptions\CheckoutPaymentException('PayPal could not start the payment. Please try again or choose another payment method.');
+        }
+
+        return $answer['redirect_url'];
     }
 
     /**
@@ -343,6 +371,11 @@ class PaymentController extends Controller
             ])->send();
 
             if ($response->isRedirect()) {
+                // The approval is only good for this order.
+                Cache::put('order_paypal_' . $response->getTransactionReference(), [
+                    'type' => $isGiftCard ? 'gift_card' : 'order', 'id' => $order->id, 'amount' => (float) $amount,
+                ], now()->addHours(3));
+
                 return response()->json([
                     'success' => true,
                     'redirect_url' => $response->getRedirectUrl(),
@@ -377,6 +410,12 @@ class PaymentController extends Controller
 
         $order = $isGiftCard ? EcommerceGiftCardOrder::findOrFail($orderId) : EcommerceOrder::findOrFail($orderId);
 
+        $started = Cache::get('order_paypal_' . $paymentId);
+        if (! $started || $started['type'] !== ($isGiftCard ? 'gift_card' : 'order') || (int) $started['id'] !== (int) $order->id
+            || abs($started['amount'] - (float) ($isGiftCard ? $order->giftcard_amount : $order->total_amount)) > 0.009) {
+            return response()->json(['success' => false, 'message' => 'This PayPal payment does not belong to this order.'], 422);
+        }
+
         try {
             $response = $this->paypalGateway->completePurchase([
                 'payer_id' => $payerId,
@@ -392,9 +431,10 @@ class PaymentController extends Controller
                     $order->transaction_id = (string) ($response->getTransactionReference() ?: $paymentId);
                     $order->paid_at = now();
                 } else {
-                    $order->status = 'paid';
-                    $order->payment_status = 'paid';
+                    $this->markPaid($order);
                     $order->payment_method = 'paypal';
+                    // PayPal sale id: refunds are made against it.
+                    OrderPaymentReference::set($order, 'paypal', (string) ($response->getTransactionReference() ?: $paymentId), (float) $order->total_amount);
                 }
                 $order->save();
 
@@ -485,8 +525,7 @@ class PaymentController extends Controller
             $order->payment_status = 'paid';
             $order->order_status = 'Pending Gift Card Issue';
         } else {
-            $order->status = 'paid';
-            $order->payment_status = 'paid';
+            $this->markPaid($order);
         }
         $order->payment_method = 'wallet';
         $order->save();

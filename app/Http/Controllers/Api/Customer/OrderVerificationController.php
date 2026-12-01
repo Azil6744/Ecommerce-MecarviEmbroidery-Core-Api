@@ -2,357 +2,186 @@
 
 namespace App\Http\Controllers\Api\Customer;
 
+use App\Exceptions\OrderRuleException;
 use App\Http\Controllers\Controller;
 use App\Models\EcommerceOrderVerification;
+use App\Models\User;
+use App\Services\OrderVerificationService;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Storage;
-use Carbon\Carbon;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 
 class OrderVerificationController extends Controller
 {
-    /**
-     * Get list of verifications for current user/site
-     */
+    /** The customer's own verifications, or those of guest orders placed with their email. */
+    private function ownedBy(User $user)
+    {
+        $email = strtolower(trim((string) $user->email));
+
+        return EcommerceOrderVerification::with(['order.items.product'])->where(function ($q) use ($user, $email) {
+            $q->where('user_id', $user->id)
+                ->orWhereHas('order', function ($order) use ($user, $email) {
+                    $order->where('user_id', $user->id);
+                    if ($email !== '') {
+                        $order->orWhere(fn ($guest) => $guest->whereNull('user_id')->whereRaw('LOWER(customer_email) = ?', [$email]));
+                    }
+                });
+        });
+    }
+
+    private function findOwned(Request $request, $id): EcommerceOrderVerification
+    {
+        $user = $request->user();
+        if (! $user) {
+            throw new OrderRuleException('Unauthenticated.', 401);
+        }
+        $clean = ltrim((string) $id, '#');
+        $found = $this->ownedBy($user)
+            ->where(function ($q) use ($clean) {
+                $q->whereIn('order_number', [$clean, '#' . $clean]);
+                if (ctype_digit($clean)) {
+                    $q->orWhere('id', (int) $clean);
+                }
+            })
+            ->latest('id')->first();
+        if (! $found) {
+            throw new OrderRuleException('Verification request not found.', 404);
+        }
+
+        return $found;
+    }
+
     public function index(Request $request)
     {
-        $siteSlug = $request->get('site_slug', 'embroidery');
         $user = $request->user();
+        $all = $user ? $this->ownedBy($user)->latest()->get() : collect();
+        $groups = [
+            'completed' => OrderVerificationService::PASSED,
+            'pending' => ['pending', 'pending_documents', 'reviewing', 'submitted', 'under_review'],
+            'action_required' => ['action_required', 'expired'],
+            'declined' => ['declined'],
+        ];
+        $groups['pending_documents'] = $groups['pending'];
 
-        // If no user is authenticated, do not return any records
-        if (!$user) {
-            return response()->json([
-                'success' => true,
-                'data' => [],
-                'stats' => [
-                    'total_requests' => 0,
-                    'pending_documents' => 0,
-                    'completed' => 0,
-                    'action_required' => 0,
-                    'declined' => 0,
-                ]
-            ]);
-        }
-
-        $query = EcommerceOrderVerification::query()
-            ->with(['order.items.product'])
-            ->where(function($q) use ($user) {
-                $q->where('user_id', $user->id)
-                  ->orWhereHas('order', function($oq) use ($user) {
-                      $oq->where('user_id', $user->id)
-                         ->orWhere('customer_email', $user->email);
-                  });
-            });
-
+        $rows = $all;
         if ($request->filled('status')) {
-            $status = $request->get('status');
-            if ($status === 'completed') {
-                $query->whereIn('status', ['verified', 'completed', 'cleared']);
-            } elseif ($status === 'pending' || $status === 'pending_documents') {
-                $query->whereIn('status', ['pending', 'pending_documents', 'reviewing', 'submitted']);
-            } elseif ($status === 'action_required') {
-                $query->where('status', 'action_required');
-            } elseif ($status === 'declined') {
-                $query->where('status', 'declined');
-            } else {
-                $query->where('status', $status);
-            }
+            $status = (string) $request->input('status');
+            $rows = $all->whereIn('status', $groups[$status] ?? [$status]);
         }
-
-        $verifications = $query->latest()->get();
-
-        // Calculate summary statistics strictly for THIS USER only
-        $userVerifications = EcommerceOrderVerification::query()
-            ->where(function($q) use ($user) {
-                $q->where('user_id', $user->id)
-                  ->orWhereHas('order', function($oq) use ($user) {
-                      $oq->where('user_id', $user->id)
-                         ->orWhere('customer_email', $user->email);
-                  });
-            })
-            ->get();
-
-        $totalRequests = $userVerifications->count();
-        $pendingCount = $userVerifications->whereIn('status', ['pending', 'pending_documents', 'reviewing', 'submitted', 'under_review'])->count();
-        $completedCount = $userVerifications->whereIn('status', ['verified', 'completed', 'cleared'])->count();
-        $actionRequiredCount = $userVerifications->where('status', 'action_required')->count();
-        $declinedCount = $userVerifications->where('status', 'declined')->count();
 
         return response()->json([
             'success' => true,
-            'data' => $verifications,
+            'data' => $rows->map(fn ($v) => OrderVerificationService::customerPayload($v))->values(),
             'stats' => [
-                'total_requests' => $totalRequests,
-                'pending_documents' => $pendingCount,
-                'completed' => $completedCount,
-                'action_required' => $actionRequiredCount,
-                'declined' => $declinedCount,
-            ]
+                'total_requests' => $all->count(),
+                'pending_documents' => $all->whereIn('status', $groups['pending'])->count(),
+                'completed' => $all->whereIn('status', $groups['completed'])->count(),
+                'action_required' => $all->whereIn('status', $groups['action_required'])->count(),
+                'declined' => $all->whereIn('status', $groups['declined'])->count(),
+            ],
         ]);
     }
 
-    /**
-     * PostgreSQL safe finder for verification by ID or order_number
-     */
-    protected function findVerificationForUser($id, $user)
-    {
-        return EcommerceOrderVerification::with(['order.items.product'])
-            ->where(function($q) use ($id) {
-                $q->where('order_number', (string) $id);
-                if (is_numeric($id)) {
-                    $q->orWhere('id', (int) $id);
-                }
-            })
-            ->where(function($q) use ($user) {
-                $q->where('user_id', $user->id)
-                  ->orWhereHas('order', function($oq) use ($user) {
-                      $oq->where('user_id', $user->id)
-                         ->orWhere('customer_email', $user->email);
-                  });
-            })
-            ->firstOrFail();
-    }
-
-    /**
-     * Get single verification detail
-     */
     public function show(Request $request, $id)
     {
-        $user = $request->user();
-        if (!$user) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Unauthenticated.'
-            ], 401);
-        }
-
-        $verification = $this->findVerificationForUser($id, $user);
-
-        return response()->json([
-            'success' => true,
-            'data' => $verification
-        ]);
+        return response()->json(['success' => true, 'data' => OrderVerificationService::customerPayload($this->findOwned($request, $id))]);
     }
 
-    /**
-     * Upload verification documents
-     */
     public function uploadDocuments(Request $request, $id)
     {
-        $user = $request->user();
-        if (!$user) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Unauthenticated.'
-            ], 401);
-        }
-
-        $verification = $this->findVerificationForUser($id, $user);
-
+        $owned = $this->findOwned($request, $id);
         $request->validate([
-            'document_type' => 'nullable|string',
-            'note' => 'nullable|string',
-            'files.*' => 'nullable|file|max:15360', // 15MB max per file
+            'document_type' => 'nullable|string|max:150',
+            'note' => 'nullable|string|max:2000',
+            'files' => 'required|array|min:1|max:20',
+            'files.*' => 'required|file|mimes:jpg,jpeg,png,webp,heic,heif,pdf|max:15360',
+            'file_types' => 'nullable|array',
+            'file_types.*' => 'nullable|string|max:150',
+            'file_labels.*' => 'nullable|string|max:100',
+        ], [
+            'files.required' => 'Choose at least one document to upload.',
+            'files.*.mimes' => 'Documents must be images (JPG, PNG, WEBP, HEIC) or PDF files.',
+            'files.*.max' => 'Each document must be 15 MB or smaller.',
         ]);
 
-        $submittedDocs = $verification->submitted_documents ?? [];
-        if (empty($submittedDocs) && !empty($verification->required_documents)) {
-            foreach ($verification->required_documents as $rIdx => $reqDocName) {
-                $reqLower = strtolower($reqDocName);
-                $submittedDocs[] = [
-                    'id' => 'req_' . ($rIdx + 1),
-                    'name' => $reqDocName,
-                    'type' => str_contains($reqLower, 'card') ? 'card' : (str_contains($reqLower, 'id') ? 'id' : 'document'),
-                    'status' => 'pending',
-                ];
+        $v = DB::transaction(function () use ($request, $owned) {
+            $v = EcommerceOrderVerification::whereKey($owned->id)->lockForUpdate()->first();
+            if (! in_array($v->status, OrderVerificationService::OPEN, true)) {
+                throw new OrderRuleException('This verification is closed, so documents can no longer be uploaded.');
             }
-        }
-        $uploadedUrls = [];
-        $fileTypes = $request->input('file_types', []);
-        $fileLabels = $request->input('file_labels', []);
+            if ($v->deadline_at?->isPast()) {
+                throw new OrderRuleException('The deadline for this verification has passed. Please contact us.');
+            }
 
-        if ($request->hasFile('files')) {
-            foreach ($request->file('files') as $idx => $file) {
-                $path = $file->store('verifications/customer_uploads', 'public');
-                $category = isset($fileTypes[$idx]) && !empty($fileTypes[$idx])
-                    ? $fileTypes[$idx]
-                    : $request->input('document_type', $file->getClientOriginalName());
-                $sideLabel = isset($fileLabels[$idx]) && !empty($fileLabels[$idx])
-                    ? trim((string) $fileLabels[$idx])
-                    : '';
-
-                $docName = $category . ($sideLabel !== '' ? ' [' . $sideLabel . ']' : '') . ' (' . $file->getClientOriginalName() . ')';
-                $type = strtolower(str_contains($category, 'Card') ? 'card' : (str_contains($category, 'ID') ? 'id' : 'document'));
-
-                $newDoc = [
-                    'id' => 'doc_' . uniqid(),
-                    'name' => $docName,
-                    'category' => $category,
-                    'label' => $sideLabel ?: null,
-                    'type' => $type,
-                    'file_url' => Storage::disk('public')->url($path),
+            $documents = array_values((array) ($v->submitted_documents ?? []));
+            $added = [];
+            foreach ($request->file('files') as $i => $file) {
+                $category = trim((string) ($request->input("file_types.{$i}") ?: $request->input('document_type') ?: 'Supporting Document'));
+                $label = trim((string) $request->input("file_labels.{$i}"));
+                $added[] = array_merge(OrderVerificationService::placeholder($category, 'doc_' . Str::lower(Str::random(12))), [
+                    'name' => $category . ($label !== '' ? " [{$label}]" : '') . ' (' . $file->getClientOriginalName() . ')',
+                    'label' => $label ?: null,
+                    'path' => $file->store("verifications/{$v->id}", 'local'),
                     'status' => 'submitted',
-                    'submitted_at' => Carbon::now()->format('M d, Y • h:i A')
-                ];
-
-                // Match existing pending/rejected placeholder by category without overwriting already-submitted files
-                $matchedIndex = -1;
-                foreach ($submittedDocs as $sIdx => $sDoc) {
-                    $sStatus = $sDoc['status'] ?? '';
-                    if (!in_array($sStatus, ['pending', 'rejected'], true)) {
-                        continue;
-                    }
-                    $sName = $sDoc['name'] ?? '';
-                    if (stripos($sName, $category) !== false || stripos($category, $sName) !== false) {
-                        $matchedIndex = $sIdx;
-                        break;
-                    }
-                }
-
-                if ($matchedIndex >= 0) {
-                    $submittedDocs[$matchedIndex] = $newDoc;
-                } else {
-                    $submittedDocs[] = $newDoc;
-                }
-
-                $uploadedUrls[] = $newDoc;
+                    'submitted_at' => Carbon::now()->format('M d, Y • h:i A'),
+                ]);
             }
-        } else {
-            // Simulated / Mock submission
-            $docType = $request->input('document_type', 'Supporting Document');
-            $newDoc = [
-                'id' => 'doc_' . uniqid(),
-                'name' => $docType,
-                'type' => 'document',
-                'status' => 'submitted',
-                'submitted_at' => Carbon::now()->format('M d, Y • h:i A')
-            ];
+            // A file takes the place of the empty or rejected entry it was asked for.
+            $sent = array_map(fn ($d) => strtolower($d['category']), $added);
+            $documents = array_values(array_filter($documents, fn ($d) => ! in_array($d['status'] ?? '', ['pending', 'rejected'], true)
+                || ! in_array(strtolower((string) ($d['category'] ?? $d['name'] ?? '')), $sent, true)));
+            $documents = array_merge($documents, $added);
 
-            $matchedIndex = -1;
-            foreach ($submittedDocs as $sIdx => $sDoc) {
-                $sName = $sDoc['name'] ?? '';
-                if (stripos($sName, $docType) !== false || stripos($docType, $sName) !== false) {
-                    $matchedIndex = $sIdx;
-                    break;
-                }
+            $missing = OrderVerificationService::missing($v, $documents);
+            if ($missing && $v->allow_partial === false) {
+                throw new OrderRuleException('All required documents must be uploaded together. Missing: ' . implode(', ', $missing) . '.');
             }
 
-            if ($matchedIndex >= 0) {
-                $submittedDocs[$matchedIndex] = $newDoc;
-            } else {
-                $submittedDocs[] = $newDoc;
-            }
-        }
+            $v->update([
+                'submitted_documents' => $documents,
+                'status' => $missing ? 'action_required' : 'under_review',
+                'customer_notes' => $request->filled('note') ? $request->input('note') : $v->customer_notes,
+                'timeline' => OrderVerificationService::timeline($v, $missing ? 'Some Documents Submitted' : 'Customer Response Submitted'),
+            ]);
+            $v->order?->recordStatusEvent('verification_submitted', 'Verification documents submitted');
 
-        // Check if all required documents now have at least one submitted file
-        $requiredDocs = $verification->required_documents ?? [];
-        $missingDocs = [];
+            return $v;
+        });
 
-        foreach ($submittedDocs as $sd) {
-            if (in_array($sd['status'] ?? '', ['pending', 'rejected'], true)) {
-                $missingDocs[] = $sd['name'] ?? 'Required Document';
-            }
-        }
-
-        if (!empty($requiredDocs)) {
-            foreach ($requiredDocs as $req) {
-                $found = false;
-                foreach ($submittedDocs as $sd) {
-                    if (in_array($sd['status'] ?? '', ['submitted', 'verified'], true) && (
-                        stripos($sd['name'] ?? '', $req) !== false ||
-                        stripos($req, $sd['name'] ?? '') !== false ||
-                        stripos($sd['category'] ?? '', $req) !== false
-                    )) {
-                        $found = true;
-                        break;
-                    }
-                }
-                if (!$found && !in_array($req, $missingDocs, true)) {
-                    $missingDocs[] = $req;
-                }
-            }
-        }
-
-        $allowPartial = $verification->allow_partial ?? true;
-        if (!$allowPartial && !empty($missingDocs)) {
-            return response()->json([
-                'success' => false,
-                'message' => 'All required documents must be uploaded together. Missing: ' . implode(', ', $missingDocs) . '.',
-                'missing_documents' => array_values($missingDocs),
-            ], 422);
-        }
-
-        // Update Timeline
-        $timeline = $verification->timeline ?? [];
-        $timeline[] = [
-            'title' => 'Customer Response Submitted',
-            'date' => Carbon::now()->format('M d, Y • h:i A'),
-            'completed' => true
-        ];
-
-        $verification->update([
-            'submitted_documents' => array_values($submittedDocs),
-            'status' => 'pending_documents',
-            'customer_notes' => $request->input('note', $verification->customer_notes),
-            'timeline' => $timeline,
-        ]);
-
-        // Send confirmation to customer that documents were received
-        try {
-            app(\App\Services\EmailNotificationService::class)->sendVerificationEvent('order_verification_submitted', $verification);
-        } catch (\Throwable $e) {
-            \Illuminate\Support\Facades\Log::error('Failed to notify customer of verification document submission: ' . $e->getMessage());
-        }
-
-        if ($verification->order) {
-            try {
-                $verification->order->recordStatusEvent(
-                    'verification_submitted',
-                    'Customer submitted verification documents for review',
-                    $request->input('note')
-                );
-            } catch (\Throwable $e) {
-                \Illuminate\Support\Facades\Log::warning('Failed to record order status event on verification upload: ' . $e->getMessage());
-            }
-        }
+        $missing = OrderVerificationService::missing($v);
+        OrderVerificationService::notify(
+            $v,
+            'order_verification_submitted',
+            "Documents received for {$v->order_number}",
+            $missing ? 'We received your documents. Still needed: ' . implode(', ', $missing) . '.' : 'We received your documents and will review them.'
+        );
 
         return response()->json([
             'success' => true,
-            'message' => 'Verification documents uploaded successfully!',
-            'data' => $verification->fresh()
+            'message' => $missing ? 'Documents uploaded. Still needed: ' . implode(', ', $missing) . '.' : 'Verification documents uploaded successfully!',
+            'data' => OrderVerificationService::customerPayload($v->fresh()),
         ]);
     }
 
-    /**
-     * Add note / explanation from customer
-     */
     public function addNote(Request $request, $id)
     {
-        $user = $request->user();
-        if (!$user) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Unauthenticated.'
-            ], 401);
+        $v = $this->findOwned($request, $id);
+        $validated = $request->validate(['note' => 'required|string|max:2000']);
+        if (! in_array($v->status, array_merge(OrderVerificationService::OPEN, ['expired']), true)) {
+            throw new OrderRuleException('This verification is closed.');
         }
-
-        $verification = $this->findVerificationForUser($id, $user);
-
-        $request->validate([
-            'note' => 'required|string|max:2000'
+        $v->update([
+            'customer_notes' => $validated['note'],
+            'internal_notes' => OrderVerificationService::notes($v, $validated['note'], 'Customer Note'),
         ]);
 
-        $notes = $verification->internal_notes ?? [];
-        $notes[] = 'Customer Note (' . Carbon::now()->format('M d, Y h:i A') . '): ' . $request->input('note');
+        return response()->json(['success' => true, 'message' => 'Note added successfully!', 'data' => OrderVerificationService::customerPayload($v->fresh())]);
+    }
 
-        $verification->update([
-            'customer_notes' => $request->input('note'),
-            'internal_notes' => $notes,
-        ]);
-
-        return response()->json([
-            'success' => true,
-            'message' => 'Note added successfully!',
-            'data' => $verification->fresh()
-        ]);
+    /** Signed, short-lived link to one private document. */
+    public function document(EcommerceOrderVerification $verification, string $document)
+    {
+        return OrderVerificationService::file($verification, $document);
     }
 }

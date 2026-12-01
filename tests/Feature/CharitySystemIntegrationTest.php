@@ -58,6 +58,7 @@ class CharitySystemIntegrationTest extends TestCase
             'logo_svg_type' => 'feeding_america',
         ]);
 
+        \App\Models\ShippingMethod::firstOrCreate(['code' => 'express'], ['name' => 'Express', 'base_rate' => 10, 'is_active' => true]);
         $product = $this->createTestProduct();
 
         // 3. Post checkout with a donation when disabled -> should return 400
@@ -131,6 +132,7 @@ class CharitySystemIntegrationTest extends TestCase
             'logo_svg_type' => 'feeding_america',
         ]);
 
+        \App\Models\ShippingMethod::firstOrCreate(['code' => 'express'], ['name' => 'Express', 'base_rate' => 10, 'is_active' => true]);
         $product = $this->createTestProduct();
 
         // 3. Post checkout successfully as a guest
@@ -362,6 +364,7 @@ class CharitySystemIntegrationTest extends TestCase
 
         $product = $this->createTestProduct();
 
+        \App\Models\ShippingMethod::firstOrCreate(['code' => 'standard'], ['name' => 'Standard', 'base_rate' => 5, 'is_active' => true]);
         $checkoutResponse = $this->actingAs($user)->postJson('/api/ecommerce/checkout', [
             'customer_name' => $user->name,
             'customer_email' => $user->email,

@@ -264,11 +264,13 @@ class GiftCardSystemIntegrationTest extends TestCase
         $validateResponse->assertOk();
         $this->assertSame(60.00, (float) $validateResponse->json('data.current_balance'));
 
+        \App\Models\ShippingMethod::firstOrCreate(['code' => 'express'], ['name' => 'Express', 'base_rate' => 10, 'is_active' => true]);
         // Checkout with cards
         $checkoutResponse = $this
             ->withHeaders($this->centralAuthHeadersFor($customer))
             ->postJson('/api/ecommerce/checkout', [
                 'payment_method' => 'gift_card',
+                'shipping_method' => 'express',
                 'shipping_amount' => 10.00,
                 'tax_amount' => 5.00,
                 'total_amount' => 85.00, // Subtotal 70 + shipping 10 + tax 5

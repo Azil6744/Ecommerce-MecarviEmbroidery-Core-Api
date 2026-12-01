@@ -125,7 +125,7 @@ class ShippingRateService
             return ['rates' => [], 'errors' => ['request' => 'Origin or destination postal code is missing.'], 'carriersQueried' => 0];
         }
 
-        $cacheKey = 'shipping_quote_' . md5(json_encode([$origin, $dest, $params['weightLbs'], $params['length'], $params['width'], $params['height'], $this->fingerprint($stored)]));
+        $cacheKey = 'shipping_quote_' . md5(json_encode([$origin, $dest, $params['weightLbs'], $params['length'], $params['width'], $params['height'], $params['items'] ?? [], $this->fingerprint($stored)]));
         if ($cached = Cache::get($cacheKey)) {
             return $cached;
         }
@@ -175,6 +175,8 @@ class ShippingRateService
         foreach ($rates as &$r) {
             $r['rateToken'] = Crypt::encryptString(json_encode([
                 'serviceId' => $r['serviceId'], 'carrierId' => $r['carrierId'], 'price' => $r['price'],
+                // What the quote is for: it cannot be used for other goods.
+                'items' => $params['items'] ?? [],
                 'dest' => $destKey, 'exp' => now()->addMinutes(self::RATE_TOKEN_TTL_MINUTES)->timestamp,
             ]));
         }
@@ -202,6 +204,57 @@ class ShippingRateService
             return null;
         }
         return $data;
+    }
+
+    /**
+     * The parcel of these products, the same way the storefront works it out.
+     *
+     * @param array<int, int> $quantities product id => quantity
+     */
+    public static function parcelFor(array $quantities): array
+    {
+        [$weight, $length, $width, $height] = [0.0, 0.0, 0.0, 0.0];
+        foreach (\App\Models\Product::whereIn('id', array_keys($quantities))->get() as $product) {
+            $quantity = $quantities[$product->id];
+            $setup = $product->getAttribute('attributes');
+            $setup = is_array($setup) ? $setup : (json_decode((string) $setup, true) ?: []);
+            $size = $product->dimensions ?? ($setup['dimensions'] ?? null);
+            $size = is_string($size) ? json_decode($size, true) : $size;
+            $size = is_array($size) ? $size : [];
+            $weight += ((float) ($product->weight ?? $setup['weight'] ?? 0) ?: 0.5) * $quantity;
+            $length = max($length, (float) ($size['length'] ?? 0) ?: 12);
+            $width = max($width, (float) ($size['width'] ?? 0) ?: 10);
+            $height += ((float) ($size['height'] ?? 0) ?: 2) * $quantity;
+        }
+
+        return [
+            'weight' => round(max($weight, 0.1), 2),
+            'weightUnit' => 'lb',
+            'dimensions' => ['length' => $length ?: 12, 'width' => $width ?: 10, 'height' => min($height ?: 2, 30)],
+        ];
+    }
+
+    /**
+     * Whether quotes together cover exactly these goods.
+     *
+     * @param array $quotes verified rate tokens
+     * @param array<int, int> $quantities product id => quantity
+     */
+    public static function covers(array $quotes, array $quantities): bool
+    {
+        $quoted = [];
+        foreach ($quotes as $quote) {
+            foreach ((array) ($quote['items'] ?? []) as $id => $quantity) {
+                $quoted[(int) $id] = ($quoted[(int) $id] ?? 0) + (int) $quantity;
+            }
+        }
+        foreach ($quantities as $id => $quantity) {
+            if (($quoted[(int) $id] ?? 0) < (int) $quantity) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private function resolveOrigin(array $locations, ?string $id): ?array

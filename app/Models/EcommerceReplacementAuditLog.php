@@ -29,6 +29,12 @@ class EcommerceReplacementAuditLog extends Model
         'created_at' => 'datetime',
     ];
 
+    protected static function booted(): void
+    {
+        static::updating(fn () => throw new \LogicException('Audit entries cannot be changed.'));
+        static::deleting(fn () => throw new \LogicException('Audit entries cannot be deleted.'));
+    }
+
     public function replacement()
     {
         return $this->belongsTo(EcommerceReplacement::class, 'replacement_id');

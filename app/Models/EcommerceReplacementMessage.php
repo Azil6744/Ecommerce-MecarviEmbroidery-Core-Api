@@ -23,6 +23,11 @@ class EcommerceReplacementMessage extends Model
         'attachments' => 'array',
     ];
 
+    protected static function booted(): void
+    {
+        static::deleting(fn () => throw new \LogicException('Replacement messages cannot be deleted.'));
+    }
+
     public function replacement()
     {
         return $this->belongsTo(EcommerceReplacement::class, 'replacement_id');
