@@ -98,20 +98,20 @@ class ReturnRefundPayoutSafetyTest extends TestCase
         ]);
     }
 
-    public function test_customer_can_submit_a_direct_claim_and_still_return_the_items(): void
+    public function test_customer_cannot_ask_for_a_refund_without_a_return(): void
     {
-        $this->submitClaim()->assertCreated();
-        $claim = EcommerceReturn::sole();
-        $this->assertSame('direct_refund', $claim->refund_origin);
-        $this->assertEquals(5.0, (float) $claim->refund_amount);
+        $this->submitClaim()->assertStatus(422)->assertJson(['code' => 'return_required']);
+        $this->submitClaim(['refund_origin' => 'anything_else'])->assertStatus(422);
+        $this->assertSame(0, EcommerceReturn::count());
 
-        $this->submitClaim()->assertStatus(422); // same open claim twice
-        $this->submitClaim(['claim_type' => 'no_longer_want'])->assertStatus(422);
-        $this->submitClaim(['claim_type' => 'overpayment', 'refund_amount' => 500])->assertStatus(422);
-
-        // The claim does not lock the order's items.
-        $this->submitClaim(['refund_origin' => 'return_refund', 'claim_type' => null, 'refund_amount' => 100,
+        // An older direct claim does not lock the order's items.
+        $this->claim();
+        $this->submitClaim(['refund_origin' => 'return_refund', 'refund_amount' => 100, 'resolution' => 'wallet',
             'return_items' => [['order_item_id' => $this->order->items()->first()->id, 'quantity' => 2]]])->assertCreated();
+        $return = EcommerceReturn::latest('id')->first();
+        // A claim type sent with a return is ignored.
+        $this->assertSame(['return_refund', null, 'wallet', 'pending'], [$return->refund_origin, $return->claim_type, $return->resolution, $return->status]);
+        $this->assertEquals(0.0, $this->walletTotal());
     }
 
     public function test_return_refund_needs_receipt_then_inspection(): void

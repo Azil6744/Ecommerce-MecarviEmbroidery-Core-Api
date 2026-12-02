@@ -553,16 +553,21 @@ class OrderReplacementWorkflowTest extends TestCase
         $customer = $this->createUserWithRole('customer');
         $senior = $this->createUserWithRole('super_admin');
         ReplacementSettingsService::save(['abuse_flag_threshold_count' => 100, 'max_requests_per_account' => 100]);
-        $claim = fn ($order, $type, $amount) => $this->actAs($customer)->postJson('/api/ecommerce/returns', [
-            'order_id' => $order->id, 'reason' => 'x', 'refund_origin' => 'direct_refund', 'claim_type' => $type, 'refund_amount' => $amount,
+        // Claims made before returns became required; customers can no longer submit them.
+        $claim = fn ($order, $type, $amount) => EcommerceReturn::create([
+            'return_number' => '#RFN-' . uniqid(), 'user_id' => $customer->id, 'order_id' => $order->id, 'order_number' => $order->order_number,
+            'customer_name' => 'x', 'reason' => 'x', 'status' => 'pending', 'refund_origin' => 'direct_refund', 'claim_type' => $type, 'refund_amount' => $amount,
         ]);
+        $pay = ['refund_method' => 'Bank Transfer', 'manual_payout_confirmed' => true];
 
-        // Everything replaced: no claim for the goods, but a wrong charge can still be claimed.
+        // Everything replaced: nothing to pay for the goods.
         [$order, $item] = $this->createDeliveredOrder($customer, 1, 20.00);
         $id = $this->submit($customer, $order, [['order_item_id' => $item->id, 'quantity' => 1]])->json('data.id');
         $this->admin($senior, $id, 'approve')->assertStatus(200);
-        $claim($order, 'package_not_received', 20)->assertStatus(422);
-        $claim($order, 'duplicate_charge', 20)->assertStatus(201);
+        $this->actAs($customer)->postJson('/api/ecommerce/returns', ['order_id' => $order->id, 'reason' => 'Wrong size', 'return_items' => [['order_item_id' => $item->id, 'quantity' => 1]]])->assertStatus(422);
+        $goods = $claim($order, 'package_not_received', 20);
+        $this->actAs($senior)->postJson("/api/ecommerce/admin/returns/{$goods->id}/approve", $pay + ['approved_amount' => 20])->assertStatus(422);
+        $goods->delete();
         $this->actAs($senior)->putJson("/api/ecommerce/admin/orders/{$order->id}/status", ['status' => 'delivered', 'payment_status' => 'refunded'])->assertStatus(422);
         $this->actAs($senior)->putJson("/api/ecommerce/admin/orders/{$order->id}/status", ['status' => 'cancelled'])->assertStatus(422);
         $this->assertSame('paid', $order->fresh()->payment_status);
@@ -573,11 +578,7 @@ class OrderReplacementWorkflowTest extends TestCase
         [$order, $item] = $this->createDeliveredOrder($customer, 3, 20.00);
         $id = $this->submit($customer, $order, [['order_item_id' => $item->id, 'quantity' => 1]])->json('data.id');
         $this->admin($senior, $id, 'approve')->assertStatus(200);
-        $claim($order, 'package_not_received', 60)->assertStatus(422);
-        $claim($order, 'package_not_received', 40)->assertStatus(201);
-        $return = EcommerceReturn::where('order_id', $order->id)->firstOrFail();
-        $return->update(['refund_amount' => 60]);
-        $pay = ['refund_method' => 'Bank Transfer', 'manual_payout_confirmed' => true];
+        $return = $claim($order, 'package_not_received', 60);
         $this->actAs($senior)->postJson("/api/ecommerce/admin/returns/{$return->id}/approve", $pay + ['approved_amount' => 60])->assertStatus(422);
         $this->actAs($senior)->postJson("/api/ecommerce/admin/returns/{$return->id}/approve", $pay + ['approved_amount' => 40])->assertStatus(200);
     }

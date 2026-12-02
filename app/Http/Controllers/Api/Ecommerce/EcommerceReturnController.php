@@ -9,7 +9,6 @@ use App\Models\EcommerceReturn;
 use App\Services\ReturnRefundService;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
-use Illuminate\Validation\Rule;
 
 class EcommerceReturnController extends Controller
 {
@@ -130,10 +129,18 @@ class EcommerceReturnController extends Controller
             'customer_explanation' => ['nullable', 'string', 'max:2000'],
             'additional_details' => ['nullable', 'string', 'max:2000'],
             'additionalDetails' => ['nullable', 'string', 'max:2000'],
-            'refund_origin' => ['nullable', Rule::in(['return_refund', 'direct_refund'])],
-            'claim_type' => ['nullable', 'string', 'max:150'],
+            'refund_origin' => ['nullable', 'string', 'max:50'],
             'photos' => ['nullable'],
         ]);
+
+        // A refund is only given as part of a return; other order problems go through a dispute.
+        if (! in_array($validated['refund_origin'] ?? null, [null, '', 'return_refund'], true)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'A refund cannot be requested directly. Please request a return and choose a refund, or open an order dispute.',
+                'code' => 'return_required',
+            ], 422);
+        }
 
         $orderIdentifier = $validated['order_id'] ?? $validated['order_number'] ?? null;
         $order = $this->resolveOrder($request, $orderIdentifier);
@@ -152,39 +159,11 @@ class EcommerceReturnController extends Controller
             ], 422);
         }
 
-        $isDirect = ($validated['refund_origin'] ?? 'return_refund') === ReturnRefundService::DIRECT;
-        if (! $isDirect && ($problem = $this->returnProblem($order, $validated['return_items'] ?? null, (string) ($validated['reason'] ?? '')))) {
+        if ($problem = $this->returnProblem($order, $validated['return_items'] ?? null, (string) ($validated['reason'] ?? ''))) {
             return response()->json(['success' => false, 'message' => $problem], 422);
         }
 
         $normalizedItems = $this->normalizeReturnItems($order, $validated['return_items'] ?? null);
-
-        $isDirectRefund = ($validated['refund_origin'] ?? 'return_refund') === ReturnRefundService::DIRECT;
-        $claimed = 0.0;
-        if ($isDirectRefund) {
-            if (! in_array($validated['claim_type'] ?? null, ReturnRefundService::CLAIM_TYPES, true)) {
-                return response()->json(['success' => false, 'message' => 'Please choose a valid claim type.'], 422);
-            }
-            $openClaim = EcommerceReturn::where('order_id', $order->id)
-                ->where('refund_origin', ReturnRefundService::DIRECT)
-                ->where('claim_type', $validated['claim_type'])
-                ->whereNotIn(\DB::raw('LOWER(status)'), ReturnRefundService::CLOSED_STATUSES)
-                ->exists();
-            if ($openClaim) {
-                return response()->json(['success' => false, 'message' => 'You already have an open refund claim of this type for this order.'], 422);
-            }
-            $paid = ReturnRefundService::orderPaid($order);
-            if (! in_array($validated['claim_type'], \App\Services\ReplacementEligibilityService::MONEY_ONLY_CLAIMS, true)) {
-                if (\App\Services\ReplacementEligibilityService::fullyReplaced($order)) {
-                    return response()->json(['success' => false, 'message' => 'The items on this order are already covered by a replacement request, so they cannot be refunded as well.'], 422);
-                }
-                $paid = max(0, round($paid - \App\Services\ReplacementEligibilityService::replacedValue($order), 2));
-            }
-            $claimed = round((float) ($validated['refund_amount'] ?? $paid), 2);
-            if ($claimed <= 0 || $claimed > $paid + 0.009) {
-                return response()->json(['success' => false, 'message' => 'The claimed amount must be between $0.01 and $' . number_format($paid, 2) . '.'], 422);
-            }
-        }
 
         // Per-item duplicate/quantity validation (allows returning other unreturned items from the same order)
         $existingReturns = EcommerceReturn::where('order_id', $order->id)
@@ -205,7 +184,7 @@ class EcommerceReturnController extends Controller
         }
 
         $orderItemsById = $order->items()->get()->keyBy('id');
-        foreach (($isDirectRefund ? [] : $normalizedItems) as $ni) {
+        foreach ($normalizedItems as $ni) {
             $oid = (int) ($ni['order_item_id'] ?? 0);
             if ($oid > 0 && $orderItemsById->has($oid)) {
                 $purchased = (int) $orderItemsById->get($oid)->quantity;
@@ -235,7 +214,7 @@ class EcommerceReturnController extends Controller
 
         $settings = \App\Services\ReturnSettingsService::get();
         $evidenceUrls = \App\Services\ReplacementEvidenceService::store($request, (int) $settings['maxPhotoEvidenceCount'], 'returns');
-        if (! $isDirect && ! $evidenceUrls) {
+        if (! $evidenceUrls) {
             $reasons = array_merge([(string) ($validated['reason'] ?? '')], array_column($normalizedItems, 'reason'));
             foreach ($reasons as $itemReason) {
                 if (\App\Services\ReturnSettingsService::needsEvidence((string) $itemReason)) {
@@ -254,16 +233,11 @@ class EcommerceReturnController extends Controller
             $itemsSubtotal = (float) ($order->subtotal ?: $order->total_amount ?: 0);
         }
 
-        $origin = $isDirectRefund ? ReturnRefundService::DIRECT : 'return_refund';
-        $refundAmount = $isDirectRefund ? $claimed : min((float) ($validated['refund_amount'] ?? $itemsSubtotal), $itemsSubtotal);
-        $claimType = $validated['claim_type'] ?? null;
-        $reason = $validated['reason'] ?: ($isDirectRefund ? ($claimType ?: 'Direct refund claim requested by customer') : 'Return requested by customer');
+        $refundAmount = min((float) ($validated['refund_amount'] ?? $itemsSubtotal), $itemsSubtotal);
+        $reason = ($validated['reason'] ?? null) ?: 'Return requested by customer';
         $customerNotes = $validated['customer_explanation'] ?? $validated['customer_notes'] ?? $validated['additional_details'] ?? $validated['additionalDetails'] ?? null;
 
-        $numberPrefix = $isDirectRefund ? '#RFN-' : '#RTN-';
-        $returnNumber = $isDirectRefund
-            ? str_replace('#RTN-', '#RFN-', $this->generateReturnNumber())
-            : $this->generateReturnNumber();
+        $returnNumber = $this->generateReturnNumber();
 
         $payload = [
             'return_number' => $returnNumber,
@@ -273,42 +247,37 @@ class EcommerceReturnController extends Controller
             'customer_name' => $order->customer_name ?: optional($request->user())->name ?: 'Customer',
             'reason' => $reason,
             'status' => 'pending',
-            'refund_origin' => $origin,
-            'claim_type' => $claimType,
-            'return_status' => $isDirectRefund ? 'Refund Requested' : 'Pending Review',
-            'return_status_detail' => $isDirectRefund
-                ? 'Direct refund claim submitted, awaiting review.'
-                : 'Return request submitted, awaiting review.',
+            'refund_origin' => 'return_refund',
+            'return_status' => 'Pending Review',
+            'return_status_detail' => 'Return request submitted, awaiting review.',
             'items_subtotal' => $itemsSubtotal,
             'refund_amount' => $refundAmount,
             'estimated_refund_amount' => $refundAmount,
             'refund_method' => $validated['refund_method'] ?? $order->payment_method ?? 'Original Payment Method',
             'currency' => $order->currency ?? 'USD',
-            'return_address' => $isDirectRefund ? null : ($validated['return_address'] ?? $this->defaultReturnAddress()),
+            'return_address' => $validated['return_address'] ?? $this->defaultReturnAddress(),
             'resolution' => $validated['resolution'] ?? 'original_payment',
-            'item_condition' => $isDirectRefund ? null : ($validated['item_condition'] ?? $validated['condition'] ?? 'Unopened'),
-            'return_method' => $isDirectRefund ? null : ($validated['return_method'] ?? 'customer_ship'),
+            'item_condition' => $validated['item_condition'] ?? $validated['condition'] ?? 'Unopened',
+            'return_method' => $validated['return_method'] ?? 'customer_ship',
             'customer_notes' => $customerNotes,
             'customer_explanation' => $customerNotes,
             'evidence_urls' => $evidenceUrls,
             'requested_at' => now(),
             'return_items' => $normalizedItems,
+            'return_window_days' => (int) $settings['customerReturnDeadlineDays'],
         ];
-        if (! $isDirectRefund) { // return_window_days is NOT NULL, so a claim leaves it at the column default
-            $payload['return_window_days'] = (int) $settings['customerReturnDeadlineDays'];
-        }
 
         $item = EcommerceReturn::create($this->filterWritableColumns($payload));
         $this->log($request, $item, 'submitted', ['reason' => $reason], \App\Services\ReturnNotificationService::send(
             $item,
             'submitted',
-            ($isDirectRefund ? 'Refund claim ' : 'Return request ') . $item->return_number . ' received',
+            'Return request ' . $item->return_number . ' received',
             'We received your request and will review it.'
         ));
 
         return response()->json([
             'success' => true,
-            'message' => $isDirectRefund ? 'Refund claim submitted successfully.' : 'Return request submitted successfully.',
+            'message' => 'Return request submitted successfully.',
             'data' => $this->returnPayload($item->fresh(['user', 'order.items.product'])),
         ], 201);
     }

@@ -229,4 +229,62 @@ class OrderSecurityAndVerificationTest extends TestCase
         $this->assertSame(['delivered'], $statuses('completed'));
         $this->assertNotEmpty($this->actAs($customer)->getJson('/api/ecommerce/orders?search=' . strtolower($order->order_number))->json('data.data'));
     }
+
+    public function test_tracking_window_saves_shipping_details_and_respects_the_chosen_channels(): void
+    {
+        $customer = $this->user('customer');
+        $admin = $this->user('super_admin');
+        $emails = fn (EcommerceOrder $o) => \App\Models\EmailNotificationLog::where('recipient_email', $customer->email)->where('recipient_type', 'customer')
+            ->get()->filter(fn ($l) => ($l->payload['order_number'] ?? '') === $o->order_number)->pluck('event_key')->all();
+        $texts = [];
+        $this->mock(\App\Services\SmsService::class, function ($m) use (&$texts) {
+            $m->shouldReceive('sendSms')->andReturnUsing(function ($to, $text) use (&$texts) {
+                $texts[] = $text;
+
+                return true;
+            });
+        });
+        $put = fn (EcommerceOrder $o, string $what, array $body) => $this->actAs($admin)->putJson("/api/ecommerce/admin/orders/{$o->id}/{$what}", $body);
+        $base = ['tracking_carrier' => 'UPS', 'tracking_number' => '1Z', 'tracking_url' => 'https://ups.test/1Z', 'shipped_at' => now()->subDay()->toDateString(),
+            'shipment_method' => 'UPS Ground', 'handover' => 'courier_pickup', 'notify_customer' => true, 'notify_delivery' => true, 'notify_channels' => ['email']];
+
+        // Email only.
+        $order = $this->order($customer, 'quality_control', ['customer_phone' => '+15550100', 'metadata' => ['keep' => 1]]);
+        $put($order, 'status', ['status' => 'shipped', 'tracking_url' => 'javascript:alert(1)'] + $base)->assertStatus(422);
+        $put($order, 'status', ['status' => 'shipped', 'handover' => 'x'] + $base)->assertStatus(422);
+        $put($order, 'status', ['status' => 'shipped', 'shipped_at' => now()->addWeek()->toDateString()] + $base)->assertStatus(422);
+        $saved = $put($order, 'status', ['status' => 'shipped'] + $base)->assertOk()->json('data.order');
+        $this->assertSame(now()->subDay()->toDateString(), substr($saved['shipped_at'], 0, 10));
+        $this->assertSame(1, $order->fresh()->metadata['keep']);
+        $this->assertEquals(['method' => 'UPS Ground', 'handover' => 'courier_pickup', 'notify_customer' => true, 'notify_delivery' => true, 'channels' => ['email']], $saved['metadata']['shipment']);
+        $this->assertSame(['order_shipped'], $emails($order));
+        $this->assertSame([], $texts);
+
+        // A new number is sent again, unchanged tracking is not; SMS when chosen.
+        $edit = ['notify_channels' => ['sms']] + $base;
+        $put($order, 'tracking', $edit)->assertOk();
+        $this->assertCount(0, $texts);
+        $put($order, 'tracking', ['tracking_number' => '1Z2', 'tracking_url' => null] + $edit)->assertOk();
+        $this->assertCount(1, $texts);
+        $this->assertStringContainsString('1Z2', $texts[0]);
+        $this->assertNull($order->fresh()->tracking_url);
+        $put($order, 'status', ['status' => 'out_for_delivery'])->assertOk();
+        $this->assertStringContainsString('out for delivery', $texts[1]);
+        $put($order, 'status', ['status' => 'delivered'])->assertOk();
+        $this->assertCount(3, $texts);
+        $this->assertSame(['order_shipped'], $emails($order));
+
+        // Both switched off: nothing is sent, also later on delivery.
+        $quiet = $this->order($customer, 'quality_control', ['customer_phone' => '+15550100']);
+        $put($quiet, 'status', ['status' => 'shipped', 'notify_customer' => false, 'notify_delivery' => false, 'notify_channels' => ['email', 'sms']] + $base)->assertOk();
+        $put($quiet, 'status', ['status' => 'delivered'])->assertOk();
+        $this->assertSame([], $emails($quiet));
+        $this->assertCount(3, $texts);
+
+        // Without any choice (other screens) the customer is told as before.
+        $plain = $this->order($customer, 'quality_control', ['customer_phone' => '+15550100']);
+        $put($plain, 'status', ['status' => 'shipped'])->assertOk();
+        $this->assertSame(['order_shipped'], $emails($plain));
+        $this->assertCount(4, $texts);
+    }
 }

@@ -9,6 +9,16 @@ use Illuminate\Http\Request;
 
 class AdminOrderController extends Controller
 {
+    private const SHIPMENT_RULES = [
+        'shipped_at' => 'nullable|date|before_or_equal:tomorrow',
+        'shipment_method' => 'nullable|string|max:120',
+        'handover' => 'nullable|in:drop_off,courier_pickup',
+        'notify_customer' => 'nullable|boolean',
+        'notify_delivery' => 'nullable|boolean',
+        'notify_channels' => 'nullable|array',
+        'notify_channels.*' => 'in:email,sms',
+    ];
+
     private const ORDER_STATUSES = [
         'pending',
         'payment_pending',
@@ -155,10 +165,10 @@ class AdminOrderController extends Controller
                 'payment_status' => 'nullable|in:unpaid,paid,failed,refunded,partially_refunded,voided,complimentary',
                 'tracking_carrier' => 'nullable|string|max:255',
                 'tracking_number' => 'nullable|string|max:255',
-                'tracking_url' => 'nullable|string|max:1000',
+                'tracking_url' => 'nullable|url:http,https|max:1000',
                 'estimated_delivery_at' => 'nullable|date',
                 'note' => 'nullable|string',
-            ]);
+            ] + self::SHIPMENT_RULES);
 
             $order = $this->resolveOrder($id);
             if (! $order) {
@@ -193,8 +203,13 @@ class AdminOrderController extends Controller
 
             $payload = array_filter($payload, fn ($value) => $value !== null && $value !== '');
 
-            if ($request->status === 'shipped' && ! $order->shipped_at) {
+            if ($request->filled('shipped_at')) {
+                $payload['shipped_at'] = $request->date('shipped_at');
+            } elseif (in_array($request->status, ['shipped', 'out_for_delivery'], true) && ! $order->shipped_at) {
                 $payload['shipped_at'] = now();
+            }
+            if ($shipment = $this->shipmentDetails($request, $order)) {
+                $payload['metadata'] = array_merge(is_array($order->metadata) ? $order->metadata : [], ['shipment' => $shipment]);
             }
 
             if (in_array($request->status, ['delivered', 'completed'], true) && ! $order->delivered_at) {
@@ -298,6 +313,7 @@ class AdminOrderController extends Controller
 
             $newStatus = strtolower((string) $request->status);
             if ($previousStatus !== $newStatus) {
+                $channels = $this->shipmentChannels($order, $newStatus);
                 $eventKey = match ($newStatus) {
                     'in_production' => 'order_in_production',
                     'processing' => 'order_processing',
@@ -322,7 +338,7 @@ class AdminOrderController extends Controller
                     'reason' => $request->note ?: 'Order status updated to ' . str_replace('_', ' ', $newStatus),
                     'delay_reason' => $request->note ?: 'Scheduled processing update',
                     'hold_reason' => $request->note ?: 'Order is temporarily on hold',
-                ]);
+                ], $channels);
 
                 if ($eventKey === 'customer_order_cancellation') {
                     app(EmailNotificationService::class)->sendOrderEvent('order_cancelled', $order->fresh(['items']));
@@ -339,6 +355,41 @@ class AdminOrderController extends Controller
         } catch (\Exception $e) {
             return response()->json(['success' => false, 'message' => 'Failed to update order.', 'error' => config('app.debug') ? $e->getMessage() : null], 500);
         }
+    }
+
+    /** What the tracking window adds to the order: how it was handed over and who is told. */
+    private function shipmentDetails(Request $request, EcommerceOrder $order): array
+    {
+        $meta = is_array($order->metadata) ? $order->metadata : [];
+        $saved = is_array($meta['shipment'] ?? null) ? $meta['shipment'] : [];
+        foreach (['shipment_method' => 'method', 'handover' => 'handover'] as $input => $key) {
+            if ($request->exists($input)) {
+                $saved[$key] = $request->input($input) ?: null;
+            }
+        }
+        foreach (['notify_customer', 'notify_delivery'] as $key) {
+            if ($request->filled($key)) {
+                $saved[$key] = $request->boolean($key);
+            }
+        }
+        if ($request->exists('notify_channels')) {
+            $saved['channels'] = array_values(array_unique((array) $request->input('notify_channels')));
+        }
+
+        return $saved;
+    }
+
+    /** Channels for a shipping message; null means the normal channels (nothing was chosen for this order). */
+    private function shipmentChannels(EcommerceOrder $order, string $status): ?array
+    {
+        $shipment = is_array($order->metadata) ? ($order->metadata['shipment'] ?? null) : null;
+        $delivered = in_array($status, ['delivered', 'completed'], true);
+        if (! is_array($shipment) || ! array_key_exists('channels', $shipment)
+            || ! ($delivered || in_array($status, ['shipped', 'out_for_delivery'], true))) {
+            return null;
+        }
+
+        return ($shipment[$delivered ? 'notify_delivery' : 'notify_customer'] ?? true) ? $shipment['channels'] : [];
     }
 
     /** A finished order is not reopened, and a closed one stays closed. */
@@ -365,7 +416,7 @@ class AdminOrderController extends Controller
             'tracking_number' => 'required|string|max:255',
             'tracking_url' => 'nullable|url:http,https|max:1000',
             'estimated_delivery_at' => 'nullable|date',
-        ]);
+        ] + self::SHIPMENT_RULES);
         $order = $this->resolveOrder($id);
         if (! $order) {
             return response()->json(['success' => false, 'message' => 'Order not found.'], 404);
@@ -373,10 +424,22 @@ class AdminOrderController extends Controller
         if (! in_array(strtolower((string) $order->status), ['shipped', 'out_for_delivery', 'delivered', 'completed'], true)) {
             return response()->json(['success' => false, 'message' => 'Tracking can be added once the order is shipped.'], 422);
         }
-        $order->update($validated);
+        $changed = $order->tracking_carrier !== $validated['tracking_carrier'] || $order->tracking_number !== $validated['tracking_number'];
+        $tracking = \Illuminate\Support\Arr::only($validated, ['tracking_carrier', 'tracking_number', 'tracking_url', 'estimated_delivery_at']);
+        if (! empty($validated['shipped_at'])) {
+            $tracking['shipped_at'] = $validated['shipped_at'];
+        }
+        if ($shipment = $this->shipmentDetails($request, $order)) {
+            $tracking['metadata'] = array_merge(is_array($order->metadata) ? $order->metadata : [], ['shipment' => $shipment]);
+        }
+        $order->update($tracking);
+        $channels = $this->shipmentChannels($order, 'shipped');
+        if ($changed && $channels && ! in_array(strtolower((string) $order->status), ['delivered', 'completed'], true)) {
+            app(EmailNotificationService::class)->sendOrderEvent('order_shipped', $order->fresh(['items', 'pickupLocation']), [], $channels, false);
+        }
         if ($order->is_replacement && $order->replacementRequest) {
             $order->replacementRequest->update(['replacement_tracking_carrier' => $validated['tracking_carrier'], 'replacement_tracking_number' => $validated['tracking_number']]);
-            $order->replacementRequest->recordAudit('tracking_updated', null, $validated, $request->user());
+            $order->replacementRequest->recordAudit('tracking_updated', null, \Illuminate\Support\Arr::except($tracking, 'metadata'), $request->user());
         }
         $order->statusEvents()->create([
             'user_id' => $request->user()?->id,

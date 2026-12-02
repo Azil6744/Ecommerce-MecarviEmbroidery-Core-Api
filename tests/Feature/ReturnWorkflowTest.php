@@ -183,8 +183,9 @@ class ReturnWorkflowTest extends TestCase
         $this->actAs($c)->getJson("/api/ecommerce/returns/{$id}")->assertSee('Signs of use');
         $this->actAs($c)->postJson("/api/ecommerce/returns/{$id}/cancel")->assertStatus(422);
 
-        // Direct claims have their own stage.
-        $claim = $this->actAs($c)->postJson('/api/ecommerce/returns', ['order_id' => $this->order($c)->id, 'reason' => 'x', 'refund_origin' => 'direct_refund', 'claim_type' => 'package_not_received', 'refund_amount' => 20])->assertCreated()->json('data.id');
+        // Direct claims made before returns became required have their own stage.
+        $o = $this->order($c);
+        $claim = EcommerceReturn::create(['return_number' => '#RFN-77', 'user_id' => $c->id, 'order_id' => $o->id, 'order_number' => $o->order_number, 'customer_name' => 'x', 'reason' => 'x', 'status' => 'pending', 'refund_amount' => 20, 'refund_origin' => 'direct_refund', 'claim_type' => 'package_not_received'])->id;
         $this->actAs($admin)->putJson(self::ADMIN . "/{$claim}/status", ['status' => 'investigation'])->assertOk();
         $this->assertTrue(UserNotification::where('type', 'return_investigation')->exists());
         // A return number that is not a customer's own is never guessed from its digits.

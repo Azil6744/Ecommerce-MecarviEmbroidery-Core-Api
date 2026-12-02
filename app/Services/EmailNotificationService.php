@@ -1321,7 +1321,8 @@ Your {{membership_plan}} membership is active again. Your next billing date is {
         return $setting;
     }
 
-    public function sendEvent(string $eventKey, array $data, ?string $customerEmail = null): array
+    /** $channels limits what the customer gets ('email', 'sms'); null sends on every channel. */
+    public function sendEvent(string $eventKey, array $data, ?string $customerEmail = null, ?array $channels = null, bool $toAdmin = true): array
     {
         $this->ensureDefaultTemplates();
 
@@ -1335,7 +1336,7 @@ Your {{membership_plan}} membership is active again. Your next billing date is {
         $results = [];
 
         // Trigger SMS notification if a phone number is provided
-        if (isset($data['customer_phone']) && $data['customer_phone']) {
+        if (($channels === null || in_array('sms', $channels, true)) && isset($data['customer_phone']) && $data['customer_phone']) {
             $this->sendSmsNotification($eventKey, $data, $data['customer_phone']);
         }
 
@@ -1347,7 +1348,7 @@ Your {{membership_plan}} membership is active again. Your next billing date is {
             return [$this->logSkipped($eventKey, $template, $customerEmail ?: 'unknown', 'No active template for this event.', $data)];
         }
 
-        if ($template->send_to_customer && $customerEmail) {
+        if ($template->send_to_customer && $customerEmail && ($channels === null || in_array('email', $channels, true))) {
             if (! $this->isNotificationEnabledForUser($customerEmail, $category, 'email')) {
                 $results[] = $this->logSkipped(
                     $eventKey,
@@ -1361,7 +1362,7 @@ Your {{membership_plan}} membership is active again. Your next billing date is {
             }
         }
 
-        if ($template->send_to_admin) {
+        if ($toAdmin && $template->send_to_admin) {
             foreach ($this->adminRecipients($template, $setting) as $adminEmail) {
                 $results[] = $this->sendTo($eventKey, $template, $adminEmail, 'admin', $data);
             }
@@ -1457,12 +1458,12 @@ Your {{membership_plan}} membership is active again. Your next billing date is {
         return $this->sendTo($template?->event_key ?: 'test_email', $template, $recipientEmail, 'test', $data);
     }
 
-    public function sendOrderEvent(string $eventKey, EcommerceOrder $order, array $extra = []): array
+    public function sendOrderEvent(string $eventKey, EcommerceOrder $order, array $extra = [], ?array $channels = null, bool $toAdmin = true): array
     {
         $order->loadMissing(['items', 'pickupLocation']);
         $payload = array_merge($this->orderData($order), $extra);
 
-        return $this->sendEvent($eventKey, $payload, $order->customer_email);
+        return $this->sendEvent($eventKey, $payload, $order->customer_email, $channels, $toAdmin);
     }
 
     public function sendProofEvent(string $eventKey, EcommerceOrderProof $proof, array $extra = []): array
@@ -2016,6 +2017,7 @@ Your {{membership_plan}} membership is active again. Your next billing date is {
         $message = match ($eventKey) {
             'order_placed' => "Thank you for your order, " . ($data['customer_name'] ?? 'Customer') . "! Your order #" . ($data['order_number'] ?? '') . " of " . ($data['order_total'] ?? '') . " has been placed successfully.",
             'order_shipped' => "Hi " . ($data['customer_name'] ?? 'Customer') . ", your order #" . ($data['order_number'] ?? '') . " has been shipped!" . (($data['tracking_number'] ?? '') !== '' ? " Tracking: " . $data['tracking_number'] : ""),
+            'order_out_for_delivery' => "Hi " . ($data['customer_name'] ?? 'Customer') . ", your order #" . ($data['order_number'] ?? '') . " is out for delivery!" . (($data['tracking_number'] ?? '') !== '' ? " Tracking: " . $data['tracking_number'] : ""),
             'order_delivered' => "Hi " . ($data['customer_name'] ?? 'Customer') . ", your order #" . ($data['order_number'] ?? '') . " has been delivered successfully!",
             'order_cancelled' => "Hi " . ($data['customer_name'] ?? 'Customer') . ", your order #" . ($data['order_number'] ?? '') . " has been cancelled.",
             'order_proof_ready' => "Hi " . ($data['customer_name'] ?? 'Customer') . ", the design proof for order #" . ($data['order_number'] ?? '') . " is ready for your review: " . ($data['proof_url'] ?? ''),
