@@ -185,14 +185,18 @@ class AdminOrderIntakeController extends Controller
 
     private function findIntake(string $id): ?OrderIntake
     {
-        if (is_numeric($id)) {
-            $found = OrderIntake::find((int) $id);
+        $decoded = trim(urldecode($id));
+
+        if (is_numeric($decoded)) {
+            $found = OrderIntake::find((int) $decoded);
             if ($found) {
                 return $found;
             }
         }
 
-        return OrderIntake::where('order_number', $id)->first();
+        return OrderIntake::where('order_number', $decoded)
+            ->orWhereRaw('LOWER(order_number) = ?', [strtolower($decoded)])
+            ->first();
     }
 
     private function accentForStatus(string $status): string
@@ -208,6 +212,45 @@ class AdminOrderIntakeController extends Controller
 
     private function transform(OrderIntake $intake): array
     {
+        $items = collect($intake->items ?? [])->values()->all();
+        $computedReceived = collect($items)->sum(fn ($it) => (int) ($it['receivedQty'] ?? 0));
+        $computedPickedUp = collect($items)->sum(fn ($it) => (int) ($it['pickedUpQty'] ?? 0));
+
+        $customer = array_merge([
+            'name' => 'Customer',
+            'customerNumber' => '',
+            'businessName' => '',
+            'phone' => '',
+            'email' => '',
+            'initials' => 'CU',
+        ], is_array($intake->customer) ? $intake->customer : []);
+
+        $dropOff = array_merge([
+            'byCustomer' => '',
+            'date' => $intake->drop_off_date ?: '—',
+            'time' => '',
+            'byStaff' => '',
+            'totalItems' => $computedReceived,
+            'customerSignature' => '',
+        ], is_array($intake->drop_off) ? $intake->drop_off : []);
+
+        if (! isset($dropOff['totalItems']) || $dropOff['totalItems'] === null) {
+            $dropOff['totalItems'] = $computedReceived;
+        }
+
+        $pickUp = array_merge([
+            'byCustomer' => '',
+            'date' => $intake->pick_up_date ?: '—',
+            'time' => '',
+            'byStaff' => '',
+            'totalItems' => $computedPickedUp,
+            'customerSignature' => '',
+        ], is_array($intake->pick_up) ? $intake->pick_up : []);
+
+        if (! isset($pickUp['totalItems']) || $pickUp['totalItems'] === null) {
+            $pickUp['totalItems'] = $computedPickedUp;
+        }
+
         return [
             'id' => (string) $intake->id,
             'orderNumber' => $intake->order_number,
@@ -219,28 +262,11 @@ class AdminOrderIntakeController extends Controller
             'status' => $intake->status ?: 'In Progress',
             'accentColor' => $intake->accent_color ?: $this->accentForStatus((string) $intake->status),
             'assignedStaff' => $intake->assigned_staff ?? '',
-            'priorityStatus' => $intake->priority_status ?? '',
-            'customer' => $intake->customer ?? [
-                'name' => 'Customer',
-                'customerNumber' => '',
-                'businessName' => '',
-                'phone' => '',
-                'email' => '',
-                'initials' => 'CU',
-            ],
-            'items' => $intake->items ?? [],
-            'dropOff' => $intake->drop_off ?? [
-                'byCustomer' => '',
-                'date' => $intake->drop_off_date ?: '—',
-                'byStaff' => '',
-                'totalItems' => 0,
-            ],
-            'pickUp' => $intake->pick_up ?? [
-                'byCustomer' => '',
-                'date' => $intake->pick_up_date ?: '—',
-                'byStaff' => '',
-                'totalItems' => 0,
-            ],
+            'priorityStatus' => $intake->priority_status ?: 'Standard',
+            'customer' => $customer,
+            'items' => $items,
+            'dropOff' => $dropOff,
+            'pickUp' => $pickUp,
             'internalNotes' => $intake->internal_notes ?? '',
         ];
     }
