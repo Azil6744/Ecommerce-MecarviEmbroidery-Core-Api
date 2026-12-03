@@ -306,6 +306,7 @@ class OrderVerificationController extends Controller
         $validated = $request->validate(['note' => 'required|string|max:2000']);
         $v = $this->find($id);
         $v->update(['internal_notes' => OrderVerificationService::notes($v, $validated['note'], 'Admin Note - ' . ($request->user()?->name ?: 'Admin'))]);
+        $v->order?->logActivity('verification_note', 'Verification Note Added', $validated['note'], true);
 
         return $this->done($v, 'Internal note added.');
     }

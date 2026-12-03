@@ -69,6 +69,8 @@ class EcommerceReplacement extends Model
     ];
 
     protected $fillable = [
+        'item_condition',
+        'additional_instructions',
         'request_number',
         'rma_number',
         'user_id',
@@ -124,6 +126,29 @@ class EcommerceReplacement extends Model
     protected static function booted(): void
     {
         static::deleting(fn () => throw new \LogicException('Replacement records cannot be deleted.'));
+        // The original order's activity log follows the replacement request.
+        $log = function (self $r, bool $created) {
+            try {
+                $order = $r->order_id ? EcommerceOrder::find($r->order_id) : null;
+                $label = self::STATUS_LABELS[$r->status] ?? ucwords(str_replace('_', ' ', (string) $r->status));
+                $after = match (true) {
+                    in_array($r->status, self::OPEN_STATUSES, true) && $r->status !== self::STATUS_AWAITING_PRODUCT_RETURN => 'replacement_requested',
+                    in_array($r->status, self::IN_PROGRESS_STATUSES, true) => 'replacement_in_progress',
+                    $r->status === self::STATUS_COMPLETED => 'replacement_completed',
+                    default => null,
+                };
+                if ($order && ($after !== null || in_array((string) $order->after_sales_status, ['replacement_requested', 'replacement_in_progress'], true))) {
+                    $order->setAfterSales($after);
+                }
+                $order?->logActivity($created ? 'replacement_requested' : 'replacement_' . $r->status,
+                    $created ? 'Replacement Requested' : 'Replacement ' . $label,
+                    trim($r->request_number . '. ' . ($created ? (string) $r->reason : "Replacement request is now {$label}.")));
+            } catch (\Throwable $e) {
+                \Log::warning('Replacement activity was not logged: ' . $e->getMessage());
+            }
+        };
+        static::created(fn (self $r) => $log($r, true));
+        static::updated(fn (self $r) => $r->wasChanged('status') ? $log($r, false) : null);
     }
 
     protected $casts = [

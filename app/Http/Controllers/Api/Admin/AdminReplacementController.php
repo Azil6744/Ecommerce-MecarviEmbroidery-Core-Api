@@ -748,7 +748,7 @@ class AdminReplacementController extends Controller
                 'originalOrderItemId' => $it->original_order_item_id,
                 'purchasedQuantity' => (int) ($it->originalOrderItem?->quantity ?? 0),
                 'originalProduct' => $product,
-                'replacementProduct' => ['quantity' => $it->approved_qty ?: $it->requested_qty, 'price' => 0.00, 'inStock' => true] + $product,
+                'replacementProduct' => self::chosenProduct($it, $product),
                 'photos' => $photos,
                 'reason' => $it->reason ?: '',
                 'status' => $it->status,
@@ -779,6 +779,8 @@ class AdminReplacementController extends Controller
             'reasonTitle' => $r->reason,
             'customerMessage' => $r->description ?? '',
             'customerExplanation' => $r->description ?? '',
+            'itemCondition' => $r->item_condition,
+            'additionalInstructions' => $r->additional_instructions ?? '',
             'requireReturn' => (bool) $r->require_return,
             'requiresSeniorApproval' => (bool) $r->requires_senior_approval,
             'reviewFlags' => $r->review_flags ?? [],
@@ -842,5 +844,26 @@ class AdminReplacementController extends Controller
             'returnTrackingCarrier' => $r->return_tracking_carrier ?? '',
             'returnTrackingNumber' => $r->return_tracking_number ?? '',
         ];
+    }
+
+    /** What the customer asked to receive: another product, colour or size, or the purchased item. */
+    private static function chosenProduct(\App\Models\EcommerceReplacementItem $it, array $original): array
+    {
+        $specs = (array) ($it->replacement_specs ?? []);
+        $text = fn ($v) => is_scalar($v) ? (string) $v : '';
+        $other = $it->replacement_product_id && (int) $it->replacement_product_id !== (int) $it->product_id;
+        $product = $other ? \App\Models\Product::find($it->replacement_product_id) : null;
+
+        return array_merge($original, [
+            'id' => (string) ($it->replacement_product_id ?: $original['id']),
+            'productName' => $it->replacement_product_name ?: $original['productName'],
+            'sku' => $it->replacement_sku ?? $original['sku'],
+            'color' => $text($specs['color'] ?? $specs['product_color'] ?? '') ?: ($other ? '' : $original['color']),
+            'size' => $text($specs['size'] ?? $specs['size_label'] ?? '') ?: ($other ? '' : $original['size']),
+            'image' => $product?->image_url ?: $original['image'],
+            'quantity' => $it->approved_qty ?: $it->requested_qty,
+            'price' => 0.00,
+            'inStock' => ! $product || $product->stock_quantity === null || (int) $product->stock_quantity > 0,
+        ]);
     }
 }

@@ -38,7 +38,7 @@ class ReturnRefundPayoutSafetyTest extends TestCase
         $this->customer = User::factory()->create(['email' => 'buyer@example.com', 'wallet_balance' => 0]);
         $this->order = EcommerceOrder::create([
             'user_id' => $this->customer->id, 'order_number' => 'ORD-RR-1', 'subtotal' => 100, 'total_amount' => 110,
-            'payment_status' => 'paid', 'payment_method' => 'card', 'status' => 'delivered', 'customer_name' => 'Buyer',
+            'payment_status' => 'paid', 'payment_method' => 'card', 'status' => 'completed', 'customer_name' => 'Buyer',
             'customer_email' => 'buyer@example.com', 'customer_phone' => '1', 'order_date' => now(),
         ]);
         $this->order->items()->create([

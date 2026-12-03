@@ -159,6 +159,8 @@ Route::prefix('ecommerce')->group(function () {
         ->middleware('central.auth:optional');
 
     // Order Verifications (Customer Routes)
+    Route::get('/order-status-files/{order}/{file}', [\App\Http\Controllers\Api\Admin\AdminOrderController::class, 'file'])
+        ->middleware('signed:relative')->whereNumber('order')->name('order-status.file');
     Route::get('/order-verification-documents/{verification}/{document}', [\App\Http\Controllers\Api\Customer\OrderVerificationController::class, 'document'])
         ->middleware('signed:relative')->whereNumber('verification')->name('order-verification.document');
     Route::get('/order-verifications', [\App\Http\Controllers\Api\Customer\OrderVerificationController::class, 'index'])
@@ -425,6 +427,10 @@ Route::prefix('ecommerce')->group(function () {
         Route::put('/admin/orders/{order}/status', [\App\Http\Controllers\Api\Admin\AdminOrderController::class, 'updateStatus']);
         Route::put('/admin/orders/{order}/tracking', [\App\Http\Controllers\Api\Admin\AdminOrderController::class, 'updateTracking']);
         Route::delete('/admin/orders/{order}', [\App\Http\Controllers\Api\Admin\AdminOrderController::class, 'destroy']);
+        Route::post('/admin/orders/{order}/notes', [\App\Http\Controllers\Api\Admin\AdminOrderController::class, 'addNote']);
+        Route::post('/admin/orders/{order}/activity', [\App\Http\Controllers\Api\Admin\AdminOrderController::class, 'logActivity']);
+        Route::put('/admin/orders/{order}/payment-status', [\App\Http\Controllers\Api\Admin\AdminOrderController::class, 'updatePaymentStatus']);
+        Route::put('/admin/orders/{order}/after-sales-status', [\App\Http\Controllers\Api\Admin\AdminOrderController::class, 'updateAfterSalesStatus']);
 
         // Reviews Management
         Route::get('/admin/reviews', [\App\Http\Controllers\Api\Admin\AdminReviewController::class, 'index'])->withoutMiddleware(['admin.mfa']);

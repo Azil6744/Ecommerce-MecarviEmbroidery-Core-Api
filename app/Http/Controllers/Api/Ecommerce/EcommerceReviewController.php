@@ -187,9 +187,9 @@ class EcommerceReviewController extends Controller
 
     /**
      * Order statuses that make a purchase eligible for a review.
-     * A customer can only review a product once the order is completed/delivered in admin.
+     * A customer can only review a product once the order is marked completed in admin.
      */
-    private const REVIEWABLE_ORDER_STATUSES = ['completed', 'complete', 'delivered'];
+    private const REVIEWABLE_ORDER_STATUSES = ['completed', 'complete'];
 
     /**
      * Resolve the product a review refers to (by id or SKU). Returns null when it does not exist.
@@ -335,7 +335,7 @@ class EcommerceReviewController extends Controller
         ]);
     }
 
-    private const NOT_ELIGIBLE_MESSAGE = 'Only customers who purchased this product can leave a review, once their order is marked as completed or delivered.';
+    private const NOT_ELIGIBLE_MESSAGE = 'Only customers who purchased this product can leave a review, once their order is marked as completed.';
 
     public function store(Request $request)
     {

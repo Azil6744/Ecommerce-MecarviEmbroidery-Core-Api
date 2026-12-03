@@ -53,7 +53,7 @@ class OrderReplacementWorkflowTest extends TestCase
             'user_id' => $customer->id,
             'customer_name' => $customer->name,
             'customer_email' => $customer->email,
-            'status' => 'delivered',
+            'status' => 'completed',
             'payment_status' => 'paid',
             'total_amount' => $qty * $unitPrice,
             'subtotal' => $qty * $unitPrice,
@@ -109,10 +109,10 @@ class OrderReplacementWorkflowTest extends TestCase
         ]);
         $resQty->assertStatus(422);
 
-        // Evidence required for "Defective item"
+        // Evidence required for "Defective / Damaged"
         $resEvidence = $this->withHeaders($this->authHeaders($owner))->postJson('/api/ecommerce/replacements', [
             'order_id' => $order->id,
-            'reason' => 'Defective item',
+            'reason' => 'Defective / Damaged',
             'description' => 'Hole in sleeve.',
             'items' => [['order_item_id' => $item->id, 'quantity' => 1]],
         ]);
@@ -130,7 +130,7 @@ class OrderReplacementWorkflowTest extends TestCase
             'order_id' => $order->id,
             'order_number' => $order->order_number,
             'customer_name' => $owner->name,
-            'reason' => 'Defective item',
+            'reason' => 'Defective / Damaged',
             'status' => 'refunded',
             'refund_amount' => 50.00,
             'resolution' => 'original_payment',
@@ -154,7 +154,7 @@ class OrderReplacementWorkflowTest extends TestCase
 
         $submitRes = $this->withHeaders($this->authHeaders($customer))->postJson('/api/ecommerce/replacements', [
             'order_id' => $order->id,
-            'reason' => 'Defective item',
+            'reason' => 'Defective / Damaged',
             'description' => 'Stitching came loose on both hoodies.',
             'evidence' => [$this->photo()],
             'items' => [['order_item_id' => $item->id, 'quantity' => 2]],
@@ -311,22 +311,40 @@ class OrderReplacementWorkflowTest extends TestCase
     {
         $customer = $this->createUserWithRole('customer');
         $admin = $this->createUserWithRole('admin');
+        $senior = $this->createUserWithRole('super_admin');
         [$order, $item] = $this->createDeliveredOrder($customer, 2, 5.00);
         $line = ['order_item_id' => $item->id, 'quantity' => 2];
 
         $this->submit($customer, $order, [$line, $line])->assertStatus(422);
+        // Only a real, sellable product can be chosen; names, SKUs and artwork sent by the browser are ignored.
+        $this->submit($customer, $order, [$line + ['replacement_product_id' => 999999]])->assertStatus(422);
+        $hidden = \App\Models\Product::create(['name' => 'Hidden', 'sku' => 'HID', 'description' => 'x', 'price' => 5, 'is_active' => false, 'is_digital' => false, 'product_type' => 'physical', 'stock_quantity' => 5, 'attributes' => []]);
+        $this->submit($customer, $order, [$line + ['replacement_product_id' => $hidden->id]])->assertStatus(422);
 
-        $res = $this->submit($customer, $order, [$line + [
-            'replacement_product_id' => 999999, 'replacement_product_name' => 'Leather jacket',
-            'replacement_sku' => 'LJ', 'replacement_specs' => ['artwork' => 'other.png'],
-        ]], ['replacement_type' => 'different_product']);
-        $res->assertStatus(201);
+        // Same product in another colour and size: decoration and artwork stay.
+        $res = $this->submit($customer, $order, [$line + ['color' => 'Navy', 'size' => 'XL', 'replacement_specs' => ['artwork' => 'other.png']]]);
+        $res->assertStatus(201)->assertJsonPath('data.status', EcommerceReplacement::STATUS_PENDING_REVIEW);
         $this->admin($admin, $res->json('data.id'), 'approve')->assertStatus(200);
-
         $made = EcommerceReplacement::find($res->json('data.id'))->replacementOrder;
         $this->assertSame('Custom Embroidered Hoodie', $made->items->first()->product_name);
-        $this->assertSame('logo-v2.png', $made->items->first()->product_options['artwork']);
+        $this->assertSame(['Navy', 'XL', 'logo-v2.png'], array_values(\Illuminate\Support\Arr::only($made->items->first()->product_options, ['color', 'size', 'artwork'])));
         $this->assertSame($order->order_number . '-R1', $made->order_number);
+        $shown = $this->actAs($admin)->getJson('/api/ecommerce/admin/replacements/' . $res->json('data.id'))->json('data.items.0');
+        $this->assertSame(['Black', 'Large', 'Navy', 'XL'], [$shown['originalProduct']['color'], $shown['originalProduct']['size'], $shown['replacementProduct']['color'], $shown['replacementProduct']['size']]);
+
+        // A different product at another price is sent to senior review with the difference, then made as chosen.
+        [$order2, $item2] = $this->createDeliveredOrder($customer, 1, 20.00);
+        $polo = \App\Models\Product::create(['name' => 'Polo', 'sku' => 'POLO-1', 'description' => 'x', 'price' => 35, 'is_active' => true, 'is_digital' => false, 'product_type' => 'physical', 'stock_quantity' => 5, 'attributes' => []]);
+        $res = $this->submit($customer, $order2, [['order_item_id' => $item2->id, 'quantity' => 1, 'replacement_product_id' => $polo->id, 'color' => 'White', 'size' => 'M']]);
+        $res->assertStatus(201)->assertJsonPath('data.status', EcommerceReplacement::STATUS_ESCALATED);
+        $rep = EcommerceReplacement::find($res->json('data.id'));
+        $this->assertSame('different_product', $rep->replacement_type);
+        $this->assertStringContainsString('customer owes $15.00', collect($rep->review_flags)->firstWhere('code', 'price_difference')['message']);
+        $this->admin($senior, $rep->id, 'approve')->assertStatus(200);
+        $line2 = $rep->fresh()->replacementOrder->items->first();
+        $this->assertSame([$polo->id, 'Polo', 'POLO-1', 'White', 'M'], [$line2->product_id, $line2->product_name, $line2->product_sku, $line2->product_options['color'], $line2->product_options['size']]);
+        $this->assertArrayNotHasKey('artwork', $line2->product_options);
+        $this->assertSame(4, (int) $polo->fresh()->stock_quantity);
 
         // Already being replaced: not again, and not refunded as well.
         $this->submit($customer, $order, [$line])->assertStatus(422);
@@ -360,11 +378,10 @@ class OrderReplacementWorkflowTest extends TestCase
         $this->assertSame(201, $make(['status' => 'declined']));
     }
 
-    public function test_replacing_a_replacement_needs_senior_approval_at_its_real_value(): void
+    public function test_a_replacement_cannot_be_replaced_or_returned_again(): void
     {
         $customer = $this->createUserWithRole('customer');
         $admin = $this->createUserWithRole('admin');
-        $senior = $this->createUserWithRole('super_admin');
         [$order, $item] = $this->createDeliveredOrder($customer, 1, 40.00);
 
         $first = $this->submit($customer, $order, [['order_item_id' => $item->id, 'quantity' => 1]])->json('data.id');
@@ -374,12 +391,14 @@ class OrderReplacementWorkflowTest extends TestCase
         $this->admin($admin, $first, 'complete')->assertStatus(200);
 
         $made = EcommerceReplacement::find($first)->replacementOrder;
-        $again = $this->submit($customer, $made, [['order_item_id' => $made->items->first()->id, 'quantity' => 1]]);
-        $again->assertStatus(201)->assertJsonPath('data.status', 'escalated');
-        $this->assertEquals(40.00, (float) EcommerceReplacement::find($again->json('data.id'))->estimated_value);
-        $this->admin($admin, $again->json('data.id'), 'approve')->assertStatus(403);
-        $this->admin($admin, $again->json('data.id'), 'decline', ['decline_reason' => 'no'])->assertStatus(403);
-        $this->admin($senior, $again->json('data.id'), 'approve')->assertStatus(200);
+        $made->update(['status' => 'completed']); // even once completed
+        $line = [['order_item_id' => $made->items->first()->id, 'quantity' => 1]];
+        $this->submit($customer, $made, $line)->assertStatus(422)->assertJsonFragment(['message' => 'A replacement or complimentary item cannot be replaced again.']);
+        $this->actAs($customer)->postJson('/api/ecommerce/returns', ['order_id' => $made->id, 'reason' => 'Wrong size', 'return_items' => $line])->assertStatus(422);
+        $shown = $this->actAs($customer)->getJson("/api/ecommerce/orders/{$made->id}")->json('data');
+        $this->assertTrue($shown['is_replacement']);
+        $this->assertFalse($shown['can_return']);
+        $this->assertSame(1, EcommerceReplacement::count());
     }
 
     public function test_steps_cannot_be_skipped_and_request_follows_its_order(): void
@@ -411,13 +430,16 @@ class OrderReplacementWorkflowTest extends TestCase
 
         // The normal Orders page works too, and the request follows.
         $this->actAs($admin)->putJson("/api/ecommerce/admin/orders/{$made->id}/status", [
-            'status' => 'shipped', 'payment_status' => 'paid', 'tracking_carrier' => 'UPS', 'tracking_number' => '1Z9',
+            'status' => 'shipped', 'payment_status' => 'paid', 'tracking_carrier' => 'UPS', 'tracking_number' => '1Z9', 'ship_from' => 'Mecarvi Warehouse', 'ship_to' => 'Customer address',
         ])->assertStatus(200);
         $rep = EcommerceReplacement::find($id);
         $this->assertSame('1Z9', $rep->replacement_tracking_number);
         $this->assertSame('complimentary', $made->fresh()->payment_status);
         $this->admin($senior, $id, 'decline', ['decline_reason' => 'too late'])->assertStatus(422);
-        $this->actAs($admin)->putJson("/api/ecommerce/admin/orders/{$made->id}/status", ['status' => 'delivered'])->assertStatus(200);
+        $this->actAs($admin)->putJson("/api/ecommerce/admin/orders/{$made->id}/status", ['status' => 'delivered'])->assertStatus(422);
+        $this->actAs($admin)->putJson("/api/ecommerce/admin/orders/{$made->id}/status", [
+            'status' => 'delivered', 'delivery_date' => now()->toDateString(), 'delivery_time' => now()->subMinute()->format('H:i'), 'delivered_by' => 'UPS – Ground', 'delivery_confirmation' => 'confirmed',
+        ])->assertStatus(200);
         $this->assertSame('completed', $rep->fresh()->status);
         $this->admin($admin, $id, 'decline', ['decline_reason' => 'x'])->assertStatus(422);
 
@@ -476,11 +498,11 @@ class OrderReplacementWorkflowTest extends TestCase
         $saved = json_decode(EcommerceReplacement::find($moved->json('data.id'))->replacementOrder->shipping_address, true);
         $this->assertSame(['9 New Rd', 'Miami', 'FL', '33101'], [$saved['street'], $saved['city'], $saved['state'], $saved['zip']]);
 
-        $make(['reason' => 'Defective item', 'evidence' => ['not a file']])->assertStatus(422);
-        $make(['reason' => 'Defective item', 'evidence' => ['data:image/png;base64,' . base64_encode('<html><script>1</script></html>')]])->assertStatus(422);
-        $make(['reason' => 'Defective item', 'evidence' => [$this->photo()]])->assertStatus(201);
+        $make(['reason' => 'Defective / Damaged', 'evidence' => ['not a file']])->assertStatus(422);
+        $make(['reason' => 'Defective / Damaged', 'evidence' => ['data:image/png;base64,' . base64_encode('<html><script>1</script></html>')]])->assertStatus(422);
+        $make(['reason' => 'Defective / Damaged', 'evidence' => [$this->photo()]])->assertStatus(201);
         ReplacementSettingsService::save(['require_evidence' => false]);
-        $open = $make(['reason' => 'Defective item']);
+        $open = $make(['reason' => 'Defective / Damaged']);
         $open->assertStatus(201);
 
         $this->admin($editor, $open->json('data.id'), 'approve')->assertStatus(403);
@@ -568,11 +590,11 @@ class OrderReplacementWorkflowTest extends TestCase
         $goods = $claim($order, 'package_not_received', 20);
         $this->actAs($senior)->postJson("/api/ecommerce/admin/returns/{$goods->id}/approve", $pay + ['approved_amount' => 20])->assertStatus(422);
         $goods->delete();
-        $this->actAs($senior)->putJson("/api/ecommerce/admin/orders/{$order->id}/status", ['status' => 'delivered', 'payment_status' => 'refunded'])->assertStatus(422);
+        $this->actAs($senior)->putJson("/api/ecommerce/admin/orders/{$order->id}/payment-status", ['payment_status' => 'refunded', 'note' => 'Refunded by bank'])->assertStatus(422);
         $this->actAs($senior)->putJson("/api/ecommerce/admin/orders/{$order->id}/status", ['status' => 'cancelled'])->assertStatus(422);
         $this->assertSame('paid', $order->fresh()->payment_status);
         $this->admin($senior, $id, 'decline', ['decline_reason' => 'Refund instead'])->assertStatus(200);
-        $this->actAs($senior)->putJson("/api/ecommerce/admin/orders/{$order->id}/status", ['status' => 'delivered', 'payment_status' => 'refunded'])->assertStatus(200);
+        $this->actAs($senior)->putJson("/api/ecommerce/admin/orders/{$order->id}/payment-status", ['payment_status' => 'refunded', 'note' => 'Refunded by bank'])->assertStatus(200);
 
         // Partly replaced: only the rest can be claimed, also when the claim was opened first and paid later.
         [$order, $item] = $this->createDeliveredOrder($customer, 3, 20.00);
@@ -626,5 +648,32 @@ class OrderReplacementWorkflowTest extends TestCase
         $this->assertSame('pickup', $rep->fulfillment_method);
         $this->assertSame('company', $rep->shipping_cost_responsibility);
         $this->assertSame('Store Pickup', $rep->replacementOrder->shipping_method);
+    }
+
+    public function test_form_gets_reasons_dates_and_choices_and_saves_condition_and_instructions(): void
+    {
+        $customer = $this->createUserWithRole('customer');
+        [$order, $item] = $this->createDeliveredOrder($customer, 2, 30.00);
+        $order->update(['delivered_at' => now()->subDays(5), 'order_date' => now()->subDays(10)]);
+
+        $policy = $this->actAs($customer)->getJson('/api/ecommerce/replacements/policy')->assertOk()->json('data.eligible_reasons');
+        $this->assertSame('Wrong size received', $policy[0]['label']);
+        $this->assertSame('The item was received in a different size than ordered.', $policy[0]['description']);
+        $this->assertContains('Other (please specify)', array_column($policy, 'label'));
+
+        $form = $this->actAs($customer)->getJson("/api/ecommerce/replacements/eligibility/{$order->id}")->assertOk()->json('data');
+        $this->assertSame(now()->subDays(5)->addDays(30)->toDateString(), $form['eligible_until']);
+        $this->assertSame(now()->subDays(10)->toDateString(), $form['order_date']);
+        $this->assertSame(['Black', 'Large', 2], [$form['items'][0]['color'], $form['items'][0]['size'], $form['items'][0]['eligible_qty']]);
+        $this->assertEquals(30, $form['items'][0]['unit_price']);
+
+        $line = [['order_item_id' => $item->id, 'quantity' => 1, 'color' => 'Navy', 'size' => 'M']];
+        $this->submit($customer, $order, $line, ['item_condition' => 'broken'])->assertStatus(422);
+        $res = $this->submit($customer, $order, $line, ['item_condition' => 'used', 'additional_instructions' => 'Please send in original packaging.'])->assertStatus(201);
+        $res->assertJsonPath('data.item_condition', 'used')->assertJsonPath('data.additional_instructions', 'Please send in original packaging.');
+        $this->assertStringStartsWith('#REP-', $res->json('data.request_number'));
+        $admin = $this->createUserWithRole('admin');
+        $shown = $this->actAs($admin)->getJson('/api/ecommerce/admin/replacements/' . $res->json('data.id'))->assertOk()->json('data');
+        $this->assertSame(['used', 'Please send in original packaging.'], [$shown['itemCondition'], $shown['additionalInstructions']]);
     }
 }

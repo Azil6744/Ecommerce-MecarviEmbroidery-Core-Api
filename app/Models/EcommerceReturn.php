@@ -104,6 +104,14 @@ class EcommerceReturn extends Model
 
     protected static function booted()
     {
+        // The order's activity log follows every return / refund request.
+        static::created(fn ($r) => $r->logOnOrder(true));
+        static::updated(function ($r) {
+            if ($r->wasChanged('status')) {
+                $r->logOnOrder(false);
+            }
+        });
+
         static::updated(function ($return) {
             // Approving a return only authorizes sending the item back; commission changes when money is refunded.
             $trigger = ['completed', 'refunded'];
@@ -196,5 +204,41 @@ class EcommerceReturn extends Model
                 \Log::error('Referral commission deduction failed: ' . $e->getMessage());
             }
         });
+    }
+
+    private function logOnOrder(bool $created): void
+    {
+        try {
+            $order = $this->order_id ? EcommerceOrder::find($this->order_id) : null;
+            if (! $order) {
+                return;
+            }
+            $refund = $this->refund_origin === 'direct_refund';
+            $st = strtolower((string) $this->status);
+            $after = $refund
+                ? (in_array($st, ['refunded', 'completed'], true) ? null : ($st === 'processing' || $st === 'approved' ? 'refund_processing' : (in_array($st, ['declined', 'rejected', 'cancelled'], true) ? null : 'refund_requested')))
+                : match (true) {
+                    in_array($st, ['pending', 'return_requested', 'under_review', 'more_details_requested', 'investigation'], true) => 'return_requested',
+                    in_array($st, ['approved', 'item_returned', 'item_received', 'inspection', 'resolution'], true) => 'return_in_progress',
+                    $st === 'processing' => 'refund_processing',
+                    in_array($st, ['refunded', 'completed'], true) => 'returned',
+                    default => null,
+                };
+            // A closed request only clears the after-sales status it set itself.
+            $own = ['refund_requested', 'refund_processing', 'return_requested', 'return_in_progress'];
+            if ($after !== null || in_array((string) $order->after_sales_status, $own, true)) {
+                $order->setAfterSales($after, null, null);
+            }
+            $kind = $refund ? 'Refund' : 'Return';
+            $status = ucwords(str_replace('_', ' ', (string) $this->status));
+            $order->logActivity(
+                ($refund ? 'refund_' : 'return_') . ($created ? 'requested' : strtolower((string) $this->status)),
+                $created ? "{$kind} Requested" : "{$kind} {$status}",
+                trim(($this->return_number ? "{$this->return_number}. " : '') . ($created ? (string) $this->reason : "{$kind} request is now {$status}.")
+                    . (in_array(strtolower((string) $this->status), ['refunded', 'completed'], true) && (float) ($this->approved_amount ?: $this->refund_amount) > 0 ? ' Amount: $' . number_format((float) ($this->approved_amount ?: $this->refund_amount), 2) . '.' : ''))
+            );
+        } catch (\Throwable $e) {
+            \Log::warning('Return activity was not logged: ' . $e->getMessage());
+        }
     }
 }

@@ -78,6 +78,10 @@ Artisan::command('replacements:expire-overdue', function () {
     $this->info("Expired {$count} overdue replacement request(s).");
 })->purpose('Automatically expire overdue replacement requests');
 
+Artisan::command('orders:auto-complete', function () {
+    $this->info('Completed ' . \App\Services\OrderAutoCompleteService::run() . ' delivered order(s).');
+})->purpose('Mark delivered orders as completed after ORDER_AUTO_COMPLETE_DAYS days');
+
 Artisan::command('order-verifications:expire-overdue', function () {
     $this->info('Expired ' . \App\Services\OrderVerificationService::expireOverdue() . ' order verification(s).');
 })->purpose('Close order verifications whose deadline passed');

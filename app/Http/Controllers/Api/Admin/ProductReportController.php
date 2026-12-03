@@ -21,9 +21,8 @@ use Illuminate\Http\Request;
  */
 class ProductReportController extends Controller
 {
-    /** Order states that count as a purchase. */
-    private const PURCHASED_ORDER_STATUSES = ['confirmed', 'processing', 'in_production', 'shipped', 'delivered', 'completed', 'complete'];
-    private const PAID_PAYMENT_STATUSES = ['paid', 'partially_refunded', 'refunded'];
+    /** A product can be reported once the order that bought it is completed. */
+    private const PURCHASED_ORDER_STATUSES = ['completed', 'complete'];
 
     private function findReport($id): ProductReport
     {
@@ -270,7 +269,6 @@ class ProductReportController extends Controller
     {
         $email = strtolower(trim((string) $user->email));
         $statuses = implode(',', array_fill(0, count(self::PURCHASED_ORDER_STATUSES), '?'));
-        $payments = implode(',', array_fill(0, count(self::PAID_PAYMENT_STATUSES), '?'));
 
         $query = EcommerceOrder::query()
             ->where(function ($q) use ($user, $email) {
@@ -279,10 +277,7 @@ class ProductReportController extends Controller
                     $q->orWhereRaw('LOWER(customer_email) = ?', [$email]);
                 }
             })
-            ->where(function ($q) use ($statuses, $payments) {
-                $q->whereRaw("LOWER(status) IN ({$statuses})", self::PURCHASED_ORDER_STATUSES)
-                  ->orWhereRaw("LOWER(COALESCE(payment_status, '')) IN ({$payments})", self::PAID_PAYMENT_STATUSES);
-            })
+            ->whereRaw("LOWER(status) IN ({$statuses})", self::PURCHASED_ORDER_STATUSES)
             ->whereHas('items', function ($q) use ($product) {
                 $q->where(function ($iq) use ($product) {
                     $iq->where('product_id', $product->id);
@@ -352,7 +347,7 @@ class ProductReportController extends Controller
             return response()->json([
                 'success' => false,
                 'reason' => 'not_purchased',
-                'message' => 'Only customers who purchased this product can report it.',
+                'message' => 'Only customers who purchased this product can report it, once their order is marked as completed.',
             ], 403);
         }
 

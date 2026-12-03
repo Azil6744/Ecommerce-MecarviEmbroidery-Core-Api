@@ -175,6 +175,7 @@ class OrderVerificationController extends Controller
             'customer_notes' => $validated['note'],
             'internal_notes' => OrderVerificationService::notes($v, $validated['note'], 'Customer Note'),
         ]);
+        $v->order?->logActivity('verification_customer_note', 'Verification Note from Customer', $validated['note']);
 
         return response()->json(['success' => true, 'message' => 'Note added successfully!', 'data' => OrderVerificationService::customerPayload($v->fresh())]);
     }

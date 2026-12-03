@@ -1163,6 +1163,22 @@ Your {{membership_plan}} membership is active again. Your next billing date is {
             'button_url' => '{{verification_url}}',
             'variables' => ['customer_name', 'customer_email', 'order_number', 'notes', 'required_documents', 'verification_url', 'site_name'],
         ],
+        'order_proof_required' => [
+            'label' => 'Order Proof Required',
+            'category' => 'orders',
+            'subject' => 'We Are Preparing Your Design Proof – Order #{{order_number}}',
+            'heading' => 'Your Design Proof is Being Prepared',
+            'body_text' => "Hi {{customer_name}},
+
+Our design team is preparing a proof of your artwork for order {{order_number}}.
+
+{{status_note}}
+
+As soon as it is ready we will email you, and it will appear under Order Proofs in your account, where you can approve it or ask for changes. Production starts once you approve it.",
+            'button_text' => 'View Order Proofs',
+            'button_url' => '{{proof_url}}',
+            'variables' => ['customer_name', 'customer_email', 'order_number', 'status_note', 'proof_url', 'site_name'],
+        ],
         'order_in_production' => [
             'label' => 'Order In Production',
             'category' => 'orders',
@@ -1425,7 +1441,7 @@ Your {{membership_plan}} membership is active again. Your next billing date is {
             'proof_version' => 'Version 2',
             'proof_type' => 'Embroidery Digital Mockup',
             'response_due_date' => date('M j, Y', strtotime('+3 days')),
-            'proof_url' => url('/order-proof?order_number=ORD-TEST-001'),
+            'proof_url' => $this->panelUrl('/order-proof?order_number=ORD-TEST-001'),
             'rejection_reason' => 'Thread colors do not match brand guidelines.',
             'revision_notes' => 'Please decrease logo width to 3.5 inches and use Pantone 286C blue.',
             'commenter_name' => 'Senior Digitizer',
@@ -1434,7 +1450,7 @@ Your {{membership_plan}} membership is active again. Your next billing date is {
             'verification_reason' => 'Payment address and cardholder identity confirmation.',
             'required_documents' => 'Government-Issued Photo ID, Payment Card (Front & Back)',
             'deadline_date' => date('M j, Y • 05:00 PM', strtotime('+3 days')),
-            'verification_url' => url('/order-verification?order_number=ORD-TEST-001'),
+            'verification_url' => $this->panelUrl('/order-verification?order_number=ORD-TEST-001'),
             'decline_reason' => 'Document image unreadable or mismatched name.',
             'notes' => 'Please re-upload a higher resolution photo of your ID.',
             // Production & Pickup Variables
@@ -1443,7 +1459,7 @@ Your {{membership_plan}} membership is active again. Your next billing date is {
             'pickup_hours' => 'Mon-Fri 9:00 AM - 6:00 PM',
             'hold_reason' => 'Awaiting confirmation on embroidery placement dimensions.',
             'cancellation_reason' => 'Customer requested cancellation prior to production.',
-            'order_url' => url('/orders/ORD-TEST-001'),
+            'order_url' => $this->panelUrl('/orders/ORD-TEST-001'),
             'support_url' => url('/support-tickets'),
             'refund_url' => url('/refunds'),
             // Dispute Variables
@@ -1452,7 +1468,7 @@ Your {{membership_plan}} membership is active again. Your next billing date is {
             'dispute_status' => 'Under Review',
             'description' => 'The logo threading has loose ends on the collar.',
             'resolution_notes' => 'A free replacement has been scheduled for priority production.',
-            'dispute_url' => url('/order-disputes?dispute_number=DSP-20260910-123456'),
+            'dispute_url' => $this->panelUrl('/order-disputes?dispute_number=DSP-20260910-123456'),
         ], $override['data'] ?? []);
 
         return $this->sendTo($template?->event_key ?: 'test_email', $template, $recipientEmail, 'test', $data);
@@ -1488,8 +1504,8 @@ Your {{membership_plan}} membership is active again. Your next billing date is {
             'revision_notes' => $proof->rejection_reason ?: ($extra['revision_notes'] ?? ($extra['reason'] ?? 'Revisions requested')),
             'commenter_name' => $extra['commenter_name'] ?? 'Mecarvi Design Team',
             'comment_text' => $extra['comment_text'] ?? ($meta['message_to_customer'] ?? ''),
-            'proof_url' => url('/order-proof?order_number=' . urlencode($orderNumber)),
-            'order_url' => url('/orders/' . urlencode($orderNumber)),
+            'proof_url' => $this->panelUrl('/order-proof?order_number=' . urlencode($orderNumber)),
+            'order_url' => $this->panelUrl('/orders/' . urlencode($orderNumber)),
             'site_name' => config('app.name', 'Mecarvi Embroidery'),
         ], $extra);
 
@@ -1524,8 +1540,8 @@ Your {{membership_plan}} membership is active again. Your next billing date is {
             'deadline_date' => $deadlineStr,
             'decline_reason' => $verification->decline_reason ?: ($extra['decline_reason'] ?? 'Unable to verify supporting documents'),
             'notes' => $extra['notes'] ?? ($verification->reason_text ?: 'Please provide the requested documents to clear your order.'),
-            'verification_url' => url('/order-verification?order_number=' . urlencode($orderNumber)),
-            'order_url' => url('/orders/' . urlencode($orderNumber)),
+            'verification_url' => $this->panelUrl('/order-verification?order_number=' . urlencode($orderNumber)),
+            'order_url' => $this->panelUrl('/orders/' . urlencode($orderNumber)),
             'support_url' => url('/support-tickets'),
             'site_name' => config('app.name', 'Mecarvi Embroidery'),
         ], $extra);
@@ -1553,12 +1569,18 @@ Your {{membership_plan}} membership is active again. Your next billing date is {
             'description' => $dispute->description ?: 'Dispute details submitted.',
             'notes' => $extra['notes'] ?? ($extra['message'] ?? 'Please provide additional clarification.'),
             'resolution_notes' => $extra['resolution_notes'] ?? ($extra['notes'] ?? 'The dispute has been reviewed and resolved.'),
-            'dispute_url' => url('/order-disputes?dispute_number=' . urlencode($dispute->dispute_number)),
-            'order_url' => url('/orders/' . urlencode($orderNumber)),
+            'dispute_url' => $this->panelUrl('/order-disputes?dispute_number=' . urlencode($dispute->dispute_number)),
+            'order_url' => $this->panelUrl('/orders/' . urlencode($orderNumber)),
             'site_name' => config('app.name', 'Mecarvi Embroidery'),
         ], $extra);
 
         return $this->sendEvent($eventKey, $data, $customerEmail);
+    }
+
+    /** Links in emails open the customer's account site, not this API. */
+    private function panelUrl(string $path): string
+    {
+        return rtrim((string) (config('services.user_panel.url') ?: url('/')), '/') . $path;
     }
 
     public function orderData(EcommerceOrder $order): array
@@ -1585,7 +1607,7 @@ Your {{membership_plan}} membership is active again. Your next billing date is {
             'pickup_hours' => $pickup?->hours ?: 'Mon-Fri 9:00 AM - 6:00 PM',
             'hold_reason' => $meta['hold_reason'] ?? ($order->notes ?: 'Order is pending artwork or specification review'),
             'cancellation_reason' => $meta['cancellation_reason'] ?? ($order->notes ?: 'Order cancelled by customer or administrator'),
-            'order_url' => url('/orders/' . urlencode($order->order_number)),
+            'order_url' => $this->panelUrl('/orders/' . urlencode($order->order_number)),
             'support_url' => url('/support-tickets'),
             'site_name' => config('app.name', 'Mecarvi Embroidery'),
         ];
@@ -1817,6 +1839,7 @@ Your {{membership_plan}} membership is active again. Your next billing date is {
             'order_confirmed',
             'order_processing',
             'order_in_production',
+            'order_proof_required',
             'order_ready_for_pickup',
             'order_on_hold',
             'order_shipped',
@@ -2020,6 +2043,10 @@ Your {{membership_plan}} membership is active again. Your next billing date is {
             'order_out_for_delivery' => "Hi " . ($data['customer_name'] ?? 'Customer') . ", your order #" . ($data['order_number'] ?? '') . " is out for delivery!" . (($data['tracking_number'] ?? '') !== '' ? " Tracking: " . $data['tracking_number'] : ""),
             'order_delivered' => "Hi " . ($data['customer_name'] ?? 'Customer') . ", your order #" . ($data['order_number'] ?? '') . " has been delivered successfully!",
             'order_cancelled' => "Hi " . ($data['customer_name'] ?? 'Customer') . ", your order #" . ($data['order_number'] ?? '') . " has been cancelled.",
+            'order_confirmed', 'order_processing', 'order_in_production', 'order_status_changed' => "Hi " . ($data['customer_name'] ?? 'Customer') . ", your order #" . ($data['order_number'] ?? '') . " is now: " . ($data['order_status'] ?? 'updated') . ".",
+            'order_proof_required' => "Hi " . ($data['customer_name'] ?? 'Customer') . ", we are preparing the design proof for order #" . ($data['order_number'] ?? '') . ". We will send it to you for approval soon.",
+            'order_on_hold' => "Hi " . ($data['customer_name'] ?? 'Customer') . ", your order #" . ($data['order_number'] ?? '') . " is on hold. " . ($data['hold_reason'] ?? ''),
+            'order_ready_for_pickup' => "Hi " . ($data['customer_name'] ?? 'Customer') . ", your order #" . ($data['order_number'] ?? '') . " is ready for pick up at " . ($data['pickup_location_name'] ?? 'our store') . ".",
             'order_proof_ready' => "Hi " . ($data['customer_name'] ?? 'Customer') . ", the design proof for order #" . ($data['order_number'] ?? '') . " is ready for your review: " . ($data['proof_url'] ?? ''),
             'order_verification_required' => "Action Required: Please complete verification for order #" . ($data['order_number'] ?? '') . " before " . ($data['deadline_date'] ?? 'deadline') . ": " . ($data['verification_url'] ?? ''),
             'dispute_opened' => "Dispute case #" . ($data['dispute_number'] ?? '') . " for order #" . ($data['order_number'] ?? '') . " has been received and is under review.",

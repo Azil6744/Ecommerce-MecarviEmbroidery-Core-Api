@@ -50,7 +50,7 @@ class ReturnWorkflowTest extends TestCase
     private function order(User $customer, array $extra = []): EcommerceOrder
     {
         $order = EcommerceOrder::create($extra + [
-            'order_number' => 'ORD-' . random_int(100000, 999999), 'user_id' => $customer->id, 'customer_name' => 'x', 'customer_email' => $customer->email, 'status' => 'delivered',
+            'order_number' => 'ORD-' . random_int(100000, 999999), 'user_id' => $customer->id, 'customer_name' => 'x', 'customer_email' => $customer->email, 'status' => 'completed',
             'payment_status' => 'paid', 'payment_method' => 'card', 'total_amount' => 100, 'subtotal' => 100, 'order_date' => now(), 'delivered_at' => now()->subDay(),
             'shipping_address' => json_encode(['street' => '1 A St', 'city' => 'Atlanta', 'state' => 'GA']),
         ]);

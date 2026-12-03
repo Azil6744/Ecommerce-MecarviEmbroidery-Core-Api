@@ -98,4 +98,17 @@ class EcommerceOrderProof extends Model
 
         return asset('storage/' . $clean);
     }
+
+    protected static function booted(): void
+    {
+        // Proofs sent for approval are logged where they are sent; drafts and deletions are logged here.
+        static::created(function (self $proof) {
+            if (strtolower((string) $proof->status) === 'draft' && $proof->order) {
+                $proof->order->recordProofEvent($proof, 'proof_created', 'Order Proof Created (Draft)', $proof->title);
+            }
+        });
+        static::deleted(function (self $proof) {
+            $proof->order?->logActivity('proof_deleted', 'Order Proof Deleted', $proof->title, true);
+        });
+    }
 }

@@ -32,8 +32,11 @@ class ReplacementEligibilityService
     /** Order-level rules. Returns the senior exception that was needed, if any. */
     public function assertOrderEligible(EcommerceOrder $order, array $settings, array &$flags): ?EcommerceReplacementException
     {
-        if (! in_array(strtolower((string) ($order->order_status ?: $order->status)), ['delivered', 'completed'], true)) {
-            throw new ReplacementException('Only delivered or completed orders are eligible for replacement.');
+        if ($order->is_replacement || strtolower((string) $order->payment_status) === 'complimentary') {
+            throw new ReplacementException('A replacement or complimentary item cannot be replaced again.');
+        }
+        if (strtolower((string) ($order->order_status ?: $order->status)) !== 'completed') {
+            throw new ReplacementException('A replacement can be requested once the order is marked as completed.');
         }
         if (in_array(strtolower((string) $order->payment_status), ['refunded', 'voided', 'failed', 'payment_failed', 'chargeback'], true)) {
             throw new ReplacementException('This order has been refunded or its payment was reversed, so it is not eligible for replacement.');

@@ -138,7 +138,7 @@ class OrderSecurityAndVerificationTest extends TestCase
         $customer = $this->user('customer');
         $admin = $this->user('super_admin');
         $order = $this->order($customer, 'processing');
-        $status = fn (string $to) => $this->actAs($admin)->putJson("/api/ecommerce/admin/orders/{$order->id}/status", ['status' => $to]);
+        $status = fn (string $to) => $this->actAs($admin)->putJson("/api/ecommerce/admin/orders/{$order->id}/status", ['status' => $to, 'note' => 'Moving on']);
         $id = $this->start($admin, $order, ['allow_partial' => false]);
         $this->assertSame('on_hold', $order->fresh()->status);
         $status('shipped')->assertStatus(422);
@@ -161,7 +161,7 @@ class OrderSecurityAndVerificationTest extends TestCase
         $this->assertSame('processing', $order->fresh()->status);
         $this->upload($customer, $id, ['Photo ID'])->assertStatus(422);
         $this->actAs($admin)->postJson(self::ADMIN . "/{$id}/decline", ['decline_reason' => 'x'])->assertStatus(422);
-        $status('in_production')->assertOk();
+        $status('confirmed')->assertOk();
         foreach (['required', 'submitted', 'more_info', 'approved'] as $event) {
             $this->assertTrue(UserNotification::where('user_id', $customer->id)->where('type', "order_verification_{$event}")->exists(), $event);
         }
@@ -187,7 +187,10 @@ class OrderSecurityAndVerificationTest extends TestCase
         $this->assertSame('on_hold', $order->fresh()->status);
         $this->actAs($admin)->putJson("/api/ecommerce/admin/orders/{$order->id}/status", ['status' => 'processing'])->assertStatus(422);
         $this->actAs($manager)->postJson(self::ADMIN . "/{$id}/approve", ['override_reason' => 'x'])->assertStatus(422);
-        $this->actAs($admin)->putJson("/api/ecommerce/admin/orders/{$order->id}/status", ['status' => 'cancelled'])->assertOk();
+        $this->actAs($admin)->putJson("/api/ecommerce/admin/orders/{$order->id}/status", ['status' => 'cancelled'])->assertStatus(422);
+        $this->actAs($admin)->putJson("/api/ecommerce/admin/orders/{$order->id}/status", [
+            'status' => 'cancelled', 'cancellation_reason' => 'Fraud / Suspicious Order', 'note' => 'Verification declined', 'refund_action' => 'none', 'notify_email' => true,
+        ])->assertOk();
         $this->actAs($admin)->putJson("/api/ecommerce/admin/orders/{$order->id}/status", ['status' => 'processing'])->assertStatus(422);
 
         $this->actAs($manager)->postJson(self::ADMIN, ['order_number' => 'NOPE-1'])->assertStatus(404);
@@ -210,8 +213,8 @@ class OrderSecurityAndVerificationTest extends TestCase
     {
         $customer = $this->user('customer');
         $admin = $this->user('super_admin');
-        $order = $this->order($customer, 'quality_control');
-        $tracking = ['tracking_carrier' => 'UPS', 'tracking_number' => '1Z', 'estimated_delivery_at' => now()->addDays(3)->toDateString()];
+        $order = $this->order($customer, 'preparing_for_shipment');
+        $tracking = ['tracking_carrier' => 'UPS', 'tracking_number' => '1Z', 'estimated_delivery_at' => now()->addDays(3)->toDateString(), 'ship_from' => 'Mecarvi Warehouse', 'ship_to' => '1 A St'];
         $this->actAs($admin)->putJson("/api/ecommerce/admin/orders/{$order->id}/tracking", $tracking)->assertStatus(422);
         $this->actAs($admin)->putJson("/api/ecommerce/admin/orders/{$order->id}/status", ['status' => 'shipped'] + $tracking)->assertOk();
         $this->actAs($admin)->putJson("/api/v1/admin/orders/{$order->id}/tracking", ['tracking_number' => '1Z2'] + $tracking)->assertOk();
@@ -246,17 +249,21 @@ class OrderSecurityAndVerificationTest extends TestCase
         });
         $put = fn (EcommerceOrder $o, string $what, array $body) => $this->actAs($admin)->putJson("/api/ecommerce/admin/orders/{$o->id}/{$what}", $body);
         $base = ['tracking_carrier' => 'UPS', 'tracking_number' => '1Z', 'tracking_url' => 'https://ups.test/1Z', 'shipped_at' => now()->subDay()->toDateString(),
-            'shipment_method' => 'UPS Ground', 'handover' => 'courier_pickup', 'notify_customer' => true, 'notify_delivery' => true, 'notify_channels' => ['email']];
+            'shipment_method' => 'UPS Ground', 'handover' => 'courier_pickup', 'notify_customer' => true, 'notify_delivery' => true, 'notify_channels' => ['email'],
+            'ship_from' => 'Mecarvi Warehouse', 'ship_to' => '1 A St'];
+        $delivered = ['status' => 'delivered', 'delivery_date' => now()->toDateString(), 'delivery_time' => now()->subMinute()->format('H:i'), 'delivered_by' => 'UPS – Ground', 'delivery_confirmation' => 'confirmed'];
 
         // Email only.
-        $order = $this->order($customer, 'quality_control', ['customer_phone' => '+15550100', 'metadata' => ['keep' => 1]]);
+        $order = $this->order($customer, 'preparing_for_shipment', ['customer_phone' => '+15550100', 'metadata' => ['keep' => 1]]);
         $put($order, 'status', ['status' => 'shipped', 'tracking_url' => 'javascript:alert(1)'] + $base)->assertStatus(422);
         $put($order, 'status', ['status' => 'shipped', 'handover' => 'x'] + $base)->assertStatus(422);
         $put($order, 'status', ['status' => 'shipped', 'shipped_at' => now()->addWeek()->toDateString()] + $base)->assertStatus(422);
         $saved = $put($order, 'status', ['status' => 'shipped'] + $base)->assertOk()->json('data.order');
         $this->assertSame(now()->subDay()->toDateString(), substr($saved['shipped_at'], 0, 10));
         $this->assertSame(1, $order->fresh()->metadata['keep']);
-        $this->assertEquals(['method' => 'UPS Ground', 'handover' => 'courier_pickup', 'notify_customer' => true, 'notify_delivery' => true, 'channels' => ['email']], $saved['metadata']['shipment']);
+        $shipment = $saved['metadata']['shipment'];
+        $this->assertEquals(['method' => 'UPS Ground', 'handover' => 'courier_pickup', 'notify_customer' => true, 'notify_delivery' => true, 'channels' => ['email'], 'ship_from' => 'Mecarvi Warehouse', 'ship_to' => '1 A St'],
+            array_intersect_key($shipment, array_flip(['method', 'handover', 'notify_customer', 'notify_delivery', 'channels', 'ship_from', 'ship_to'])));
         $this->assertSame(['order_shipped'], $emails($order));
         $this->assertSame([], $texts);
 
@@ -267,24 +274,49 @@ class OrderSecurityAndVerificationTest extends TestCase
         $put($order, 'tracking', ['tracking_number' => '1Z2', 'tracking_url' => null] + $edit)->assertOk();
         $this->assertCount(1, $texts);
         $this->assertStringContainsString('1Z2', $texts[0]);
-        $this->assertNull($order->fresh()->tracking_url);
-        $put($order, 'status', ['status' => 'out_for_delivery'])->assertOk();
+        $this->assertSame('https://www.ups.com/track?tracknum=1Z2', $order->fresh()->tracking_url); // a cleared link is made from the carrier
+        $put($order, 'status', ['status' => 'out_for_delivery', 'note' => 'With the driver'])->assertOk();
         $this->assertStringContainsString('out for delivery', $texts[1]);
-        $put($order, 'status', ['status' => 'delivered'])->assertOk();
+        $put($order, 'status', $delivered)->assertOk();
         $this->assertCount(3, $texts);
         $this->assertSame(['order_shipped'], $emails($order));
 
         // Both switched off: nothing is sent, also later on delivery.
-        $quiet = $this->order($customer, 'quality_control', ['customer_phone' => '+15550100']);
+        $quiet = $this->order($customer, 'preparing_for_shipment', ['customer_phone' => '+15550100']);
         $put($quiet, 'status', ['status' => 'shipped', 'notify_customer' => false, 'notify_delivery' => false, 'notify_channels' => ['email', 'sms']] + $base)->assertOk();
-        $put($quiet, 'status', ['status' => 'delivered'])->assertOk();
+        $put($quiet, 'status', $delivered)->assertOk();
         $this->assertSame([], $emails($quiet));
         $this->assertCount(3, $texts);
 
         // Without any choice (other screens) the customer is told as before.
-        $plain = $this->order($customer, 'quality_control', ['customer_phone' => '+15550100']);
-        $put($plain, 'status', ['status' => 'shipped'])->assertOk();
+        $plain = $this->order($customer, 'preparing_for_shipment', ['customer_phone' => '+15550100']);
+        $put($plain, 'status', ['status' => 'shipped', 'tracking_carrier' => 'UPS', 'tracking_number' => '1Z3', 'ship_from' => 'Mecarvi Warehouse', 'ship_to' => '1 A St'])->assertOk();
         $this->assertSame(['order_shipped'], $emails($plain));
         $this->assertCount(4, $texts);
+    }
+
+    public function test_return_replacement_review_and_report_wait_for_a_completed_order(): void
+    {
+        $customer = $this->user('customer');
+        $product = \App\Models\Product::create(['name' => 'Cap', 'sku' => 'CAP-1', 'description' => 'x', 'price' => 20, 'is_active' => true, 'is_digital' => false, 'product_type' => 'physical', 'stock_quantity' => 10, 'attributes' => []]);
+        $order = $this->order($customer, 'delivered', ['delivered_at' => now()->subDay()]);
+        $item = $order->items()->first();
+        $item->update(['product_id' => $product->id, 'product_sku' => 'CAP-1']);
+        $line = [['order_item_id' => $item->id, 'quantity' => 1]];
+        $try = fn () => [
+            'return' => $this->actAs($customer)->postJson('/api/ecommerce/returns', ['order_id' => $order->id, 'reason' => 'Wrong size', 'return_items' => $line])->status(),
+            'replacement' => $this->actAs($customer)->postJson('/api/ecommerce/replacements', ['order_id' => $order->id, 'reason' => 'Wrong size received', 'description' => 'x', 'items' => $line])->status(),
+            'review' => $this->actAs($customer)->postJson('/api/ecommerce/reviews', ['product_id' => $product->id, 'rating' => 5, 'comment' => 'Great cap, fits well.'])->status(),
+            'report' => $this->actAs($customer)->postJson('/api/v1/product-reports', ['product_id' => $product->id, 'reason' => 'misleading_description', 'comment' => 'The colour is not as shown.'])->status(),
+        ];
+
+        $this->assertSame(['return' => 422, 'replacement' => 422, 'review' => 403, 'report' => 403], $try());
+        $this->assertFalse($this->actAs($customer)->getJson("/api/ecommerce/orders/{$order->id}")->json('data.can_return'));
+
+        $order->update(['status' => 'completed']);
+        $done = $try();
+        foreach ($done as $what => $code) {
+            $this->assertContains($code, [200, 201], $what);
+        }
     }
 }

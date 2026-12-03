@@ -75,4 +75,9 @@ return [
         ),
     ],
 
+    // Delivered orders become "completed" this many days after delivery.
+    'orders' => [
+        'auto_complete_days' => (int) env('ORDER_AUTO_COMPLETE_DAYS', 3),
+    ],
+
 ];

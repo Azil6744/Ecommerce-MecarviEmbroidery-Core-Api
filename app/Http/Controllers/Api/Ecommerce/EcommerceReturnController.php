@@ -152,10 +152,10 @@ class EcommerceReturnController extends Controller
             ], 404);
         }
 
-        if ($order->is_replacement) {
+        if ($order->is_replacement || strtolower((string) $order->payment_status) === 'complimentary') {
             return response()->json([
                 'success' => false,
-                'message' => 'A complimentary replacement cannot be returned for a refund. Please request a replacement or contact us.',
+                'message' => 'A replacement or complimentary item cannot be returned or replaced again. Please contact us if something is wrong with it.',
             ], 422);
         }
 
@@ -606,8 +606,8 @@ class EcommerceReturnController extends Controller
     private function returnProblem(EcommerceOrder $order, ?array $items, string $reason): ?string
     {
         $settings = \App\Services\ReturnSettingsService::get();
-        if (! in_array(strtolower((string) $order->status), ['delivered', 'completed'], true)) {
-            return 'Only delivered orders can be returned.';
+        if (strtolower((string) $order->status) !== 'completed') {
+            return 'An order can be returned once it is marked as completed.';
         }
         $deliveredAt = $order->delivered_at ?? $order->statusEvents()->whereIn('status', ['delivered', 'completed'])->oldest()->first()?->created_at;
         if ($deliveredAt && $deliveredAt->copy()->addDays((int) $settings['returnWindowDays'])->isPast()) {

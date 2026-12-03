@@ -30,4 +30,13 @@ class EcommerceOrderProofComment extends Model
     {
         return $this->belongsTo(User::class);
     }
+
+    protected static function booted(): void
+    {
+        static::created(function (self $comment) {
+            $order = $comment->proof?->order;
+            $from = strtolower((string) $comment->author_type) === 'customer' ? 'customer' : 'staff';
+            $order?->logActivity('proof_comment', 'Proof Comment Added', ucfirst($from) . ' on "' . ($comment->proof->title ?: 'proof') . '": ' . \Illuminate\Support\Str::limit((string) $comment->comment, 300));
+        });
+    }
 }

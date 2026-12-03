@@ -102,6 +102,7 @@ class OrderProofController extends Controller
 
         $query = EcommerceOrderProof::query()
             ->where('order_id', $orderId)
+            ->whereNotIn('status', ['draft', 'pending'])
             ->whereHas('order', function ($q) use ($user) {
                 $q->where('user_id', $user->id);
             })
@@ -197,7 +198,8 @@ class OrderProofController extends Controller
         }
 
         if ($proof->order) {
-            $proof->order->recordStatusEvent('proof_approved', 'Customer approved design proof: ' . $proof->title);
+            $proof->order->recordProofEvent($proof, 'proof_approved', 'Customer approved design proof: ' . $proof->title);
+            \App\Services\OrderStatusService::followProof($proof->order->fresh(), 'approved');
         }
 
         return response()->json([
@@ -232,7 +234,8 @@ class OrderProofController extends Controller
         }
 
         if ($proof->order) {
-            $proof->order->recordStatusEvent('proof_rejected', 'Customer rejected design proof: ' . $proof->title, $validated['reason']);
+            $proof->order->recordProofEvent($proof, 'proof_rejected', 'Customer rejected design proof: ' . $proof->title, $validated['reason']);
+            \App\Services\OrderStatusService::followProof($proof->order->fresh(), 'changes');
         }
 
         return response()->json([
@@ -274,7 +277,8 @@ class OrderProofController extends Controller
         }
 
         if ($proof->order) {
-            $proof->order->recordStatusEvent('proof_revision', 'Customer requested revisions on proof: ' . $proof->title, $validated['reason']);
+            $proof->order->recordProofEvent($proof, 'proof_revision', 'Customer requested revisions on proof: ' . $proof->title, $validated['reason']);
+            \App\Services\OrderStatusService::followProof($proof->order->fresh(), 'changes');
         }
 
         return response()->json([
@@ -288,7 +292,9 @@ class OrderProofController extends Controller
     {
         $user = $request->user();
 
+        // Drafts are the team's work in progress: the customer only sees proofs that were sent.
         return EcommerceOrderProof::query()
+            ->whereNotIn('status', ['draft', 'pending'])
             ->whereHas('order', function ($q) use ($user) {
                 $q->where('user_id', $user->id);
             });

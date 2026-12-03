@@ -312,6 +312,13 @@ class OrderProofController extends Controller
                 $filePath = 'proofs/sample-proof-' . $request->order_id . '-a.pdf';
             }
         }
+        if (! $previewFilePath) {
+            if (! empty($existingMeta['preview_images']) && ! empty($existingMeta['preview_images'][0]['path'])) {
+                $previewFilePath = $existingMeta['preview_images'][0]['path'];
+            } elseif (! empty($existingMeta['files']) && ! empty($existingMeta['files'][0]['path'])) {
+                $previewFilePath = $existingMeta['files'][0]['path'];
+            }
+        }
 
         $proof = EcommerceOrderProof::create([
             'order_id' => $request->order_id,
@@ -343,11 +350,12 @@ class OrderProofController extends Controller
                 \Illuminate\Support\Facades\Log::error('Failed to send order proof email: ' . $e->getMessage());
             }
 
-            $proof->order->recordStatusEvent(
+            $proof->order->recordProofEvent($proof, 
                 'proof_ready',
                 'Design proof created and sent for approval: ' . $proof->title,
                 $request->message_to_customer
             );
+            \App\Services\OrderStatusService::followProof($proof->order, 'sent');
         }
 
         $loadedProof = $proof->load(['order.user', 'order.items', 'comments.user'])->loadCount('comments');
@@ -558,11 +566,12 @@ class OrderProofController extends Controller
         }
 
         if ($proof->order) {
-            $proof->order->recordStatusEvent(
+            $proof->order->recordProofEvent($proof, 
                 'proof_ready',
                 'Order proof sent for customer approval: ' . $proof->title,
                 $request->message_to_customer
             );
+            \App\Services\OrderStatusService::followProof($proof->order, 'sent');
         }
 
         $fresh = $proof->fresh(['order.user', 'order.items', 'comments.user'])->loadCount('comments');
@@ -608,10 +617,11 @@ class OrderProofController extends Controller
             }
 
             if ($proof->order) {
-                $proof->order->recordStatusEvent(
+                $proof->order->recordProofEvent($proof, 
                     'proof_ready',
                     'Order proof sent for customer approval: ' . $proof->title
                 );
+                \App\Services\OrderStatusService::followProof($proof->order, 'sent');
             }
         }
 

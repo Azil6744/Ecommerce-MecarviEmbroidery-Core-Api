@@ -10,13 +10,15 @@ use App\Models\EcommerceOrder;
 use App\Services\EmailNotificationService;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use App\Support\OrderStatus;
 
 class EcommerceOrderController extends Controller
 {
-    private const CANCELABLE_STATUSES = ['pending', 'payment_pending', 'confirmed', 'processing'];
+    /** The customer may cancel until production starts. */
+    private const CANCELABLE_STATUSES = OrderStatus::BEFORE_PRODUCTION;
 
     /** Until production starts. An order on hold for verification keeps the address it was checked with. */
-    private const ADDRESS_EDITABLE_STATUSES = ['pending', 'payment_pending', 'confirmed', 'processing', 'proof_ready', 'proof_revision'];
+    private const ADDRESS_EDITABLE_STATUSES = OrderStatus::BEFORE_PRODUCTION;
 
     public function index(Request $request)
     {
@@ -50,11 +52,11 @@ class EcommerceOrderController extends Controller
         if ($request->filled('status')) {
             $status = strtolower(trim((string) $request->status));
             if ($status === 'processing') {
-                $query->whereIn('status', ['processing', 'confirmed', 'in_production', 'quality_control', 'ready_for_pickup', 'proof_ready', 'proof_revision', 'approved', 'on_hold', 'on_hold_awaiting_return']);
+                $query->whereIn('status', array_merge(array_values(array_diff(OrderStatus::BEFORE_PRODUCTION, ['pending', 'payment_pending'])), OrderStatus::PRODUCTION, [OrderStatus::PREPARING, OrderStatus::READY_FOR_PICKUP, OrderStatus::ON_HOLD, 'on_hold_awaiting_return']));
             } elseif ($status === 'completed') {
                 $query->whereIn('status', ['completed', 'delivered']);
             } elseif ($status === 'shipped') {
-                $query->whereIn('status', ['shipped', 'out_for_delivery']);
+                $query->whereIn('status', ['shipped', 'in_transit', 'out_for_delivery', 'delivery_exception', 'returned_to_sender', 'partially_fulfilled']);
             } elseif ($status === 'pending') {
                 $query->whereIn('status', ['pending', 'payment_pending']);
             } elseif ($status === 'refunded') {
@@ -118,12 +120,12 @@ class EcommerceOrderController extends Controller
             ->pluck('total', 'status_key');
 
         $processingCount = 0;
-        foreach (['processing', 'confirmed', 'in_production', 'quality_control', 'ready_for_pickup', 'proof_ready', 'proof_revision', 'approved', 'on_hold', 'on_hold_awaiting_return'] as $st) {
+        foreach (array_merge(array_values(array_diff(OrderStatus::BEFORE_PRODUCTION, ['pending', 'payment_pending'])), OrderStatus::PRODUCTION, [OrderStatus::PREPARING, OrderStatus::READY_FOR_PICKUP, OrderStatus::ON_HOLD, 'on_hold_awaiting_return']) as $st) {
             $processingCount += (int) ($statusCounts[$st] ?? 0);
         }
 
         $completedCount = 0;
-        foreach (['completed', 'delivered', 'shipped'] as $st) {
+        foreach (['completed', 'delivered', 'picked_up', 'shipped', 'in_transit', 'out_for_delivery', 'delivery_exception', 'partially_fulfilled'] as $st) {
             $completedCount += (int) ($statusCounts[$st] ?? 0);
         }
 
@@ -277,6 +279,7 @@ class EcommerceOrderController extends Controller
 
         $column = $validated['type'] === 'billing' ? 'billing_address' : 'shipping_address';
         $order->forceFill([$column => $addressPayload])->save();
+        $order->logActivity('address_updated', ucfirst($validated['type']) . ' Address Updated', 'The customer changed the ' . $validated['type'] . ' address.');
 
         return response()->json([
             'success' => true,
@@ -388,6 +391,7 @@ class EcommerceOrderController extends Controller
     public function invoice(Request $request, $id)
     {
         $order = $this->resolveOrderForUser($request, $id);
+        $order->logActivity('invoice_downloaded', 'Invoice Downloaded', 'The invoice was downloaded from the customer account.');
 
         return response()->json([
             'success' => true,
@@ -490,6 +494,7 @@ class EcommerceOrderController extends Controller
             'tip_amount' => round(((float) ($order->tip_amount ?? 0)) + $tipAmount, 2),
             'total_amount' => round(((float) $order->total_amount) + $tipAmount, 2),
         ])->save();
+        $order->logActivity('tip_added', 'Tip Added', 'The customer added a $' . number_format($tipAmount, 2) . ' tip.');
 
         return response()->json([
             'success' => true,
@@ -546,6 +551,7 @@ class EcommerceOrderController extends Controller
         $returnedQtyByItem = [];
         $replacedQtyByItem = [];
         $replacementStatusByItem = [];
+        $replacementInfoByItem = [];
         foreach ($order->returns as $ret) {
             $st = strtolower((string) $ret->status);
             if (in_array($st, ['rejected', 'cancelled', 'declined'], true)) {
@@ -570,6 +576,7 @@ class EcommerceOrderController extends Controller
                     $returnedQtyByItem[$oid] = ($returnedQtyByItem[$oid] ?? 0) + $qty;
                     $replacedQtyByItem[$oid] = ($replacedQtyByItem[$oid] ?? 0) + $qty;
                     $replacementStatusByItem[$oid] = $repStatus;
+                    $replacementInfoByItem[$oid] = ['number' => $rep->request_number, 'label' => $rep->statusLabel()];
                 }
             }
         }
@@ -587,7 +594,7 @@ class EcommerceOrderController extends Controller
             $billingAddress = $shippingAddress;
         }
 
-        $items = $order->items->map(function ($item) use ($returnedQtyByItem, $replacedQtyByItem, $replacementStatusByItem) {
+        $items = $order->items->map(function ($item) use ($returnedQtyByItem, $replacedQtyByItem, $replacementStatusByItem, $replacementInfoByItem) {
             $options = $item->product_options ?? $item->options ?? [];
             $options = is_array($options) ? $options : (is_string($options) ? (json_decode($options, true) ?: []) : []);
             
@@ -695,6 +702,9 @@ class EcommerceOrderController extends Controller
                 'returned_qty' => $returnedQty,
                 'replaced_qty' => $replacedQty,
                 'replacement_status' => $repStatus,
+                // Shown on the customer's order so they can see this item is being replaced.
+                'replacement_number' => $replacementInfoByItem[$item->id]['number'] ?? null,
+                'replacement_status_label' => $replacementInfoByItem[$item->id]['label'] ?? null,
                 'already_replaced' => $replacedQty > 0 && $replacedQty >= (int) $item->quantity,
                 'already_returned' => $returnedQty >= (int) $item->quantity,
                 'unit_price' => (float) $item->unit_price,
@@ -746,7 +756,14 @@ class EcommerceOrderController extends Controller
             'customer_phone' => $order->customer_phone ?: ($order->user?->phone ?: ''),
             'company_name' => $order->company_name ?: '',
             'status' => strtolower($order->status),
+            'status_label' => OrderStatus::label($order->status),
+            'fulfillment_type' => OrderStatus::fulfillmentMethod($order),
+            'payment_status_label' => OrderStatus::paymentLabel($order->payment_status),
+            'after_sales_status' => $order->after_sales_status,
+            'after_sales_label' => OrderStatus::afterSalesLabel($order->after_sales_status),
             'payment_status' => ucfirst($order->payment_status ?: 'paid'),
+            // Replacement and complimentary orders cannot be returned or replaced again.
+            'is_replacement' => (bool) $order->is_replacement || strtolower((string) $order->payment_status) === 'complimentary',
             'payment_method' => $order->payment_method ?: 'Credit Card',
             'shipping_method' => $order->shipping_method ?: 'Standard Shipping',
             'currency' => $order->currency ?? 'USD',
@@ -820,10 +837,11 @@ class EcommerceOrderController extends Controller
             'proofs' => $proofs,
             // Staff notes and fraud reasons never reach the customer.
             'verifications' => $order->verifications->map(fn ($v) => \App\Services\OrderVerificationService::customerPayload($v->setRelation('order', null)))->values(),
-            'status_events' => $order->statusEvents->map(fn ($e) => [
+            'status_events' => $order->statusEvents->reject(fn ($e) => $e->is_internal)->map(fn ($e) => [
                 'id' => $e->id,
                 'status' => $e->status,
                 'label' => $e->label,
+                'status_label' => OrderStatus::label($e->status),
                 'note' => str_starts_with((string) $e->status, 'verification') || $e->status === 'pending_verification' ? null : $e->note,
                 'created_at' => $e->created_at?->toIso8601String(),
             ])->values(),
@@ -833,11 +851,11 @@ class EcommerceOrderController extends Controller
                 $placedAt = optional($order->order_date ?: $order->created_at)->copy();
                 $eventsByStatus = $order->statusEvents->keyBy(fn($e) => strtolower((string) $e->status));
                 $statusLower = strtolower((string) $order->status);
-                $paymentDone = in_array($statusLower, ['confirmed', 'in_production', 'processing', 'quality_control', 'ready_for_pickup', 'shipped', 'out_for_delivery', 'delivered', 'completed'], true)
+                $paymentDone = in_array($statusLower, array_merge(['confirmed'], OrderStatus::PRODUCTION, OrderStatus::FULFILLMENT, ['delivered', 'completed']), true)
                     || strtolower((string) $order->payment_status) === 'paid';
-                $prodDone = in_array($statusLower, ['in_production', 'processing', 'quality_control', 'ready_for_pickup', 'shipped', 'out_for_delivery', 'delivered', 'completed'], true);
-                $shippedDone = in_array($statusLower, ['shipped', 'out_for_delivery', 'delivered', 'completed'], true);
-                $deliveredDone = in_array($statusLower, ['delivered', 'completed'], true);
+                $prodDone = in_array($statusLower, array_merge(OrderStatus::PRODUCTION, OrderStatus::FULFILLMENT, ['delivered', 'completed']), true);
+                $shippedDone = in_array($statusLower, ['shipped', 'in_transit', 'out_for_delivery', 'delivery_exception', 'partially_fulfilled', 'picked_up', 'delivered', 'completed'], true);
+                $deliveredDone = in_array($statusLower, ['delivered', 'picked_up', 'completed'], true);
 
                 $confirmedAt = optional($eventsByStatus->get('confirmed')?->created_at)->copy() ?? ($paymentDone ? $placedAt : null);
                 $prodAt = optional($eventsByStatus->get('in_production')?->created_at ?? $eventsByStatus->get('processing')?->created_at)->copy() ?? ($prodDone ? $placedAt : null);
@@ -888,7 +906,7 @@ class EcommerceOrderController extends Controller
                 ];
             })(),
             'can_cancel' => ! $order->is_replacement && in_array(strtolower($order->status), self::CANCELABLE_STATUSES, true),
-            'can_return' => ! $order->is_replacement && in_array(strtolower($order->status), ['delivered', 'completed'], true),
+            'can_return' => ! $order->is_replacement && strtolower((string) $order->payment_status) !== 'complimentary' && strtolower((string) $order->status) === 'completed',
             'can_dispute' => ! in_array(strtolower($order->status), ['cancelled', 'refunded'], true),
             'can_reorder' => $items->isNotEmpty(),
             'cancellation_reason' => is_array($order->metadata) && isset($order->metadata['cancellation_reason'])

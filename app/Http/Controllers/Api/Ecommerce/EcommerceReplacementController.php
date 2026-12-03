@@ -34,6 +34,7 @@ class EcommerceReplacementController extends Controller
                 'eligibility_window_days' => (int) $settings['eligibility_window_days'],
                 'eligible_reasons' => array_map(fn ($r) => [
                     'label' => $r['label'],
+                    'description' => ReplacementSettingsService::descriptionFor($r),
                     'require_evidence' => ReplacementSettingsService::requiresEvidenceForReason($r['label']),
                     'shipping_responsibility' => ReplacementSettingsService::shippingResponsibilityFor($r['label']),
                 ], array_values(array_filter($settings['eligible_reasons'], fn ($r) => ! empty($r['label'])))),
@@ -83,14 +84,19 @@ class EcommerceReplacementController extends Controller
                 'quantity' => (int) $item->quantity,
                 'eligible_qty' => $max,
                 'reason' => $why,
-            ];
+            ] + $this->replacementChoices($item);
         })->values();
+        $deliveredAt = $order->delivered_at
+            ?? $order->statusEvents()->whereIn('status', ['delivered', 'completed'])->oldest()->first()?->created_at;
 
         return response()->json([
             'success' => true,
             'data' => [
                 'eligible' => $items->contains(fn ($i) => $i['eligible_qty'] > 0),
                 'reason' => $reason,
+                'order_number' => $order->order_number,
+                'order_date' => optional($order->order_date ?: $order->created_at)->toDateString(),
+                'eligible_until' => $deliveredAt?->copy()->addDays(max(1, (int) $settings['eligibility_window_days']))->toDateString(),
                 'shipping_address' => ReplacementAddress::fromOrder($order),
                 'items' => $items,
             ],
@@ -154,10 +160,15 @@ class EcommerceReplacementController extends Controller
             'order_number' => ['required_without:order_id', 'nullable', 'string', 'max:100'],
             'reason' => ['required', 'string', 'max:255'],
             'description' => ['required', 'string', 'max:3000'],
+            'item_condition' => ['nullable', \Illuminate\Validation\Rule::in(['new', 'used'])],
+            'additional_instructions' => ['nullable', 'string', 'max:500'],
             'items' => ['required', 'array', 'min:1', 'max:100'],
             'items.*.order_item_id' => ['required', 'integer', 'distinct'],
             'items.*.quantity' => ['required', 'integer', 'min:1'],
             'items.*.reason' => ['nullable', 'string', 'max:255'],
+            'items.*.replacement_product_id' => ['nullable', 'integer'],
+            'items.*.color' => ['nullable', 'string', 'max:60'],
+            'items.*.size' => ['nullable', 'string', 'max:60'],
             'shipping_address' => ['nullable', 'array'],
             'shipping_address.street' => ['required_with:shipping_address', 'string', 'max:255'],
             'shipping_address.city' => ['required_with:shipping_address', 'string', 'max:120'],
@@ -218,9 +229,11 @@ class EcommerceReplacementController extends Controller
                 'order_id' => $order->id,
                 'order_number' => $order->order_number,
                 'status' => $flags ? EcommerceReplacement::STATUS_ESCALATED : EcommerceReplacement::STATUS_PENDING_REVIEW,
-                'replacement_type' => 'same_product',
+                'replacement_type' => $result['type'],
                 'reason' => $validated['reason'],
                 'description' => $validated['description'],
+                'item_condition' => $validated['item_condition'] ?? null,
+                'additional_instructions' => $validated['additional_instructions'] ?? null,
                 'evidence_urls' => $evidence,
                 'shipping_address' => $address,
                 'original_shipping_address' => $original,
@@ -391,6 +404,8 @@ class EcommerceReplacementController extends Controller
         $byId = $order->items()->get()->keyBy('id');
         $value = 0.0;
         $items = [];
+        $prices = [];
+        $type = 'same_product';
         foreach ($requested as $row) {
             $item = $byId->get((int) $row['order_item_id']);
             if (! $item) {
@@ -399,6 +414,14 @@ class EcommerceReplacementController extends Controller
             $qty = (int) $row['quantity'];
             $checked = $this->eligibility->assertItemEligible($order, $item, $qty, $settings, $flags);
             $value += $checked['unit_price'] * $qty;
+            $choice = $this->chosenReplacement($item, $row);
+            if ((int) $choice['id'] !== (int) $item->product_id) {
+                $type = 'different_product';
+            }
+            $difference = round(($choice['price'] - (float) $checked['unit_price']) * $qty, 2);
+            if (abs($difference) >= 0.01) {
+                $prices[] = "{$item->product_name} to {$choice['name']}: " . ($difference > 0 ? 'customer owes $' : 'customer is owed $') . number_format(abs($difference), 2);
+            }
             $items[] = [
                 'original_order_item_id' => $item->id,
                 'root_order_item_id' => $checked['root']->id,
@@ -408,14 +431,18 @@ class EcommerceReplacementController extends Controller
                 'specifications' => $item->product_options,
                 'requested_qty' => $qty,
                 'approved_qty' => 0,
-                'replacement_product_id' => $item->product_id,
-                'replacement_product_name' => $item->product_name,
-                'replacement_sku' => $item->product_sku,
-                'replacement_specs' => $item->product_options,
+                'replacement_product_id' => $choice['id'],
+                'replacement_product_name' => $choice['name'],
+                'replacement_sku' => $choice['sku'],
+                'replacement_specs' => $choice['specs'],
                 'unit_price' => $checked['unit_price'],
                 'reason' => ($row['reason'] ?? null) ?: request()->input('reason'),
                 'status' => 'pending',
             ];
+        }
+
+        if ($prices) {
+            $flags['price_difference'] = 'The chosen replacement costs a different amount (' . implode('; ', $prices) . '). Settle the difference before approving.';
         }
 
         $threshold = (float) $settings['high_value_threshold'];
@@ -424,7 +451,74 @@ class EcommerceReplacementController extends Controller
         }
         $flags += $this->eligibility->accountFlags($user, $order, $settings);
 
-        return ['flags' => $flags, 'exception' => $exception, 'items' => $items, 'value' => round($value, 2)];
+        return ['flags' => $flags, 'exception' => $exception, 'items' => $items, 'value' => round($value, 2), 'type' => $type];
+    }
+
+    /** Colours, sizes, pictures and stock the customer can pick from for one purchased item. */
+    private function replacementChoices(\App\Models\EcommerceOrderItem $item): array
+    {
+        $options = (array) ($item->product_options ?? []);
+        $product = $item->product_id ? \App\Models\Product::find($item->product_id) : null;
+        $attrs = (array) ($product?->attributes ?? []);
+        $list = function ($value): array {
+            if (is_string($value) && str_starts_with(trim($value), '[')) {
+                $value = json_decode($value, true);
+            }
+
+            return array_values(array_unique(array_filter(array_map(fn ($v) => is_scalar($v) ? trim((string) $v) : (is_array($v) ? trim((string) ($v['name'] ?? $v['label'] ?? '')) : ''), (array) $value))));
+        };
+        $text = fn ($v) => is_scalar($v) ? trim((string) $v) : '';
+        $color = $text($options['color'] ?? $options['Color'] ?? $options['product_color'] ?? '');
+        $size = $text($options['size'] ?? $options['Size'] ?? $options['size_label'] ?? '');
+        $colors = $list($attrs['availableColors'] ?? $attrs['available_colors'] ?? []);
+        $sizes = $list($attrs['availableSizes'] ?? $attrs['available_sizes'] ?? []);
+        $images = [];
+        foreach ((array) ($attrs['colorImages'] ?? []) as $ci) {
+            $path = is_array($ci) ? ($ci['image'] ?? null) : $ci;
+            if (is_string($path) && $path !== '') {
+                $images[] = ['color' => is_array($ci) ? $text($ci['color'] ?? '') : '', 'url' => str_starts_with($path, 'http') || str_starts_with($path, '/') ? $path : asset('storage/' . ltrim($path, '/'))];
+            }
+        }
+
+        return [
+            'product_id' => $item->product_id,
+            'sku' => $item->product_sku,
+            'unit_price' => (float) $item->unit_price,
+            'image' => (function () use ($options, $product) {
+                $img = $options['image_url'] ?? $options['product_image'] ?? $options['image'] ?? (is_array($product?->images) ? ($product->images[0] ?? null) : null) ?? '';
+                $img = is_array($img) ? (string) ($img['url'] ?? '') : (string) $img;
+
+                return $img === '' || preg_match('#^(https?:|data:|/)#', $img) ? $img : asset(str_starts_with($img, 'storage/') ? $img : 'storage/' . $img);
+            })(),
+            'color' => $color,
+            'size' => $size,
+            'colors' => $colors ? array_values(array_unique(array_merge($color !== '' ? [$color] : [], $colors))) : [],
+            'sizes' => $sizes ? array_values(array_unique(array_merge($size !== '' ? [$size] : [], $sizes))) : [],
+            'color_images' => $images,
+            'in_stock' => ! $product || $product->stock_quantity === null || (int) $product->stock_quantity > 0,
+        ];
+    }
+
+    /** The product, colour and size the customer picked; the purchased item when nothing else was chosen. */
+    private function chosenReplacement(\App\Models\EcommerceOrderItem $item, array $row): array
+    {
+        $productId = (int) ($row['replacement_product_id'] ?? 0) ?: (int) $item->product_id;
+        $same = $productId === (int) $item->product_id;
+        $product = $productId ? \App\Models\Product::find($productId) : null;
+        if (! $same && (! $product || ! $product->is_active || $product->is_digital || strtolower((string) $product->product_type) === 'quotation')) {
+            throw new ReplacementException('The chosen replacement product is not available.');
+        }
+        $picked = array_filter(['color' => trim((string) ($row['color'] ?? '')), 'size' => trim((string) ($row['size'] ?? ''))], fn ($v) => $v !== '');
+        // The same product keeps its decoration and artwork; a different one starts from its own defaults.
+        $specs = $same ? array_merge((array) ($item->product_options ?? []), $picked) : $picked;
+
+        return [
+            'id' => $same ? $item->product_id : $product->id,
+            'name' => $same ? $item->product_name : $product->name,
+            'sku' => $same ? $item->product_sku : $product->sku,
+            'specs' => $specs,
+            'price' => $same ? (float) $item->unit_price : app(\App\Services\ProductPriceService::class)->base($product),
+        ];
     }
 
     /** Locks the record and makes sure staff did not change it in the meantime. */
@@ -520,6 +614,8 @@ class EcommerceReplacementController extends Controller
             'stage_label' => $inProgress && $orderStatus ? ucwords(str_replace('_', ' ', $orderStatus === 'on_hold_awaiting_return' ? 'awaiting return' : $orderStatus)) : null,
             'reason' => $r->reason,
             'description' => $r->description,
+            'item_condition' => $r->item_condition,
+            'additional_instructions' => $r->additional_instructions,
             'evidence_urls' => $r->evidence_urls ?? [],
             'shipping_address' => $r->shipping_address,
             'shipping_address_changed' => (bool) $r->shipping_address_changed,

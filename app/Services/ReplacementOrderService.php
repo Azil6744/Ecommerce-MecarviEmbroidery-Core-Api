@@ -21,11 +21,14 @@ class ReplacementOrderService
         self::HELD => 0,
         'confirmed' => 1,
         'in_production' => 2,
+        'production_complete' => 2,
         'processing' => 2,
         'quality_control' => 3,
+        'preparing_for_shipment' => 3,
         'ready_for_pickup' => 4,
         'shipped' => 4,
         'out_for_delivery' => 4,
+        'in_transit' => 4,
         'delivered' => 5,
         'completed' => 6,
     ];
@@ -105,22 +108,23 @@ class ReplacementOrderService
                     continue;
                 }
 
-                // Always the purchased product with its own specifications: nothing sent by the customer changes them.
+                // The product and specifications recorded on the request (the purchased item unless the customer chose another).
                 $origItem = $repItem->originalOrderItem;
+                $productId = $repItem->replacement_product_id ?: ($origItem ? $origItem->product_id : $repItem->product_id);
                 EcommerceOrderItem::create([
                     'order_id' => $order->id,
-                    'product_id' => $origItem ? $origItem->product_id : $repItem->product_id,
-                    'product_name' => $origItem?->product_name ?? $repItem->product_name,
-                    'product_sku' => $origItem?->product_sku ?? $repItem->sku,
+                    'product_id' => $productId,
+                    'product_name' => $repItem->replacement_product_name ?: ($origItem?->product_name ?? $repItem->product_name),
+                    'product_sku' => $repItem->replacement_sku ?: ($origItem?->product_sku ?? $repItem->sku),
                     'quantity' => $qty,
                     'unit_price' => 0.00,
                     'total_price' => 0.00,
                     'product_options' => array_merge(
-                        (array) ($origItem?->product_options ?? $repItem->specifications ?? []),
+                        (array) ($repItem->replacement_specs ?? $origItem?->product_options ?? $repItem->specifications ?? []),
                         ['is_replacement_item' => true, 'original_order_item_id' => $repItem->original_order_item_id]
                     ),
                 ]);
-                $shortage = ! $this->takeStock($origItem?->product_id, $qty) || $shortage;
+                $shortage = ! $this->takeStock($productId, $qty) || $shortage;
             }
 
             if ($shortage) {

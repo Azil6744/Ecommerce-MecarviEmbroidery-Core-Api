@@ -9,10 +9,31 @@ use Illuminate\Validation\Rule;
 
 class ReplacementSettingsService
 {
+    /** Explanations for the standard reasons (also used for reasons saved before descriptions existed). */
+    private const DESCRIPTIONS = [
+        'wrong size received' => 'The item was received in a different size than ordered.',
+        'defective / damaged' => 'The item arrived with a defect or was damaged in transit.',
+        'wrong style/items received' => 'The item or style received is not what was ordered.',
+        'quality issue' => 'The item does not meet the expected quality standards (e.g., material, stitching, or finish).',
+        'wrong color received' => 'The item was received in a different color than ordered.',
+        'production error' => 'An error occurred during production (e.g., incorrect design, placement, or customization).',
+        'not as expected' => 'The item does not match the listed description or image.',
+        'other (please specify)' => 'A different reason not listed above. Please provide details below.',
+        'defective item' => 'The item arrived with a defect.',
+        'item arrived damaged' => 'The item was damaged in transit.',
+        'wrong item received' => 'The item received is not what was ordered.',
+        'embroidery error' => 'The embroidery has a mistake.',
+        'incorrect logo/design embroidered' => 'A different logo or design was embroidered.',
+        'incorrect placement' => 'The design was placed in the wrong position.',
+        'incorrect spelling/text' => 'The text or spelling is wrong.',
+        'item does not match approved proof' => 'The item is different from the proof you approved.',
+    ];
+
     public static function defaults(): array
     {
         $reason = fn (string $label, bool $evidence = true) => [
             'label' => $label,
+            'description' => self::DESCRIPTIONS[strtolower($label)] ?? '',
             'require_evidence' => $evidence,
             'shipping_responsibility' => 'company',
         ];
@@ -21,17 +42,14 @@ class ReplacementSettingsService
             'enabled' => true,
             'eligibility_window_days' => 30,
             'eligible_reasons' => [
-                $reason('Defective item'),
-                $reason('Item arrived damaged'),
-                $reason('Wrong item received'),
                 $reason('Wrong size received', false),
-                $reason('Wrong color received', false),
-                $reason('Embroidery error'),
-                $reason('Incorrect logo/design embroidered'),
-                $reason('Incorrect placement'),
-                $reason('Incorrect spelling/text'),
-                $reason('Item does not match approved proof'),
+                $reason('Defective / Damaged'),
+                $reason('Wrong style/items received'),
                 $reason('Quality issue'),
+                $reason('Wrong color received', false),
+                $reason('Production error'),
+                $reason('Not as expected'),
+                $reason('Other (please specify)', false),
             ],
             'require_evidence' => true,
             'max_evidence_files' => 5,
@@ -59,6 +77,7 @@ class ReplacementSettingsService
             'eligibility_window_days' => $days,
             'eligible_reasons' => ['sometimes', 'array', 'min:1', 'max:50'],
             'eligible_reasons.*.label' => ['required', 'string', 'max:120', 'distinct:ignore_case'],
+            'eligible_reasons.*.description' => ['sometimes', 'nullable', 'string', 'max:255'],
             'eligible_reasons.*.require_evidence' => ['sometimes', 'boolean'],
             'eligible_reasons.*.shipping_responsibility' => ['sometimes', Rule::in(['company', 'customer'])],
             'require_evidence' => ['sometimes', 'boolean'],
@@ -122,6 +141,14 @@ class ReplacementSettingsService
         }
 
         return $merged;
+    }
+
+    /** The short explanation shown under a reason; admin's own text wins, known reasons have one built in. */
+    public static function descriptionFor(array $reason): string
+    {
+        $own = trim((string) ($reason['description'] ?? ''));
+
+        return $own !== '' ? $own : (self::DESCRIPTIONS[strtolower(trim((string) ($reason['label'] ?? '')))] ?? '');
     }
 
     /** The configured entry for a reason, or null when the reason is not eligible. */

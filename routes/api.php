@@ -1147,6 +1147,9 @@ Route::prefix('v1')->group(function () {
         Route::put('/admin/orders/{id}/tracking', [AdminOrderController::class, 'updateTracking']);
         Route::post('/admin/orders/{id}/notes', [AdminOrderController::class, 'addNote']);
         Route::delete('/admin/orders/{id}', [AdminOrderController::class, 'destroy']);
+        Route::post('/admin/orders/{id}/activity', [\App\Http\Controllers\Api\Admin\AdminOrderController::class, 'logActivity']);
+        Route::put('/admin/orders/{id}/payment-status', [\App\Http\Controllers\Api\Admin\AdminOrderController::class, 'updatePaymentStatus']);
+        Route::put('/admin/orders/{id}/after-sales-status', [\App\Http\Controllers\Api\Admin\AdminOrderController::class, 'updateAfterSalesStatus']);
 
         // Order Proofs
         Route::get('/admin/order-proofs/stats', [\App\Http\Controllers\Api\Admin\OrderProofController::class, 'stats']);
@@ -3459,40 +3462,3 @@ Route::prefix('notes')->middleware(['central.auth:optional'])->group(function ()
 
 
 
-/*
-|--------------------------------------------------------------------------
-| Personal Notes & To-Do workspaces (any signed-in user)
-|--------------------------------------------------------------------------
-| Same controllers as /api/admin/notes and /api/admin/todos, but the
-| workspace.personal middleware scopes every query to rows owned by the
-| current user (owner_id), so users never see admin or each other's data.
-| AdminRouteGuard skips routes carrying workspace.personal.
-*/
-Route::prefix('v1/my')->middleware(['central.auth', 'workspace.personal'])->group(function () {
-    Route::prefix('notes')->controller(\App\Http\Controllers\Api\Admin\NoteController::class)->group(function () {
-        Route::get('/', 'index');
-        Route::post('/', 'store');
-        Route::post('/reset-defaults', 'resetDefaults');
-        Route::post('/upload-attachment', 'uploadAttachment');
-        Route::post('/categories', 'storeCategory');
-        Route::put('/categories/{id}', 'updateCategory');
-        Route::delete('/categories/{id}', 'destroyCategory');
-        Route::get('/{id}', 'show');
-        Route::put('/{id}', 'update');
-        Route::delete('/{id}', 'destroy');
-        Route::patch('/{id}/pin', 'togglePin');
-        Route::patch('/{id}/checklist/{itemIndex}', 'toggleChecklist');
-    });
-
-    Route::prefix('todos')->controller(\App\Http\Controllers\Api\Admin\TodoController::class)->group(function () {
-        Route::get('/staff-users', 'getStaffUsers');
-        Route::get('/', 'index');
-        Route::post('/', 'store');
-        Route::post('/upload-attachment', 'uploadAttachment');
-        Route::get('/{id}', 'show');
-        Route::put('/{id}', 'update');
-        Route::delete('/{id}', 'destroy');
-        Route::patch('/{id}/status', 'updateStatus');
-        Route::patch('/{id}/checklist/{itemIndex}', 'toggleChecklist');
-    });
-});

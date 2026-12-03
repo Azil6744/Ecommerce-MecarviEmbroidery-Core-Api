@@ -947,8 +947,8 @@ class LoyaltyService
     {
         return match ($trigger) {
             'on_order_placed', 'after_payment' => null, // payment is enough
-            'after_production' => ['in_production', 'production', 'shipped', 'delivered', 'completed'],
-            'after_shipped' => ['shipped', 'delivered', 'completed'],
+            'after_production' => ['in_production', 'production', 'production_complete', 'quality_control', 'preparing_for_shipment', 'partially_fulfilled', 'ready_for_pickup', 'picked_up', 'shipped', 'in_transit', 'out_for_delivery', 'delivery_exception', 'delivered', 'completed'],
+            'after_shipped' => ['shipped', 'in_transit', 'out_for_delivery', 'delivery_exception', 'picked_up', 'delivered', 'completed'],
             'after_delivered', 'after_completed' => ['delivered', 'completed'],
             'manual' => [],
             default => ['delivered', 'completed'],

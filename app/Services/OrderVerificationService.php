@@ -24,9 +24,9 @@ class OrderVerificationService
     /** Not passed: the order may not be produced or shipped. */
     public const BLOCKING = ['pending', 'action_required', 'pending_documents', 'reviewing', 'submitted', 'under_review', 'declined', 'expired'];
 
-    private const HOLDABLE = ['pending', 'payment_pending', 'confirmed', 'processing', 'proof_ready', 'proof_revision', 'approved', 'in_production', 'quality_control', 'on_hold'];
+    private const HOLDABLE = ['pending', 'payment_pending', 'confirmed', 'processing', 'proof_ready', 'proof_revision', 'approved', 'order_proof_required', 'order_proof_sent', 'awaiting_proof_approval', 'in_production', 'production_complete', 'quality_control', 'preparing_for_shipment', 'on_hold'];
 
-    private const STOPPED_STATUSES = ['confirmed', 'processing', 'approved', 'in_production', 'quality_control', 'ready_for_pickup', 'shipped', 'out_for_delivery', 'delivered', 'completed'];
+    private const STOPPED_STATUSES = ['confirmed', 'processing', 'approved', 'order_proof_required', 'order_proof_sent', 'awaiting_proof_approval', 'in_production', 'production_complete', 'quality_control', 'preparing_for_shipment', 'partially_fulfilled', 'ready_for_pickup', 'picked_up', 'shipped', 'in_transit', 'out_for_delivery', 'delivery_exception', 'delivered', 'completed'];
 
     private static bool $internal = false;
 
@@ -207,6 +207,7 @@ class OrderVerificationService
                 'timeline' => self::timeline($v, 'Deadline Passed'),
                 'internal_notes' => self::notes($v, 'Deadline passed without the required documents.'),
             ]);
+            $v->order?->logActivity('verification_expired', 'Verification Deadline Passed', 'The verification documents were not received in time. The order stays on hold.', false, null);
             self::notify($v, 'order_verification_expired', "Verification deadline passed for {$v->order_number}", 'The documents were not received in time. Your order stays on hold. Please contact us.');
             $count++;
         }

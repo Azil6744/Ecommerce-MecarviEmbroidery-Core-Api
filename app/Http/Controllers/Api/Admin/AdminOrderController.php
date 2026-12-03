@@ -4,42 +4,17 @@ namespace App\Http\Controllers\Api\Admin;
 
 use App\Http\Controllers\Controller;
 use App\Models\EcommerceOrder;
+use App\Exceptions\OrderRuleException;
 use App\Services\EmailNotificationService;
+use App\Services\OrderStatusChangeService;
+use App\Services\OrderStatusService;
+use App\Services\ReplacementOrderService;
+use App\Support\OrderStatus;
 use Illuminate\Http\Request;
 
 class AdminOrderController extends Controller
 {
-    private const SHIPMENT_RULES = [
-        'shipped_at' => 'nullable|date|before_or_equal:tomorrow',
-        'shipment_method' => 'nullable|string|max:120',
-        'handover' => 'nullable|in:drop_off,courier_pickup',
-        'notify_customer' => 'nullable|boolean',
-        'notify_delivery' => 'nullable|boolean',
-        'notify_channels' => 'nullable|array',
-        'notify_channels.*' => 'in:email,sms',
-    ];
-
-    private const ORDER_STATUSES = [
-        'pending',
-        'payment_pending',
-        'confirmed',
-        'processing',
-        'proof_ready',
-        'proof_revision',
-        'approved',
-        'on_hold',
-        'in_production',
-        'quality_control',
-        'ready_for_pickup',
-        'shipped',
-        'out_for_delivery',
-        'delivered',
-        'completed',
-        'cancelled',
-        'refunded',
-        'voided',
-        'void',
-    ];
+    private const DETAIL = ['user', 'items.product', 'proofs.comments', 'verifications', 'statusEvents.user', 'transactions'];
 
     /**
      * Display all orders (admin only)
@@ -50,20 +25,7 @@ class AdminOrderController extends Controller
             $query = EcommerceOrder::with(['user', 'items.product', 'proofs', 'verifications', 'statusEvents']);
 
             if ($request->has('status') && $request->status && $request->status !== 'all') {
-                $statusParam = strtolower(trim((string) $request->status));
-                if ($statusParam === 'delivered' || $statusParam === 'completed') {
-                    $query->whereIn('status', ['delivered', 'completed']);
-                } elseif ($statusParam === 'pending') {
-                    $query->whereIn('status', ['pending', 'payment_pending', 'confirmed']);
-                } elseif ($statusParam === 'processing') {
-                    $query->whereIn('status', ['processing', 'in_production', 'proof_ready', 'proof_revision', 'approved']);
-                } elseif ($statusParam === 'shipped') {
-                    $query->whereIn('status', ['shipped', 'out_for_delivery']);
-                } elseif ($statusParam === 'cancelled') {
-                    $query->whereIn('status', ['cancelled', 'refunded', 'voided', 'void']);
-                } else {
-                    $query->where('status', $statusParam);
-                }
+                $query->whereIn('status', self::statusGroup(strtolower(trim((string) $request->status))));
             }
 
             if ($request->has('search') && $request->search) {
@@ -155,377 +117,255 @@ class AdminOrderController extends Controller
     }
 
     /**
-     * Update order status
+     * Change the status of an order. What each status needs (details, tracking, delivery confirmation,
+     * cancellation and refund, hold or release) is checked in OrderStatusChangeService.
      */
     public function updateStatus(Request $request, $id)
     {
-        try {
-            $request->validate([
-                'status' => 'required|in:' . implode(',', self::ORDER_STATUSES),
-                'payment_status' => 'nullable|in:unpaid,paid,failed,refunded,partially_refunded,voided,complimentary',
-                'tracking_carrier' => 'nullable|string|max:255',
-                'tracking_number' => 'nullable|string|max:255',
-                'tracking_url' => 'nullable|url:http,https|max:1000',
-                'estimated_delivery_at' => 'nullable|date',
-                'note' => 'nullable|string',
-            ] + self::SHIPMENT_RULES);
-
-            $order = $this->resolveOrder($id);
-            if (! $order) {
-                return response()->json(['success' => false, 'message' => 'Order not found.'], 404);
-            }
-            if ($order->is_replacement) {
-                // Zero balance, so there is no payment status to change; stages cannot be skipped.
-                $request->offsetUnset('payment_status');
-                try {
-                    app(\App\Services\ReplacementOrderService::class)->assertTransition($order, (string) $order->status, (string) $request->status);
-                } catch (\App\Exceptions\ReplacementException $e) {
-                    return $e->render();
-                }
-            }
-            try {
-                $this->assertStatusChange($order, strtolower((string) $request->status));
-                \App\Services\OrderVerificationService::assertNotHeld($order, (string) $request->status);
-                \App\Services\ReplacementOrderService::assertOriginalMayClose($order, (string) $request->status, (string) ($request->payment_status ?? $order->payment_status));
-            } catch (\App\Exceptions\ReplacementException $e) {
-                return $e->render();
-            }
-            $previousStatus = strtolower((string) $order->status);
-            $previousPaymentStatus = strtolower((string) $order->payment_status);
-            $payload = $request->only([
-                'status',
-                'payment_status',
-                'tracking_carrier',
-                'tracking_number',
-                'tracking_url',
-                'estimated_delivery_at',
-            ]);
-
-            $payload = array_filter($payload, fn ($value) => $value !== null && $value !== '');
-
-            if ($request->filled('shipped_at')) {
-                $payload['shipped_at'] = $request->date('shipped_at');
-            } elseif (in_array($request->status, ['shipped', 'out_for_delivery'], true) && ! $order->shipped_at) {
-                $payload['shipped_at'] = now();
-            }
-            if ($shipment = $this->shipmentDetails($request, $order)) {
-                $payload['metadata'] = array_merge(is_array($order->metadata) ? $order->metadata : [], ['shipment' => $shipment]);
-            }
-
-            if (in_array($request->status, ['delivered', 'completed'], true) && ! $order->delivered_at) {
-                $payload['delivered_at'] = now();
-            }
-
-            $order->update($payload);
-
-            // Restore product stock once when an order is cancelled, voided, or refunded by admin
-            $currentStatusLower = strtolower((string) $order->status);
-            $currentPayLower = strtolower((string) $order->payment_status);
-            if (in_array($currentStatusLower, ['cancelled', 'voided', 'void', 'refunded'], true) || in_array($currentPayLower, ['voided', 'refunded'], true)) {
-                $meta = is_array($order->metadata) ? $order->metadata : [];
-                if (empty($meta['stock_restored'])) {
-                    foreach ($order->items()->get() as $orderItem) {
-                        if ($orderItem->product_id) {
-                            $prod = \App\Models\Product::find($orderItem->product_id);
-                            if ($prod && !$prod->is_digital && strtolower((string) $prod->product_type) !== 'quotation' && $prod->stock_quantity !== null) {
-                                $newStock = (int) $prod->stock_quantity + max(0, (int) $orderItem->quantity);
-                                $attrs = is_array($prod->attributes) ? $prod->attributes : [];
-                                if (array_key_exists('stockQuantity', $attrs)) {
-                                    $attrs['stockQuantity'] = (string) $newStock;
-                                }
-                                $prod->forceFill(['stock_quantity' => $newStock, 'attributes' => $attrs])->save();
-                            }
-                        }
-                    }
-                    $meta['stock_restored'] = true;
-                    $order->update(['metadata' => $meta]);
-                }
-
-                \App\Models\Donation::where('order_id', $order->order_number)
-                    ->where('status', '!=', 'Refunded')
-                    ->update([
-                        'status' => 'Refunded',
-                        'reversed_by' => optional($request->user())->name ?? 'Admin',
-                        'reversed_at' => now(),
-                        'refund_reason' => $request->note ?: ('Order marked as ' . ($currentStatusLower ?: $currentPayLower)),
-                    ]);
-                $order->transactions()->update(['status' => 'refunded']);
-                // Mecarvi Cash Settings → "Automatically Restore Wallet Payments"
-                if (($restored = \App\Services\MecarviCashService::restoreOrderWalletPayment($order, 'Order ' . ($currentStatusLower ?: $currentPayLower) . ' by admin')) > 0) {
-                    $meta = is_array($order->metadata) ? $order->metadata : [];
-                    $meta['wallet_restored_amount'] = round((float) ($meta['wallet_restored_amount'] ?? 0) + $restored, 2);
-                    $order->update(['metadata' => $meta]);
-                }
-                \App\Services\VoucherService::restoreForOrder(
-                    $order,
-                    optional($request->user())->id,
-                    optional($request->user())->name ?? 'Admin'
-                );
-                // Gift card share goes back to the same gift card(s), never to the wallet.
-                \App\Services\OrderTenderRefundService::restoreGiftCards(
-                    $order,
-                    null,
-                    'order ' . ($currentStatusLower ?: $currentPayLower) . ' by admin',
-                    optional($request->user())->id
-                );
-            }
-
-            // Handle Loyalty Points transitions based on status changes
-            if ($order->user_id) {
-                $currentStatus = strtolower((string) $order->status);
-                $currentPaymentStatus = strtolower((string) $order->payment_status);
-
-                // Determine which statuses trigger point release based on admin setting
-                $loyaltySettings = \App\Services\LoyaltyService::getSettings();
-                $availabilityTrigger = $loyaltySettings['point_availability_trigger'] ?? 'after_completed';
-
-                $releaseStatuses = match ($availabilityTrigger) {
-                    'after_payment'    => ['confirmed', 'payment_pending', 'processing', 'in_production', 'shipped', 'delivered', 'completed'],
-                    'after_production' => ['in_production', 'shipped', 'delivered', 'completed'],
-                    'after_shipped'    => ['shipped', 'delivered', 'completed'],
-                    'manual'           => [], // Admin releases manually only — no auto-trigger
-                    default            => ['delivered', 'completed'], // 'after_completed' (spec default)
-                };
-
-                // Award Points After Order Completion — prevents awarding points for unpaid or incomplete orders
-                if (!empty($releaseStatuses) && in_array($currentStatus, $releaseStatuses, true) && $currentPaymentStatus === 'paid') {
-                    // Only release if we're transitioning INTO an eligible state or payment was just marked paid
-                    if (!in_array($previousStatus, $releaseStatuses, true) || $previousPaymentStatus !== 'paid') {
-                        \App\Services\LoyaltyService::releasePendingPoints($order);
-                    }
-                } elseif (in_array($currentStatus, ['cancelled', 'voided', 'void'], true) || $currentPaymentStatus === 'voided') {
-                    // Reverse Points on Refunds, voided or Cancellations
-                    \App\Services\LoyaltyService::reverseOrderPoints($order, null, 'Order ' . ($currentStatus ?: 'cancelled') . ' by admin');
-                    \App\Services\LoyaltyService::restoreRedeemedPoints($order, 'Restored redeemed points due to admin order ' . ($currentStatus ?: 'cancellation'));
-                } elseif (in_array($currentStatus, ['refunded'], true) || in_array($currentPaymentStatus, ['refunded', 'partially_refunded'], true)) {
-                    // Reverse Points on Refunds, voided or Cancellations
-                    \App\Services\LoyaltyService::reverseOrderPoints($order, null, 'Order refund processed');
-                    \App\Services\LoyaltyService::restoreRedeemedPoints($order, 'Restored redeemed points due to order refund');
-                }
-            }
-
-            $order->statusEvents()->create([
-                'user_id' => optional($request->user())->id,
-                'status' => $request->status,
-                'label' => 'Status updated to ' . str_replace('_', ' ', $request->status),
-                'note' => $request->note,
-            ]);
-
-            $newStatus = strtolower((string) $request->status);
-            if ($previousStatus !== $newStatus) {
-                $channels = $this->shipmentChannels($order, $newStatus);
-                $eventKey = match ($newStatus) {
-                    'in_production' => 'order_in_production',
-                    'processing' => 'order_processing',
-                    'proof_ready' => 'order_proof_ready',
-                    'proof_revision' => 'order_proof_revision_requested',
-                    'approved' => 'order_proof_approved',
-                    'ready_for_pickup' => 'order_ready_for_pickup',
-                    'on_hold', 'hold' => 'order_on_hold',
-                    'shipped' => 'order_shipped',
-                    'out_for_delivery' => 'order_out_for_delivery',
-                    'delivered', 'completed' => 'order_delivered',
-                    'cancelled' => 'customer_order_cancellation',
-                    'refunded' => 'order_refunded',
-                    'declined' => 'order_declined',
-                    'delayed' => 'order_delayed',
-                    'confirmed' => 'order_confirmed',
-                    'pending_verification', 'verification' => 'order_verification_required',
-                    default => 'order_status_changed',
-                };
-
-                app(EmailNotificationService::class)->sendOrderEvent($eventKey, $order->fresh(['items', 'pickupLocation']), [
-                    'reason' => $request->note ?: 'Order status updated to ' . str_replace('_', ' ', $newStatus),
-                    'delay_reason' => $request->note ?: 'Scheduled processing update',
-                    'hold_reason' => $request->note ?: 'Order is temporarily on hold',
-                ], $channels);
-
-                if ($eventKey === 'customer_order_cancellation') {
-                    app(EmailNotificationService::class)->sendOrderEvent('order_cancelled', $order->fresh(['items']));
-                }
-            }
-
-            return response()->json([
-                'success' => true,
-                'message' => 'Order status updated.',
-                'data' => ['order' => $this->orderPayload($order->fresh(['user', 'items.product', 'proofs', 'verifications', 'statusEvents']))],
-            ]);
-        } catch (\Illuminate\Validation\ValidationException $e) {
-            throw $e;
-        } catch (\Exception $e) {
-            return response()->json(['success' => false, 'message' => 'Failed to update order.', 'error' => config('app.debug') ? $e->getMessage() : null], 500);
-        }
-    }
-
-    /** What the tracking window adds to the order: how it was handed over and who is told. */
-    private function shipmentDetails(Request $request, EcommerceOrder $order): array
-    {
-        $meta = is_array($order->metadata) ? $order->metadata : [];
-        $saved = is_array($meta['shipment'] ?? null) ? $meta['shipment'] : [];
-        foreach (['shipment_method' => 'method', 'handover' => 'handover'] as $input => $key) {
-            if ($request->exists($input)) {
-                $saved[$key] = $request->input($input) ?: null;
-            }
-        }
-        foreach (['notify_customer', 'notify_delivery'] as $key) {
-            if ($request->filled($key)) {
-                $saved[$key] = $request->boolean($key);
-            }
-        }
-        if ($request->exists('notify_channels')) {
-            $saved['channels'] = array_values(array_unique((array) $request->input('notify_channels')));
-        }
-
-        return $saved;
-    }
-
-    /** Channels for a shipping message; null means the normal channels (nothing was chosen for this order). */
-    private function shipmentChannels(EcommerceOrder $order, string $status): ?array
-    {
-        $shipment = is_array($order->metadata) ? ($order->metadata['shipment'] ?? null) : null;
-        $delivered = in_array($status, ['delivered', 'completed'], true);
-        if (! is_array($shipment) || ! array_key_exists('channels', $shipment)
-            || ! ($delivered || in_array($status, ['shipped', 'out_for_delivery'], true))) {
-            return null;
-        }
-
-        return ($shipment[$delivered ? 'notify_delivery' : 'notify_customer'] ?? true) ? $shipment['channels'] : [];
-    }
-
-    /** A finished order is not reopened, and a closed one stays closed. */
-    private function assertStatusChange(EcommerceOrder $order, string $to): void
-    {
-        $from = strtolower((string) $order->status);
-        $closed = ['cancelled', 'refunded', 'voided', 'void'];
-        if ($from === $to) {
-            return;
-        }
-        if (in_array($from, $closed, true) && ! in_array($to, $closed, true)) {
-            throw new \App\Exceptions\OrderRuleException('This order is closed ("' . $from . '") and cannot be reopened.');
-        }
-        if (in_array($from, ['delivered', 'completed'], true) && ! in_array($to, array_merge(['delivered', 'completed'], $closed), true)) {
-            throw new \App\Exceptions\OrderRuleException('This order was already delivered, so it cannot go back to "' . str_replace('_', ' ', $to) . '".');
-        }
-    }
-
-    /** Carrier, tracking number and delivery date, without changing the status. */
-    public function updateTracking(Request $request, $id)
-    {
-        $validated = $request->validate([
-            'tracking_carrier' => 'required|string|max:255',
-            'tracking_number' => 'required|string|max:255',
-            'tracking_url' => 'nullable|url:http,https|max:1000',
-            'estimated_delivery_at' => 'nullable|date',
-        ] + self::SHIPMENT_RULES);
         $order = $this->resolveOrder($id);
         if (! $order) {
             return response()->json(['success' => false, 'message' => 'Order not found.'], 404);
         }
-        if (! in_array(strtolower((string) $order->status), ['shipped', 'out_for_delivery', 'delivered', 'completed'], true)) {
+        $request->validate(['status' => ['required', 'string', 'max:60']]);
+        if (! array_key_exists(OrderStatus::normalize($request->status), OrderStatus::LABELS)) {
+            return response()->json(['success' => false, 'message' => 'Unknown order status.', 'errors' => ['status' => ['Unknown order status.']]], 422);
+        }
+
+        // Kept for the replacement guard: the same status with a new payment status.
+        if ($request->filled('payment_status') && OrderStatus::normalize($request->status) === OrderStatus::normalize($order->status)) {
+            return $this->changePaymentStatus($request, $order);
+        }
+
+        $result = app(OrderStatusChangeService::class)->change($order, $request, $request->user());
+
+        return response()->json([
+            'success' => true,
+            'message' => $result['message'],
+            'data' => ['order' => $this->orderPayload($result['order']->fresh(self::DETAIL))],
+        ]);
+    }
+
+    private function changePaymentStatus(Request $request, EcommerceOrder $order)
+    {
+        $data = $request->validate(['payment_status' => 'required|in:unpaid,paid,failed,refunded,partially_refunded,voided']);
+        if ($order->is_replacement) {
+            throw new OrderRuleException('The payment status of a complimentary replacement order cannot be changed.');
+        }
+        ReplacementOrderService::assertOriginalMayClose($order, (string) $order->status, $data['payment_status']);
+        $order->update(['payment_status' => $data['payment_status']]);
+        if (in_array($data['payment_status'], ['refunded', 'voided'], true)) {
+            app(OrderStatusChangeService::class)->releaseResources($order, 'payment ' . $data['payment_status'] . ' by admin', $request->user());
+        }
+
+        return response()->json(['success' => true, 'message' => 'Payment status updated.', 'data' => ['order' => $this->orderPayload($order->fresh(self::DETAIL))]]);
+    }
+
+    /** Update Payment Status: an admin records a payment status by hand, with the details why. */
+    public function updatePaymentStatus(Request $request, $id)
+    {
+        $order = $this->resolveOrder($id);
+        if (! $order) {
+            return response()->json(['success' => false, 'message' => 'Order not found.'], 404);
+        }
+        $data = $request->validate([
+            'payment_status' => ['required', \Illuminate\Validation\Rule::in(array_keys(OrderStatus::PAYMENT_LABELS))],
+            'note' => 'required|string|max:2000',
+            'attachment' => 'nullable|file|mimes:pdf,jpg,jpeg,png|max:10240',
+            'expected_status' => 'nullable|string|max:60',
+        ], ['note.required' => 'Enter the status details.']);
+        if ($order->is_replacement) {
+            throw new OrderRuleException('The payment status of a complimentary replacement order cannot be changed.');
+        }
+        $from = strtolower((string) $order->payment_status);
+        if (! empty($data['expected_status']) && strtolower($data['expected_status']) !== $from) {
+            throw new OrderRuleException('The payment status was changed to ' . OrderStatus::paymentLabel($from) . ' while you were editing. Please review it again.', 409);
+        }
+        if ($from === $data['payment_status']) {
+            throw new OrderRuleException('The payment status is already ' . OrderStatus::paymentLabel($from) . '.');
+        }
+        ReplacementOrderService::assertOriginalMayClose($order, (string) $order->status, $data['payment_status']);
+
+        $file = $request->hasFile('attachment') ? OrderStatusService::storeFile($order, $request->file('attachment'), 'payment') : null;
+        \Illuminate\Support\Facades\DB::transaction(function () use ($order, $from, $data, $request, $file) {
+            EcommerceOrder::$quietPaymentLog = true;
+            try {
+                $order->update(['payment_status' => $data['payment_status']]);
+            } finally {
+                EcommerceOrder::$quietPaymentLog = false;
+            }
+            $order->statusEvents()->create([
+                'user_id' => $request->user()?->id,
+                'status' => 'payment_' . $data['payment_status'],
+                'previous_status' => 'payment_' . ($from ?: 'unpaid'),
+                'label' => 'Payment Status: ' . OrderStatus::paymentLabel($data['payment_status']),
+                'note' => trim($data['note']),
+                'attachment_path' => $file['path'] ?? null,
+                'attachment_name' => $file['name'] ?? null,
+            ]);
+        });
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Payment status updated to ' . OrderStatus::paymentLabel($data['payment_status']) . '.',
+            'data' => ['order' => $this->orderPayload($order->fresh(self::DETAIL))],
+        ]);
+    }
+
+    /** Update After-Sales Status: kept apart from the order status. "none" clears it. */
+    public function updateAfterSalesStatus(Request $request, $id)
+    {
+        $order = $this->resolveOrder($id);
+        if (! $order) {
+            return response()->json(['success' => false, 'message' => 'Order not found.'], 404);
+        }
+        $data = $request->validate([
+            'after_sales_status' => ['required', \Illuminate\Validation\Rule::in(array_merge(array_keys(OrderStatus::AFTER_SALES_LABELS), ['none']))],
+            'note' => 'required|string|max:2000',
+            'attachment' => 'nullable|file|mimes:pdf,jpg,jpeg,png|max:10240',
+            'expected_status' => 'nullable|string|max:60',
+        ], ['note.required' => 'Enter the status details.']);
+        $to = $data['after_sales_status'] === 'none' ? null : $data['after_sales_status'];
+        $from = $order->after_sales_status;
+        if (array_key_exists('expected_status', $data) && $data['expected_status'] !== null && ($data['expected_status'] ?: null) !== $from && ! ($data['expected_status'] === 'none' && $from === null)) {
+            throw new OrderRuleException('The after-sales status was changed while you were editing. Please review it again.', 409);
+        }
+        if ($from === $to) {
+            throw new OrderRuleException('The after-sales status is already ' . (OrderStatus::afterSalesLabel($to) ?? 'empty') . '.');
+        }
+        $file = $request->hasFile('attachment') ? OrderStatusService::storeFile($order, $request->file('attachment'), 'aftersales') : null;
+        $order->setAfterSales($to, trim($data['note']), $request->user(), $file);
+
+        return response()->json([
+            'success' => true,
+            'message' => 'After-sales status updated to ' . (OrderStatus::afterSalesLabel($to) ?? 'No After-Sales Issue') . '.',
+            'data' => ['order' => $this->orderPayload($order->fresh(self::DETAIL))],
+        ]);
+    }
+
+    /** The Tracking Details form on an order that has shipped. It may also move the order on to Out for Delivery. */
+    public function updateTracking(Request $request, $id)
+    {
+        $order = $this->resolveOrder($id);
+        if (! $order) {
+            return response()->json(['success' => false, 'message' => 'Order not found.'], 404);
+        }
+        $data = $request->validate(OrderStatusChangeService::trackingRules() + ['status' => 'nullable|string|max:60']);
+        OrderStatusChangeService::assertTrackingChannels($data);
+        $current = OrderStatus::normalize($order->status);
+        if (! in_array($current, [OrderStatus::SHIPPED, OrderStatus::PARTIALLY_FULFILLED, OrderStatus::OUT_FOR_DELIVERY, OrderStatus::DELIVERED, OrderStatus::COMPLETED], true)) {
             return response()->json(['success' => false, 'message' => 'Tracking can be added once the order is shipped.'], 422);
         }
-        $changed = $order->tracking_carrier !== $validated['tracking_carrier'] || $order->tracking_number !== $validated['tracking_number'];
-        $tracking = \Illuminate\Support\Arr::only($validated, ['tracking_carrier', 'tracking_number', 'tracking_url', 'estimated_delivery_at']);
-        if (! empty($validated['shipped_at'])) {
-            $tracking['shipped_at'] = $validated['shipped_at'];
+        $actor = $request->user();
+        $changed = $order->tracking_carrier !== $data['tracking_carrier'] || $order->tracking_number !== $data['tracking_number'];
+        $update = OrderStatusChangeService::trackingUpdate($order, $data, OrderStatusChangeService::audit($request, $actor), $current);
+        if (! empty($data['shipped_at'])) {
+            $update['shipped_at'] = $data['shipped_at'];
         }
-        if ($shipment = $this->shipmentDetails($request, $order)) {
-            $tracking['metadata'] = array_merge(is_array($order->metadata) ? $order->metadata : [], ['shipment' => $shipment]);
-        }
-        $order->update($tracking);
-        $channels = $this->shipmentChannels($order, 'shipped');
-        if ($changed && $channels && ! in_array(strtolower((string) $order->status), ['delivered', 'completed'], true)) {
-            app(EmailNotificationService::class)->sendOrderEvent('order_shipped', $order->fresh(['items', 'pickupLocation']), [], $channels, false);
-        }
+        $order->update($update);
+        $order->logActivity('tracking_updated', 'Tracking Updated', 'Carrier: ' . $data['tracking_carrier'] . '. Tracking number: ' . $data['tracking_number'] . '.');
         if ($order->is_replacement && $order->replacementRequest) {
-            $order->replacementRequest->update(['replacement_tracking_carrier' => $validated['tracking_carrier'], 'replacement_tracking_number' => $validated['tracking_number']]);
-            $order->replacementRequest->recordAudit('tracking_updated', null, \Illuminate\Support\Arr::except($tracking, 'metadata'), $request->user());
+            $order->replacementRequest->update(['replacement_tracking_carrier' => $data['tracking_carrier'], 'replacement_tracking_number' => $data['tracking_number']]);
+            $order->replacementRequest->recordAudit('tracking_updated', null, ['carrier' => $data['tracking_carrier'], 'tracking_number' => $data['tracking_number']], $actor);
         }
-        $order->statusEvents()->create([
-            'user_id' => $request->user()?->id,
-            'status' => strtolower((string) $order->status),
-            'label' => 'Tracking updated',
-            'note' => $validated['tracking_carrier'] . ': ' . $validated['tracking_number'],
-        ]);
+        if ($changed && ! empty($data['notify_customer']) && ! in_array($current, [OrderStatus::DELIVERED, OrderStatus::COMPLETED], true)) {
+            app(EmailNotificationService::class)->sendOrderEvent('order_shipped', $order->fresh(['items', 'pickupLocation']), [], $data['notify_channels'], false);
+            $order->logActivity('customer_notified', 'Customer Notified', 'The new tracking number was sent by ' . implode(' and ', array_map(fn ($c) => $c === 'sms' ? 'SMS' : 'Email', $data['notify_channels'])) . '.', true);
+        }
+
+        $to = OrderStatus::normalize($data['status'] ?? $current);
+        if ($to !== $current) {
+            if ($to !== OrderStatus::OUT_FOR_DELIVERY) {
+                return response()->json(['success' => false, 'message' => 'Use Update Status for ' . OrderStatus::label($to) . '.'], 422);
+            }
+            $request->merge(['status' => $to, 'note' => 'Package out for delivery with ' . $data['tracking_carrier'] . ' (' . $data['tracking_number'] . ').']);
+            $result = app(OrderStatusChangeService::class)->change($order->fresh(), $request, $actor);
+            $order = $result['order'];
+        }
 
         return response()->json([
             'success' => true,
             'message' => 'Tracking saved.',
-            'data' => ['order' => $this->orderPayload($order->fresh(['user', 'items.product', 'proofs', 'verifications', 'statusEvents']))],
+            'data' => ['order' => $this->orderPayload($order->fresh(self::DETAIL))],
         ]);
     }
 
-    /**
-     * Add an admin note to the order
-     */
+    /** A staff note, or a reply to one, with an optional file. Staff only. */
     public function addNote(Request $request, $id)
     {
-        try {
-            $request->validate([
-                'note' => 'required|string|max:2000',
-            ]);
-
-            $order = $this->resolveOrder($id);
-            if (! $order) {
-                return response()->json(['success' => false, 'message' => 'Order not found.'], 404);
-            }
-
-            $meta = is_array($order->metadata) ? $order->metadata : [];
-            $adminNotes = is_array($meta['admin_notes'] ?? null) ? $meta['admin_notes'] : [];
-
-            $user = $request->user();
-            $noteEntry = [
-                'id' => uniqid('note_'),
-                'text' => trim((string) $request->note),
-                'author' => $user?->name ?? 'Admin',
-                'author_role' => $user?->role ? ucwords(str_replace('_', ' ', (string) $user->role)) : 'Admin',
-                'created_at' => now()->toIso8601String(),
-            ];
-
-            array_unshift($adminNotes, $noteEntry);
-            $meta['admin_notes'] = $adminNotes;
-
-            $order->update([
-                'metadata' => $meta,
-                'notes' => $order->notes ?: trim((string) $request->note),
-            ]);
-
-            $order->statusEvents()->create([
-                'user_id' => $user?->id,
-                'status' => $order->status,
-                'label' => 'Admin note added',
-                'note' => trim((string) $request->note),
-            ]);
-
-            return response()->json([
-                'success' => true,
-                'message' => 'Note added.',
-                'data' => ['order' => $this->orderPayload($order->fresh(['user', 'items.product', 'proofs.comments', 'verifications', 'statusEvents.user', 'transactions']))],
-            ]);
-        } catch (\Exception $e) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Failed to add note.',
-                'error' => config('app.debug') ? $e->getMessage() : null,
-            ], 500);
+        $data = $request->validate([
+            'note' => 'required|string|max:1000',
+            'parent_id' => 'nullable|integer',
+            'attachment' => 'nullable|file|mimes:pdf,jpg,jpeg,png|max:10240',
+        ]);
+        $order = $this->resolveOrder($id);
+        if (! $order) {
+            return response()->json(['success' => false, 'message' => 'Order not found.'], 404);
         }
+        $parent = null;
+        if (! empty($data['parent_id'])) {
+            $parent = $order->notes()->whereKey($data['parent_id'])->whereNull('parent_id')->first();
+            if (! $parent) {
+                return response()->json(['success' => false, 'message' => 'That note was not found on this order.'], 422);
+            }
+        }
+        $user = $request->user();
+        $file = $request->hasFile('attachment') ? OrderStatusService::storeFile($order, $request->file('attachment'), 'note') : null;
+        $order->notes()->create([
+            'parent_id' => $parent?->id,
+            'user_id' => $user?->id,
+            'author_name' => $user?->name ?: ($user?->email ?: 'Staff'),
+            'author_role' => \App\Models\EcommerceOrderStatusEvent::roleOf($user),
+            'body' => trim($data['note']),
+            'attachment_path' => $file['path'] ?? null,
+            'attachment_name' => $file['name'] ?? null,
+            'attachment_size' => $file['size'] ?? null,
+        ]);
+        $order->logActivity($parent ? 'note_reply_added' : 'note_added', $parent ? 'Note Reply Added' : 'Note Added', trim($data['note']), true);
+
+        return response()->json([
+            'success' => true,
+            'message' => $parent ? 'Reply added.' : 'Note added.',
+            'data' => ['order' => $this->orderPayload($order->fresh(self::DETAIL))],
+        ]);
     }
 
-    /**
-     * Delete order
-     */
+    /** Actions that happen in the browser (downloading or printing the invoice, ...) for the activity log. */
+    public function logActivity(Request $request, $id)
+    {
+        $actions = [
+            'invoice_downloaded' => 'Invoice Downloaded',
+            'invoice_printed' => 'Invoice Printed',
+            'receipt_downloaded' => 'Receipt Downloaded',
+            'packing_slip_printed' => 'Packing Slip Printed',
+            'order_printed' => 'Order Printed',
+            'order_exported' => 'Order Exported',
+            'tracking_link_opened' => 'Tracking Link Opened',
+            'artwork_downloaded' => 'Artwork Downloaded',
+            'customer_contacted' => 'Customer Contacted',
+        ];
+        $data = $request->validate([
+            'action' => ['required', \Illuminate\Validation\Rule::in(array_keys($actions))],
+            'details' => 'nullable|string|max:500',
+        ]);
+        $order = $this->resolveOrder($id);
+        if (! $order) {
+            return response()->json(['success' => false, 'message' => 'Order not found.'], 404);
+        }
+        $order->logActivity($data['action'], $actions[$data['action']], $data['details'] ?? null, true);
+
+        return response()->json(['success' => true]);
+    }
+
+    /** Private files of the status history (attachments, proof of delivery, note files): signed links only. */
+    public function file(Request $request, EcommerceOrder $order, string $file)
+    {
+        return OrderStatusService::fileResponse($order, $file);
+    }
+
+    /** Orders are never deleted: their history must stay. Cancel the order instead. */
     public function destroy($id)
     {
-        try {
-            $order = $this->resolveOrder($id);
-            if (! $order) {
-                return response()->json(['success' => false, 'message' => 'Order not found.'], 404);
-            }
-            $order->delete();
-            return response()->json(['success' => true, 'message' => 'Order deleted.']);
-        } catch (\Exception $e) {
-            return response()->json(['success' => false, 'message' => 'Failed to delete order.'], 500);
-        }
+        return response()->json(['success' => false, 'message' => 'Orders cannot be deleted, so their history is kept. Cancel the order instead.'], 403);
     }
 
     /**
@@ -535,11 +375,12 @@ class AdminOrderController extends Controller
     {
         try {
             $total = EcommerceOrder::count();
-            $pending = EcommerceOrder::whereIn('status', ['pending', 'payment_pending', 'confirmed'])->count();
-            $processing = EcommerceOrder::whereIn('status', ['processing', 'in_production', 'quality_control', 'ready_for_pickup', 'proof_ready', 'proof_revision', 'approved'])->count();
-            $shipped = EcommerceOrder::whereIn('status', ['shipped', 'out_for_delivery'])->count();
-            $delivered = EcommerceOrder::whereIn('status', ['delivered', 'completed'])->count();
-            $cancelled = EcommerceOrder::whereIn('status', ['cancelled', 'refunded', 'voided', 'void'])->count();
+            $count = fn (string $group) => EcommerceOrder::whereIn('status', self::statusGroup($group))->count();
+            $pending = $count('pending');
+            $processing = $count('processing');
+            $shipped = $count('shipped');
+            $delivered = $count('delivered');
+            $cancelled = $count('cancelled');
             $revenue = (float) EcommerceOrder::whereIn('status', ['delivered', 'completed'])->sum('total_amount');
 
             return response()->json([
@@ -558,6 +399,23 @@ class AdminOrderController extends Controller
         } catch (\Exception $e) {
             return response()->json(['success' => false, 'message' => 'Failed to get stats.'], 500);
         }
+    }
+
+    /** The list tabs: each groups several statuses; an exact status filters on itself. */
+    private static function statusGroup(string $group): array
+    {
+        return match ($group) {
+            'pending' => ['pending', 'payment_pending'],
+            'processing' => array_merge(
+                array_values(array_diff(OrderStatus::BEFORE_PRODUCTION, ['pending', 'payment_pending'])),
+                OrderStatus::PRODUCTION,
+                [OrderStatus::PREPARING, OrderStatus::READY_FOR_PICKUP, OrderStatus::ON_HOLD, 'on_hold_awaiting_return']
+            ),
+            'shipped' => [OrderStatus::SHIPPED, OrderStatus::IN_TRANSIT, OrderStatus::OUT_FOR_DELIVERY, OrderStatus::DELIVERY_EXCEPTION, OrderStatus::RETURNED_TO_SENDER, OrderStatus::PARTIALLY_FULFILLED],
+            'delivered', 'completed' => [OrderStatus::DELIVERED, OrderStatus::PICKED_UP, OrderStatus::COMPLETED],
+            'cancelled' => ['cancelled', 'refunded', 'voided', 'void'],
+            default => [OrderStatus::normalize($group)],
+        };
     }
 
     private function orderPayload(EcommerceOrder $order): array
@@ -710,7 +568,7 @@ class AdminOrderController extends Controller
             'shipped_at' => optional($order->shipped_at)->toIso8601String(),
             'delivered_at' => optional($order->delivered_at)->toIso8601String(),
             'notes' => $order->notes,
-            'admin_notes' => is_array($meta['admin_notes'] ?? null) ? $meta['admin_notes'] : [],
+            'admin_notes' => $order->notes()->whereNull('parent_id')->latest('id')->get()->map(fn ($n) => OrderStatusService::notePayload($order, $n))->values(),
             'metadata' => $order->metadata,
             'packaging_option' => isset($meta['packaging_option']) ? $meta['packaging_option'] : 'Standard Packaging',
             'packaging_mode' => isset($meta['packaging_mode']) ? $meta['packaging_mode'] : 'together',
@@ -751,16 +609,7 @@ class AdminOrderController extends Controller
                 'updated_at' => optional($p->updated_at)->toIso8601String(),
             ])->values() : [],
             'verifications' => $order->verifications ? $order->verifications->map(fn ($v) => \App\Services\OrderVerificationService::adminPayload($v->setRelation('order', null)))->values() : [],
-            'status_events' => $order->statusEvents ? $order->statusEvents->map(fn ($ev) => [
-                'id' => $ev->id,
-                'order_id' => $ev->order_id,
-                'user_id' => $ev->user_id,
-                'user_name' => $ev->user?->name ?? null,
-                'status' => $ev->status,
-                'label' => $ev->label,
-                'note' => $ev->note,
-                'created_at' => optional($ev->created_at)->toIso8601String(),
-            ])->values() : [],
-        ];
+            'status_events' => $order->statusEvents ? $order->statusEvents->map(fn ($ev) => OrderStatusService::eventPayload($order, $ev))->values() : [],
+        ] + OrderStatusService::adminExtras($order);
     }
 }
