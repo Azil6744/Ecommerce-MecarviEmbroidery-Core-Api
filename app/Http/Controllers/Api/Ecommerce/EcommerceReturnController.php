@@ -428,6 +428,33 @@ class EcommerceReturnController extends Controller
         ]);
     }
 
+    /** Shared by return and replacement return-tracking uploads (the customer's tracking popup). */
+    public static function trackingRules(): array
+    {
+        return [
+            'carrier' => ['required', 'string', 'max:100'],
+            'tracking_number' => ['required', 'string', 'min:4', 'max:60', 'regex:/^[A-Za-z0-9 \-]+$/'],
+            'shipping_date' => ['required', 'date', 'before_or_equal:today'],
+            'estimated_delivery' => ['nullable', 'date', 'after_or_equal:shipping_date'],
+            'files' => ['nullable', 'array', 'max:5'],
+            'customer_confirmed' => ['accepted'],
+        ];
+    }
+
+    public static function trackingMessages(): array
+    {
+        return [
+            'carrier.required' => 'Please choose the courier / shipping carrier.',
+            'tracking_number.required' => 'Please enter the tracking number.',
+            'tracking_number.regex' => 'The tracking number can only contain letters, numbers, spaces and dashes.',
+            'shipping_date.required' => 'Please enter the date you shipped the item.',
+            'shipping_date.before_or_equal' => 'The shipping date cannot be in the future.',
+            'estimated_delivery.after_or_equal' => 'The estimated delivery cannot be before the shipping date.',
+            'files.max' => 'You can upload up to 5 files.',
+            'customer_confirmed.accepted' => 'Please confirm the customer declaration.',
+        ];
+    }
+
     public function uploadTracking(Request $request, $id)
     {
         $item = $this->resolveReturn($id);
@@ -444,27 +471,28 @@ class EcommerceReturnController extends Controller
             return response()->json(['success' => false, 'message' => 'Tracking can be added once your return is approved.'], 422);
         }
 
-        $validated = $request->validate([
-            'carrier' => ['nullable', 'string', 'max:100'],
-            'tracking_carrier' => ['nullable', 'string', 'max:100'],
-            'tracking_number' => ['required', 'string', 'max:255'],
-            'shipping_date' => ['nullable', 'string', 'max:100'],
-            'estimated_delivery' => ['nullable', 'string', 'max:100'],
-            'files' => ['nullable'],
-            'customer_confirmed' => ['nullable'],
-        ]);
+        $request->merge(['carrier' => $request->input('carrier') ?: $request->input('tracking_carrier')]);
+        $validated = $request->validate(self::trackingRules(), self::trackingMessages());
 
-        $carrier = $validated['carrier'] ?? $validated['tracking_carrier'] ?? 'Carrier not stated';
-        $trackingNumber = $validated['tracking_number'];
-        $shippingDate = !empty($validated['shipping_date']) ? date('Y-m-d', strtotime($validated['shipping_date'])) : date('Y-m-d');
-        $estimatedDelivery = !empty($validated['estimated_delivery']) ? date('Y-m-d', strtotime($validated['estimated_delivery'])) : null;
-        $confirmed = filter_var($validated['customer_confirmed'] ?? true, FILTER_VALIDATE_BOOLEAN);
+        $carrier = trim($validated['carrier']);
+        $trackingNumber = trim($validated['tracking_number']);
+        $shippingDate = \Illuminate\Support\Carbon::parse($validated['shipping_date'])->format('Y-m-d');
+        $estimatedDelivery = !empty($validated['estimated_delivery']) ? \Illuminate\Support\Carbon::parse($validated['estimated_delivery'])->format('Y-m-d') : null;
+        $confirmed = true;
 
         $uploadedLabels = (array) ($item->return_shipping_label_urls ?: []);
         $uploadedReceipts = (array) ($item->return_receipt_urls ?: []);
 
-        // Real files only; links and other text are ignored.
-        $uploadedReceipts = array_merge($uploadedReceipts, \App\Services\ReplacementEvidenceService::store($request, 5, 'returns'));
+        // A shipping label or receipt is required: JPG, PNG or PDF, up to 5 files of 5 MB.
+        $newDocuments = \App\Services\ReplacementEvidenceService::storeShippingDocuments($request, 5, 'returns');
+        if (! $newDocuments && ! $uploadedLabels && ! $uploadedReceipts) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Please upload your shipping label or receipt.',
+                'errors' => ['files' => ['Please upload your shipping label or receipt.']],
+            ], 422);
+        }
+        $uploadedReceipts = array_merge($uploadedReceipts, $newDocuments);
 
         $uploadedLabels = array_values(array_unique(array_filter($uploadedLabels)));
         $uploadedReceipts = array_values(array_unique(array_filter($uploadedReceipts)));
@@ -628,9 +656,8 @@ class EcommerceReturnController extends Controller
                 if (! $settings['allowCustomizedProductReturns']) {
                     return "{$item->product_name} is customized and cannot be returned.";
                 }
-                $allowed = array_map('strtolower', (array) $settings['allowedCustomizedReasons']);
-                $itemReason = strtolower(trim((string) (($row['reason'] ?? null) ?: $reason)));
-                if ($allowed && ! in_array($itemReason, $allowed, true)) {
+                $itemReason = (string) (($row['reason'] ?? null) ?: $reason);
+                if (! \App\Services\ReturnSettingsService::reasonAllowedForCustomized($itemReason, (array) $settings['allowedCustomizedReasons'])) {
                     return "{$item->product_name} is customized and cannot be returned for this reason.";
                 }
             } elseif (! $settings['allowStandardProductReturns']) {
@@ -898,7 +925,13 @@ class EcommerceReturnController extends Controller
                 'created_at' => optional($order->created_at)->toIso8601String(),
                 'items' => $order->items,
             ] : null,
-            'return_items' => $items,
+            // Items saved without a picture get the product's own image (as the approved view does).
+            'return_items' => array_map(function ($it, $idx) use ($approvedItems) {
+                if (empty($it['image']) && ! empty($approvedItems[$idx]['image'])) {
+                    $it['image'] = $approvedItems[$idx]['image'];
+                }
+                return $it;
+            }, array_values($items), array_keys(array_values($items))),
             'approved_view_data' => $approvedViewData,
             'customer_refund_modal_data' => $customerRefundModalData,
         ];

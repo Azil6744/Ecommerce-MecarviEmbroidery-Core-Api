@@ -56,10 +56,40 @@ class OrderStatusChangeService
         'Customer asked to proceed.', 'Other',
     ];
 
+    /** The Quality Control inspection checklist, in the order of the design. */
+    public const QC_CHECKLIST = [
+        'artwork' => ['Artwork/Design Accuracy', 'Match, Spelling, Placement'],
+        'embroidery' => ['Embroidery Quality', 'Stitching, Density, Alignment'],
+        'color' => ['Color Accuracy', 'Thread Match & Consistency'],
+        'size' => ['Size & Placement', 'Position, Dimensions, Proportions'],
+        'material' => ['Material & Finish', 'Fabric, Cleanliness, Trim'],
+        'quantity' => ['Quantity Verification', 'Count & Order Accuracy'],
+        'packaging' => ['Packaging & Labeling', 'Proper Packaging, Labels, Order Info'],
+    ];
+
+    /** QC result => [label, description, final status]. */
+    public const QC_RESULTS = [
+        'passed' => ['QC Passed', 'Meets all quality standards.', 'Approved'],
+        'rework' => ['Needs Rework', 'Corrections required before moving forward.', 'Rework Required'],
+        'failed' => ['QC Failed', 'Does not meet quality standards.', 'Rejected'],
+    ];
+
+    /** Next actions offered for each QC result. */
+    public const QC_NEXT_ACTIONS = [
+        'passed' => ['Move to Fulfillment', 'Ready for Pick Up', 'Hold for Final Review'],
+        'rework' => ['Return to Production for Rework', 'Re-inspect After Corrections', 'Contact Customer'],
+        'failed' => ['Remake Order', 'Contact Customer', 'Place Order On Hold', 'Escalate to Manager'],
+    ];
+
+    public const QC_MAX_FILES = 10;
+
     /** Choices the admin popups show. */
     public static function choices(): array
     {
         return [
+            'qc_checklist' => array_map(fn ($v, $k) => ['key' => $k, 'label' => $v[0], 'hint' => $v[1]], self::QC_CHECKLIST, array_keys(self::QC_CHECKLIST)),
+            'qc_results' => array_map(fn ($v, $k) => ['value' => $k, 'label' => $v[0], 'description' => $v[1]], self::QC_RESULTS, array_keys(self::QC_RESULTS)),
+            'qc_next_actions' => self::QC_NEXT_ACTIONS,
             'cancel_reasons' => self::CANCEL_REASONS,
             'refund_actions' => self::pairs(self::REFUND_ACTIONS),
             'refund_methods' => self::pairs(self::REFUND_METHODS),
@@ -117,6 +147,7 @@ class OrderStatusChangeService
                 $to === OrderStatus::ON_HOLD => $this->hold($order, $from, $data, $audit, $request, $actor),
                 $resuming => $this->release($order, $from, $to, $data, $audit, $request, $actor),
                 $to === OrderStatus::DELIVERED => $this->deliver($order, $from, $data, $audit, $request, $actor),
+                $to === OrderStatus::QUALITY_CONTROL => $this->inspect($order, $from, $data, $audit, $request, $actor),
                 default => $this->move($order, $from, $to, $data, $request, $actor),
             };
         } finally {
@@ -190,6 +221,51 @@ class OrderStatusChangeService
                 'delivery_notes' => ['nullable', 'string', 'max:1000'],
                 'proof' => $file,
             ]);
+        }
+
+        if ($to === OrderStatus::QUALITY_CONTROL) {
+            $checklist = $request->input('checklist');
+            if (is_string($checklist)) {
+                $request->merge(['checklist' => json_decode($checklist, true) ?: []]);
+            }
+            $rules = [
+                'qc_result' => ['required', Rule::in(array_keys(self::QC_RESULTS))],
+                'next_action' => ['required', 'string', 'max:120'],
+                'note' => ['required', 'string', 'max:1000'],
+                'inspected_by' => ['required', 'string', 'max:120'],
+                'inspected_date' => ['required', 'date', 'before_or_equal:tomorrow'],
+                'inspected_time' => ['required', 'date_format:H:i'],
+                'inspected_at' => ['nullable', 'date'],
+                'timezone' => ['nullable', 'string', 'max:10'],
+                'checklist' => ['required', 'array'],
+                'attachments' => ['nullable', 'array', 'max:' . self::QC_MAX_FILES],
+                'attachments.*' => ['file', 'mimes:pdf,jpg,jpeg,png', 'max:10240'],
+            ];
+            foreach (array_keys(self::QC_CHECKLIST) as $key) {
+                $rules['checklist.' . $key] = ['required', Rule::in(['pass', 'fail'])];
+            }
+            $data = $request->validate($rules, [
+                'qc_result.required' => 'Select the quality control result.',
+                'next_action.required' => 'Select the next action.',
+                'note.required' => 'Enter the quality control notes.',
+                'inspected_by.required' => 'Enter who inspected the order.',
+                'inspected_date.required' => 'Select the inspected date.',
+                'inspected_time.required' => 'Select the inspected time.',
+                'checklist.*.required' => 'Mark every checklist item as Pass or Fail.',
+                'attachments.max' => 'Attach up to ' . self::QC_MAX_FILES . ' files.',
+            ]);
+            if (! in_array($data['next_action'], self::QC_NEXT_ACTIONS[$data['qc_result']], true)) {
+                throw new OrderRuleException('Select a next action that fits the QC result.');
+            }
+            $failed = array_keys(array_filter($data['checklist'], fn ($v) => $v === 'fail'));
+            if ($data['qc_result'] === 'passed' && $failed) {
+                throw new OrderRuleException('QC Passed needs every checklist item to pass. Choose Needs Rework or QC Failed.');
+            }
+            if ($data['qc_result'] !== 'passed' && ! $failed) {
+                throw new OrderRuleException('Mark the checklist items that failed for ' . self::QC_RESULTS[$data['qc_result']][0] . '.');
+            }
+
+            return $data;
         }
 
         if (OrderStatusService::needsTracking($order, $to)) {
@@ -429,6 +505,60 @@ class OrderStatusChangeService
         }
 
         return ['order' => $order, 'message' => 'Delivery confirmed.'];
+    }
+
+    /** Quality Control: the inspection is saved on the order; its details stay in the staff-only log. */
+    private function inspect(EcommerceOrder $order, string $from, array $data, array $audit, Request $request, User $actor): array
+    {
+        $inspectedAt = ! empty($data['inspected_at'])
+            ? \Illuminate\Support\Carbon::parse($data['inspected_at'])
+            : \Illuminate\Support\Carbon::parse($data['inspected_date'] . ' ' . $data['inspected_time']);
+        if ($inspectedAt->isAfter(now()->addMinutes(5))) {
+            throw new OrderRuleException('The inspected date and time cannot be in the future.');
+        }
+        $files = [];
+        foreach ((array) $request->file('attachments', []) as $file) {
+            $files[] = OrderStatusService::storeFile($order, $file, 'qc');
+        }
+        [$resultLabel, , $finalStatus] = self::QC_RESULTS[$data['qc_result']];
+        $checklist = [];
+        foreach (self::QC_CHECKLIST as $key => [$label, $hint]) {
+            $checklist[] = ['key' => $key, 'label' => $label, 'hint' => $hint, 'result' => $data['checklist'][$key]];
+        }
+        $failed = array_column(array_filter($checklist, fn ($c) => $c['result'] === 'fail'), 'label');
+        $qc = [
+            'result' => $data['qc_result'],
+            'result_label' => $resultLabel,
+            'final_status' => $finalStatus,
+            'next_action' => $data['next_action'],
+            'checklist' => $checklist,
+            'notes' => $data['note'],
+            'inspected_by' => $data['inspected_by'],
+            'inspected_date' => $data['inspected_date'],
+            'inspected_time' => $data['inspected_time'],
+            'timezone' => $data['timezone'] ?? null,
+            'inspected_at' => $inspectedAt->toIso8601String(),
+            'production_stage' => OrderStatus::label($from),
+            'attachments' => $files,
+            'audit' => $audit,
+        ];
+
+        DB::transaction(function () use ($order, $from, $actor, &$qc, $resultLabel, $failed) {
+            $this->record($order, $from, OrderStatus::QUALITY_CONTROL, OrderStatus::label(OrderStatus::QUALITY_CONTROL), 'Your order is going through our quality control inspection.', $actor);
+            $event = $order->logActivity('qc_inspection', 'Quality control: ' . $resultLabel,
+                trim('Inspected by ' . $qc['inspected_by'] . '. Next action: ' . $qc['next_action'] . '.'
+                    . ($failed ? ' Failed: ' . implode(', ', $failed) . '.' : '') . ' ' . $qc['notes']), true, $actor);
+            $qc['reference'] = 'QC-' . now()->format('Y') . '-' . str_pad((string) $event->id, 5, '0', STR_PAD_LEFT);
+            $meta = (array) ($order->metadata ?? []);
+            $meta['quality_control'] = $qc;
+            $meta['qc_history'] = array_values(array_merge((array) ($meta['qc_history'] ?? []), [$qc]));
+            $order->update(['status' => OrderStatus::QUALITY_CONTROL, 'metadata' => $meta]);
+        });
+        if ($from !== OrderStatus::QUALITY_CONTROL) {
+            $this->notify($order, OrderStatus::QUALITY_CONTROL, 'Your order is going through our quality control inspection.');
+        }
+
+        return ['order' => $order, 'message' => 'Quality control saved: ' . $resultLabel . ' (' . $qc['reference'] . ').'];
     }
 
     private function hold(EcommerceOrder $order, string $from, array $data, array $audit, Request $request, User $actor): array

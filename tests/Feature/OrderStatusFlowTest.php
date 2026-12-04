@@ -60,6 +60,50 @@ class OrderStatusFlowTest extends TestCase
         return $this->actAs($admin)->putJson("/api/ecommerce/admin/orders/{$order->id}/status", ['status' => $status] + $data);
     }
 
+    private function qc(array $override = []): array
+    {
+        return $override + [
+            'qc_result' => 'passed', 'next_action' => 'Move to Fulfillment', 'note' => 'All good.', 'inspected_by' => 'David Reynolds',
+            'inspected_date' => now()->toDateString(), 'inspected_time' => now()->subMinutes(2)->format('H:i'),
+            'checklist' => array_fill_keys(['artwork', 'embroidery', 'color', 'size', 'material', 'quantity', 'packaging'], 'pass'),
+        ];
+    }
+
+    public function test_quality_control_inspection(): void
+    {
+        $admin = $this->user('super_admin');
+        $customer = $this->user('customer');
+        $order = $this->order($customer, 'production_complete');
+
+        $this->to($admin, $order, 'quality_control', ['note' => 'x'])->assertStatus(422); // the inspection is required
+        $failed = $this->qc()['checklist'];
+        $failed['color'] = 'fail';
+        $this->to($admin, $order, 'quality_control', $this->qc(['checklist' => $failed]))->assertStatus(422); // passed needs every item to pass
+        $this->to($admin, $order, 'quality_control', $this->qc(['qc_result' => 'rework']))->assertStatus(422); // rework needs a failed item
+        $this->to($admin, $order, 'quality_control', $this->qc(['qc_result' => 'rework', 'checklist' => $failed]))->assertStatus(422); // next action must fit
+        $this->to($admin, $order, 'quality_control', $this->qc(['inspected_date' => now()->addDays(3)->toDateString()]))->assertStatus(422);
+
+        $res = $this->actAs($admin)->put("/api/ecommerce/admin/orders/{$order->id}/status", $this->qc([
+            'status' => 'quality_control', 'qc_result' => 'rework', 'next_action' => 'Return to Production for Rework',
+            'checklist' => json_encode($failed), 'note' => 'Thread colour off on the logo.',
+            'attachments' => [UploadedFile::fake()->image('front.jpg'), UploadedFile::fake()->create('report.pdf', 100, 'application/pdf')],
+        ]), ['Accept' => 'application/json'])->assertOk();
+        $qc = $res->json('data.order.quality_control');
+        $this->assertSame('quality_control', $order->fresh()->status);
+        $this->assertSame('Rework Required', $qc['final_status']);
+        $this->assertSame('Production Complete', $qc['production_stage']);
+        $this->assertMatchesRegularExpression('/^QC-\d{4}-\d{5}$/', $qc['reference']);
+        $this->assertSame('fail', collect($qc['checklist'])->firstWhere('key', 'color')['result']);
+        $this->assertCount(2, $qc['attachments']);
+        $url = $qc['attachments'][0]['url'];
+        $this->get(parse_url($url, PHP_URL_PATH) . '?' . parse_url($url, PHP_URL_QUERY))->assertOk();
+
+        // The findings stay with staff: internal log line, hidden from the customer's order.
+        $this->assertTrue((bool) EcommerceOrderStatusEvent::where('order_id', $order->id)->where('status', 'qc_inspection')->value('is_internal'));
+        $mine = $this->actAs($customer)->getJson("/api/ecommerce/orders/{$order->id}")->assertOk();
+        $this->assertStringNotContainsString('Thread colour off', $mine->getContent());
+    }
+
     public function test_any_status_can_be_chosen_with_required_details(): void
     {
         $admin = $this->user('super_admin');
@@ -89,7 +133,7 @@ class OrderStatusFlowTest extends TestCase
         $this->assertSame(null, EcommerceOrderStatusEvent::where('order_id', $order->id)->where('status', 'confirmed')->value('user_id')); // a system change
 
         foreach (['in_production', 'production_complete', 'quality_control', 'preparing_for_shipment'] as $status) {
-            $this->to($admin, $order, $status, $note + ['expected_status' => $order->fresh()->status])->assertOk();
+            $this->to($admin, $order, $status, ($status === 'quality_control' ? $this->qc() : $note) + ['expected_status' => $order->fresh()->status])->assertOk();
         }
         $this->to($admin, $order, 'processing', $note + ['expected_status' => 'processing'])->assertStatus(409); // stale screen
 

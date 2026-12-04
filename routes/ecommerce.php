@@ -92,6 +92,11 @@ Route::prefix('ecommerce')->group(function () {
         ->middleware('central.auth:optional');
     Route::post('/product-reviews', [\App\Http\Controllers\Api\Ecommerce\EcommerceReviewController::class, 'publicStore'])
         ->middleware('central.auth');
+    // Write a Review popup: every product of one delivered order, sent together.
+    Route::get('/order-reviews/{orderNumber}', [\App\Http\Controllers\Api\Ecommerce\EcommerceReviewController::class, 'orderStatus'])
+        ->middleware('central.auth');
+    Route::post('/order-reviews/{orderNumber}', [\App\Http\Controllers\Api\Ecommerce\EcommerceReviewController::class, 'storeForOrder'])
+        ->middleware('central.auth');
     Route::get('/products/{product}/can-review', [\App\Http\Controllers\Api\Ecommerce\EcommerceReviewController::class, 'canReview'])
         ->middleware('central.auth:optional');
     Route::get('/product-questions', [\App\Http\Controllers\Api\Ecommerce\EcommerceProductQuestionController::class, 'index'])

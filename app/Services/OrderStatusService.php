@@ -258,6 +258,10 @@ class OrderStatusService
             $hold['held_from_label'] = OrderStatus::label($hold['held_from'] ?? null);
         }
         $cancellation = is_array($meta['cancellation'] ?? null) ? $meta['cancellation'] : null;
+        $qc = is_array($meta['quality_control'] ?? null) ? $meta['quality_control'] : null;
+        if ($qc) {
+            $qc['attachments'] = array_values(array_filter(array_map($file, (array) ($qc['attachments'] ?? []))));
+        }
 
         static $shipFrom = null;
         $shipFrom ??= \App\Models\StorePickupLocation::query()->orderBy('id')->get(['name', 'address'])
@@ -282,6 +286,7 @@ class OrderStatusService
             'delivery_confirmation' => self::deliveryPayload($order),
             'cancellation' => $cancellation,
             'hold' => $hold,
+            'quality_control' => $qc,
             'shipment' => is_array($meta['shipment'] ?? null) ? $meta['shipment'] : null,
             'tracking_history' => array_values((array) ($meta['tracking_history'] ?? [])),
             'notes_thread' => $order->notes()->whereNull('parent_id')->with('replies')->latest('id')->get()

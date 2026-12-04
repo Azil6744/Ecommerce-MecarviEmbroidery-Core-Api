@@ -112,8 +112,41 @@ class ReturnSettingsService
         return false;
     }
 
+    /**
+     * The Request a Return popup offers short reasons; each one stands for these admin reasons,
+     * so photo rules and the customized-product reason list still apply to it.
+     */
+    public const REASON_ALIASES = [
+        'wrong size' => ['wrong size received'],
+        'wrong style/item' => ['wrong item received'],
+        'wrong color' => ['wrong color received'],
+        'defective / damaged' => ['item arrived damaged', 'product defect'],
+        'quality issue' => ['product defect'],
+        'production error' => [
+            'embroidery error', 'incorrect logo/design', 'incorrect logo/design embroidered', 'incorrect placement',
+            'incorrect spelling/text', 'item does not match approved proof',
+        ],
+    ];
+
+    /** The reason itself (lower case) plus the admin reasons it stands for. */
+    public static function reasonKeys(string $reason): array
+    {
+        $key = strtolower(trim($reason));
+
+        return array_values(array_unique([$key, ...(self::REASON_ALIASES[$key] ?? [])]));
+    }
+
+    /** Whether a customized product may be returned for this reason under the admin's list. */
+    public static function reasonAllowedForCustomized(string $reason, array $allowed): bool
+    {
+        $allowed = array_map(fn ($r) => strtolower(trim((string) $r)), $allowed);
+
+        return ! $allowed || (bool) array_intersect(self::reasonKeys($reason), $allowed);
+    }
+
     public static function needsEvidence(string $reason): bool
     {
-        return (bool) self::get()['requirePhotoEvidence'] && in_array(strtolower(trim($reason)), self::EVIDENCE_REASONS, true);
+        return (bool) self::get()['requirePhotoEvidence']
+            && (bool) array_intersect(self::reasonKeys($reason), self::EVIDENCE_REASONS);
     }
 }

@@ -88,6 +88,43 @@ class ReturnWorkflowTest extends TestCase
         $this->submit($c, $order)->assertStatus(422); // all units already in a return
     }
 
+    public function test_request_a_return_popup_payload_and_reasons(): void
+    {
+        $c = $this->user('customer');
+        $order = $this->order($c);
+        $id = $order->items()->first()->id;
+        // Exactly what the Request a Return popup sends.
+        $popup = fn (string $reason, array $photos = []) => [
+            'order_id' => $order->id, 'order_number' => $order->order_number, 'reason' => $reason,
+            'return_items' => [['order_item_id' => $id, 'product_name' => 'Hoodie', 'product_sku' => 'H', 'variant' => 'Black', 'quantity' => 1, 'unit_price' => 50, 'price' => 50, 'reason' => $reason, 'image' => '']],
+            'condition' => 'unworn', 'item_condition' => 'unworn', 'resolution' => 'wallet', 'return_method' => 'drop',
+            'customer_notes' => 'Too small', 'additional_details' => 'Too small', 'refund_amount' => 50, 'photos' => $photos,
+        ];
+
+        // Fault reasons from the popup still need photos.
+        foreach (['Defective / Damaged', 'Production Error', 'Wrong Style/Item', 'Quality Issue'] as $reason) {
+            $this->actAs($c)->postJson('/api/ecommerce/returns', $popup($reason))->assertStatus(422);
+        }
+        $this->actAs($c)->postJson('/api/ecommerce/returns', $popup('Wrong Size'))->assertCreated()
+            ->assertJsonPath('data.reason', 'Wrong Size');
+        $r = EcommerceReturn::latest('id')->first();
+        $this->assertSame(['wallet', 'unworn', 'drop', 'Too small'], [$r->resolution, $r->item_condition, $r->return_method, $r->customer_notes]);
+        $this->assertEquals(50, $r->refund_amount);
+
+        // A customized item follows the admin's reason list through the popup's short reasons.
+        ReturnSettingsService::save(['allowedCustomizedReasons' => ['Product defect', 'Embroidery error']]);
+        $custom = $this->order($c);
+        $custom->items()->first()->update(['product_options' => ['embroidery_type' => 'flat']]);
+        $cid = $custom->items()->first()->id;
+        $send = fn (string $reason) => $this->actAs($c)->postJson('/api/ecommerce/returns', [
+            'order_id' => $custom->id, 'reason' => $reason, 'photos' => [$this->photo()],
+            'return_items' => [['order_item_id' => $cid, 'quantity' => 1, 'reason' => $reason]],
+        ]);
+        $send('Wrong Size')->assertStatus(422);
+        $send('Defective / Damaged')->assertCreated();
+        $send('Production Error')->assertCreated();
+    }
+
     public function test_settings_are_saved_and_enforced(): void
     {
         $admin = $this->user('super_admin');
@@ -134,7 +171,12 @@ class ReturnWorkflowTest extends TestCase
         $this->actAs($admin)->postJson("{$url}/approve", ['is_return_authorization' => true, 'who_pays_shipping' => 'mecarvi', 'return_window_days' => 10])->assertOk();
         $this->actAs($c)->postJson("{$mine}/cancel")->assertStatus(422);
         $this->actAs($other)->postJson("{$mine}/tracking", ['carrier' => 'UPS', 'tracking_number' => '1'])->assertStatus(403);
-        $this->actAs($c)->postJson("{$mine}/tracking", ['carrier' => 'UPS', 'tracking_number' => '1'])->assertOk()->assertJsonPath('data.status', 'item_returned');
+        $ship = ['carrier' => 'UPS', 'tracking_number' => '1Z999AA1', 'shipping_date' => now()->toDateString(), 'customer_confirmed' => true];
+        // Every field marked * in the popup is required, plus a label or receipt.
+        $this->actAs($c)->postJson("{$mine}/tracking", ['carrier' => 'UPS', 'tracking_number' => '1Z999AA1'])->assertStatus(422)->assertJsonValidationErrors(['shipping_date', 'customer_confirmed']);
+        $this->actAs($c)->postJson("{$mine}/tracking", $ship)->assertStatus(422)->assertJsonValidationErrors('files');
+        $this->actAs($c)->postJson("{$mine}/tracking", array_merge($ship, ['shipping_date' => now()->addDays(3)->toDateString(), 'files' => [$this->photo()]]))->assertStatus(422)->assertJsonValidationErrors('shipping_date');
+        $this->actAs($c)->postJson("{$mine}/tracking", $ship + ['files' => [$this->photo()]])->assertOk()->assertJsonPath('data.status', 'item_returned');
         $this->actAs($admin)->postJson("{$url}/receive")->assertOk();
 
         $inspect = ['inspection_condition' => 'One worn', 'items' => [['order_item_id' => $itemId, 'condition' => 'Worn', 'accepted_qty' => 3]]];

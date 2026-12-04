@@ -811,8 +811,9 @@ class EcommerceOrderController extends Controller
             'estimated_delivery_at' => optional($order->estimated_delivery_at)->toIso8601String(),
             'shipped_at' => optional($order->shipped_at)->toIso8601String(),
             'delivered_at' => optional($order->delivered_at)->toIso8601String(),
+            ...self::trackingDetails($order),
             'notes' => $order->notes,
-            'metadata' => is_array($order->metadata) ? array_diff_key($order->metadata, array_flip(['admin_notes', 'internal_notes', 'charge_id', 'transaction_id', 'payment_intent_id'])) : $order->metadata,
+            'metadata' => is_array($order->metadata) ? array_diff_key($order->metadata, array_flip(['admin_notes', 'internal_notes', 'charge_id', 'transaction_id', 'payment_intent_id', 'quality_control', 'qc_history'])) : $order->metadata,
             'packaging_option' => is_array($order->metadata) && isset($order->metadata['packaging_option']) ? $order->metadata['packaging_option'] : 'Standard Packaging',
             'packaging_mode' => is_array($order->metadata) && isset($order->metadata['packaging_mode']) ? $order->metadata['packaging_mode'] : 'together',
             'packaging_style' => is_array($order->metadata) && isset($order->metadata['packaging_style']) ? $order->metadata['packaging_style'] : 'standard',
@@ -921,8 +922,70 @@ class EcommerceOrderController extends Controller
             'refund_status' => is_array($order->metadata) && isset($order->metadata['refund_status'])
                 ? $order->metadata['refund_status']
                 : ($order->status === 'cancelled' ? 'Refund Initiated' : null),
-            'refund_amount' => (float) ($order->total_amount ?? 0),
+            'refund_amount' => (float) (is_array($order->metadata) && isset($order->metadata['refund_amount'])
+                ? $order->metadata['refund_amount']
+                : ($order->total_amount ?? 0)),
+            // Where a cancellation refund goes, as the Cancel Order popup shows it.
+            'refund_to' => (function () use ($order) {
+                $meta = is_array($order->metadata) ? $order->metadata : [];
+                if (! empty($meta['wallet_restored_amount'])) {
+                    return 'Mecarvi Cash wallet';
+                }
+                $last4 = $meta['card_last_four'] ?? $meta['card_last4'] ?? null;
+                if ($last4) {
+                    return trim(($meta['card_brand'] ?? 'Card') . ' ending in ' . $last4);
+                }
+                return $order->payment_method ?: 'Original payment method';
+            })(),
             'invoice_url' => url('/api/ecommerce/orders/' . $order->id . '/invoice'),
+        ];
+    }
+
+    /**
+     * What the Track Order popup shows: shipping service, ship-from and the package.
+     * Uses the admin's Tracking Details form (metadata "shipment") first, then checkout data.
+     */
+    private static function trackingDetails(EcommerceOrder $order): array
+    {
+        $meta = is_array($order->metadata) ? $order->metadata : [];
+        $shipment = is_array($meta['shipment'] ?? null) ? $meta['shipment'] : [];
+        $shippingRows = $order->transactions->filter(fn ($t) => $t->type === \App\Models\EcommerceOrderTransaction::TYPE_SHIPPING);
+
+        $service = trim((string) ($shipment['method'] ?? ''))
+            ?: (string) ($shippingRows->map(fn ($t) => is_array($t->meta) ? ($t->meta['service'] ?? null) : null)->filter()->first() ?? '')
+            ?: ($order->shipping_method ?: null);
+
+        $shipFrom = trim((string) ($shipment['ship_from'] ?? '')) ?: null;
+        if (! $shipFrom) {
+            $config = \App\Models\SiteSetting::query()->value('shipping_config_settings');
+            $config = is_array($config) ? $config : (json_decode((string) $config, true) ?: []);
+            $active = array_values(array_filter((array) ($config['locations'] ?? []), fn ($l) => is_array($l) && ($l['status'] ?? 'Active') === 'Active'));
+            $origin = collect($active)->firstWhere('isDefault', true) ?? ($active[0] ?? null);
+            $shipFrom = $origin ? (trim(implode(', ', array_filter([$origin['city'] ?? null, $origin['state'] ?? null]))) ?: null) : null;
+        }
+
+        $stored = is_array($meta['package'] ?? null) ? $meta['package'] : [];
+        $quantities = [];
+        foreach ($order->items as $item) {
+            if ($item->product_id) {
+                $quantities[$item->product_id] = ($quantities[$item->product_id] ?? 0) + max(1, (int) $item->quantity);
+            }
+        }
+        $parcel = $quantities ? \App\Services\Shipping\ShippingRateService::parcelFor($quantities) : null;
+        $size = $stored['dimensions'] ?? ($parcel['dimensions'] ?? null);
+        $num = fn ($v) => rtrim(rtrim(number_format((float) $v, 2, '.', ''), '0'), '.');
+
+        return [
+            'shipping_service' => $service,
+            'ship_from' => $shipFrom,
+            'out_for_delivery_at' => optional($order->statusEvents->firstWhere('status', 'out_for_delivery')?->created_at)->toIso8601String(),
+            'package' => [
+                'dimensions' => is_array($size) ? $num($size['length'] ?? 0) . ' x ' . $num($size['width'] ?? 0) . ' x ' . $num($size['height'] ?? 0) . ' in' : (is_string($size) ? $size : null),
+                'weight' => isset($stored['weight']) ? (is_numeric($stored['weight']) ? $num($stored['weight']) . ' lbs' : (string) $stored['weight'])
+                    : ($parcel ? $num($parcel['weight']) . ' lbs' : null),
+                'count' => (int) ($stored['count'] ?? max(1, $shippingRows->count())),
+                'type' => $stored['type'] ?? 'Box',
+            ],
         ];
     }
 

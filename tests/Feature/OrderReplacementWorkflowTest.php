@@ -188,6 +188,54 @@ class OrderReplacementWorkflowTest extends TestCase
         $this->assertEquals(100.00, (float) $order->total_amount);
     }
 
+    public function test_customer_payload_carries_decision_popup_details(): void
+    {
+        $customer = $this->createUserWithRole('customer');
+        $admin = $this->createUserWithRole('super_admin');
+
+        // Approved request
+        [$order, $item] = $this->createDeliveredOrder($customer, 1, 40.00);
+        $submit = $this->withHeaders($this->authHeaders($customer))->postJson('/api/ecommerce/replacements', [
+            'order_id' => $order->id,
+            'reason' => 'Defective / Damaged',
+            'description' => 'Hole near the pocket.',
+            'evidence' => [$this->photo()],
+            'items' => [['order_item_id' => $item->id, 'quantity' => 1]],
+        ])->assertStatus(201);
+        $id = $submit->json('data.id');
+        $this->withHeaders($this->authHeaders($admin))->postJson("/api/ecommerce/admin/replacements/{$id}/approve", [])->assertStatus(200);
+
+        $mine = $this->withHeaders($this->authHeaders($customer))->getJson("/api/ecommerce/replacements/{$id}")->assertOk();
+        $mine->assertJsonPath('data.status', 'approved')
+            ->assertJsonPath('data.replacement_type', 'same_product');
+        $this->assertNotEmpty($mine->json('data.replacement_order_number'));
+        $this->assertNotEmpty($mine->json('data.reviewed_at'));
+        $this->assertNotEmpty($mine->json('data.approved_at'));
+        $this->assertArrayHasKey('replacement_specs', $mine->json('data.items.0'));
+        $this->assertArrayHasKey('order_status_dates', $mine->json('data'));
+
+        // Declined request
+        [$order2, $item2] = $this->createDeliveredOrder($customer, 1, 30.00);
+        $id2 = $this->withHeaders($this->authHeaders($customer))->postJson('/api/ecommerce/replacements', [
+            'order_id' => $order2->id,
+            'reason' => 'Wrong size received',
+            'description' => 'Need S.',
+            'items' => [['order_item_id' => $item2->id, 'quantity' => 1]],
+        ])->json('data.id');
+        $this->withHeaders($this->authHeaders($admin))->postJson("/api/ecommerce/admin/replacements/{$id2}/decline", [
+            'decline_reason' => 'Does Not Meet Replacement Policy',
+            'decline_details' => 'Normal wear and tear.',
+        ])->assertStatus(200);
+
+        $declined = $this->withHeaders($this->authHeaders($customer))->getJson('/api/ecommerce/replacements')->assertOk();
+        $row = collect($declined->json('data.data'))->firstWhere('id', $id2);
+        $this->assertSame('declined', $row['status']);
+        $this->assertSame('Does Not Meet Replacement Policy', $row['decline_reason']);
+        $this->assertSame('Normal wear and tear.', $row['decline_details']);
+        $this->assertNotEmpty($row['declined_at']);
+        $this->assertNotEmpty($row['reviewed_at']);
+    }
+
     public function test_require_return_and_senior_admin_escalation_and_audit_and_no_delete(): void
     {
         $customer = $this->createUserWithRole('customer');
@@ -226,6 +274,10 @@ class OrderReplacementWorkflowTest extends TestCase
             ->postJson("/api/ecommerce/replacements/{$repId}/tracking", [
                 'carrier' => 'FedEx',
                 'tracking_number' => 'FDX-998877',
+                'shipping_date' => now()->toDateString(),
+                'estimated_delivery' => now()->addDays(3)->toDateString(),
+                'files' => [$this->photo()],
+                'customer_confirmed' => true,
             ])
             ->assertStatus(200);
 
@@ -420,7 +472,7 @@ class OrderReplacementWorkflowTest extends TestCase
         $this->admin($admin, $id, 'approve')->assertStatus(422);
         $this->admin($admin, $id, 'decline', ['decline_reason' => 'x'])->assertStatus(403);
 
-        $this->actAs($customer)->postJson("/api/ecommerce/replacements/{$id}/tracking", ['carrier' => 'UPS', 'tracking_number' => 'RET1'])->assertStatus(200);
+        $this->actAs($customer)->postJson("/api/ecommerce/replacements/{$id}/tracking", ['carrier' => 'UPS', 'tracking_number' => 'RET1', 'shipping_date' => now()->toDateString(), 'files' => [$this->photo()], 'customer_confirmed' => true])->assertStatus(200);
         $this->admin($admin, $id, 'confirm-return-received')->assertStatus(200);
         $this->admin($admin, $id, 'ship', $ship)->assertStatus(422);
         $this->produce($admin, $id);

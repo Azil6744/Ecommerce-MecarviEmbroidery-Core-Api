@@ -344,17 +344,35 @@ class EcommerceReplacementController extends Controller
             throw new ReplacementException('Return tracking can only be uploaded when status is Awaiting Product Return.');
         }
 
-        $validated = $request->validate([
-            'carrier' => ['required', 'string', 'max:100'],
-            'tracking_number' => ['required', 'string', 'max:255'],
-        ]);
+        $validated = $request->validate(
+            \App\Http\Controllers\Api\Ecommerce\EcommerceReturnController::trackingRules(),
+            \App\Http\Controllers\Api\Ecommerce\EcommerceReturnController::trackingMessages()
+        );
+        $validated['carrier'] = trim($validated['carrier']);
+        $validated['tracking_number'] = trim($validated['tracking_number']);
+
+        // A shipping label or receipt is required (JPG, PNG or PDF, up to 5 files of 5 MB).
+        $existing = (array) ($replacement->return_shipping_documents ?? []);
+        $documents = \App\Services\ReplacementEvidenceService::storeShippingDocuments($request, 5, 'replacement_return_documents');
+        if (! $documents && ! $existing) {
+            throw new ReplacementException('Please upload your shipping label or receipt.');
+        }
+
         $old = ['carrier' => $replacement->return_tracking_carrier, 'tracking_number' => $replacement->return_tracking_number];
         $replacement->update([
             'return_tracking_carrier' => $validated['carrier'],
             'return_tracking_number' => $validated['tracking_number'],
-            'return_shipped_at' => $replacement->return_shipped_at ?: now(),
+            'return_shipped_at' => \Illuminate\Support\Carbon::parse($validated['shipping_date']),
+            'return_estimated_delivery_at' => ! empty($validated['estimated_delivery']) ? \Illuminate\Support\Carbon::parse($validated['estimated_delivery']) : null,
+            'return_shipping_documents' => array_values(array_merge($existing, $documents)),
+            'return_declaration_confirmed_at' => now(),
         ]);
-        $replacement->recordAudit('return_tracking_uploaded', $old, $validated, $request->user());
+        $replacement->recordAudit('return_tracking_uploaded', $old, [
+            'carrier' => $validated['carrier'],
+            'tracking_number' => $validated['tracking_number'],
+            'shipping_date' => $validated['shipping_date'],
+            'documents' => count($documents),
+        ], $request->user());
         $this->notifications->notifyCustomer(
             $replacement,
             'return_tracking_received',
@@ -629,6 +647,9 @@ class EcommerceReplacementController extends Controller
             'return_tracking_number' => $r->return_tracking_number,
             'return_deadline_at' => $r->return_deadline_at?->toIso8601String(),
             'return_received_at' => $r->return_received_at?->toIso8601String(),
+            'return_shipped_at' => $r->return_shipped_at?->toIso8601String(),
+            'return_estimated_delivery_at' => $r->return_estimated_delivery_at?->toDateString(),
+            'return_shipping_documents' => array_values((array) ($r->return_shipping_documents ?? [])),
             'customer_response_deadline_at' => $r->customer_response_deadline_at?->toIso8601String(),
             'replacement_tracking_carrier' => $r->replacement_tracking_carrier,
             'replacement_tracking_number' => $r->replacement_tracking_number,
@@ -650,6 +671,8 @@ class EcommerceReplacementController extends Controller
                 'unit_price' => (float) $i->unit_price,
                 'reason' => $i->reason,
                 'status' => $i->status,
+                'replacement_product_name' => $i->replacement_product_name,
+                'replacement_specs' => $i->replacement_specs,
                 'image' => self::itemImage($i),
             ])->values(),
             'messages' => $r->messages->where('is_internal', false)->map(fn ($m) => [
@@ -662,6 +685,19 @@ class EcommerceReplacementController extends Controller
             'timeline' => $r->auditLogs->sortBy('id')
                 ->map(fn ($log) => ['label' => self::timelineLabel($log->action, (array) ($log->new_values ?? [])), 'at' => $log->created_at?->toIso8601String()])
                 ->filter(fn ($row) => $row['label'])->values(),
+            // Extra details for the customer's Replacement Approved / Denied popups.
+            'replacement_type' => $r->items->contains(fn ($i) => $i->replacement_product_id && (int) $i->replacement_product_id !== (int) $i->product_id)
+                ? 'different_product'
+                : 'same_product',
+            'reviewed_at' => optional($r->auditLogs->sortBy('id')->first(fn ($log) => in_array($log->action, ['review_started', 'escalated', 'approved', 'partially_approved', 'declined'], true)))->created_at?->toIso8601String(),
+            'order_status_dates' => $r->auditLogs->sortBy('id')
+                ->filter(fn ($log) => $log->action === 'order_status_changed' && ! empty(($log->new_values ?? [])['order_status']))
+                ->mapWithKeys(fn ($log) => [(string) $log->new_values['order_status'] => $log->created_at?->toIso8601String()])
+                ->all() ?: (object) [],
+            'replacement_order_created_at' => $r->replacementOrder?->created_at?->toIso8601String(),
+            'replacement_shipped_at' => ($r->shipped_at ?? $r->replacementOrder?->shipped_at)?->toIso8601String(),
+            'replacement_delivered_at' => $r->replacementOrder?->delivered_at?->toIso8601String(),
+            'replacement_estimated_delivery_at' => $r->replacementOrder?->estimated_delivery_at?->toIso8601String(),
             'approved_at' => $r->approved_at?->toIso8601String(),
             'declined_at' => $r->declined_at?->toIso8601String(),
             'completed_at' => $r->completed_at?->toIso8601String(),

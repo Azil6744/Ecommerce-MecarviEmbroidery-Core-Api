@@ -24,6 +24,7 @@ class ProductReport extends Model
         'incorrect_images' => 'Incorrect images',
         'inappropriate_content' => 'Inappropriate content',
         'counterfeit' => 'Counterfeit concerns',
+        'item_not_as_advertised' => 'Item not as advertised',
         'other' => 'Other',
     ];
 

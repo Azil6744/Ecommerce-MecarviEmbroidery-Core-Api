@@ -319,4 +319,84 @@ class OrderSecurityAndVerificationTest extends TestCase
             $this->assertContains($code, [200, 201], $what);
         }
     }
+
+    public function test_order_report_needs_a_photo_and_description_and_is_once_per_product_per_order(): void
+    {
+        \Illuminate\Support\Facades\Storage::fake('public');
+        $customer = $this->user('customer');
+        $product = \App\Models\Product::create(['name' => 'Hoodie', 'sku' => 'HOOD-1', 'description' => 'x', 'price' => 40, 'is_active' => true, 'is_digital' => false, 'product_type' => 'physical', 'stock_quantity' => 10, 'attributes' => []]);
+        $order = $this->order($customer, 'completed');
+        $order->items()->first()->update(['product_id' => $product->id, 'product_sku' => 'HOOD-1']);
+
+        $send = fn (array $extra) => $this->actAs($customer)->post('/api/v1/product-reports/submit', array_merge([
+            'product_id' => $product->id,
+            'source' => 'order',
+            'order_number' => $order->order_number,
+            'reason' => 'item_not_as_advertised',
+        ], $extra), ['Accept' => 'application/json']);
+
+        $send(['comment' => 'Logo is missing.'])->assertStatus(422)->assertJsonValidationErrors('photos');
+        $send(['photos' => [\Illuminate\Http\UploadedFile::fake()->image('a.jpg')]])->assertStatus(422)->assertJsonValidationErrors('comment');
+
+        $ok = $send(['comment' => 'Logo is missing.', 'photos' => [\Illuminate\Http\UploadedFile::fake()->image('a.jpg')]]);
+        $ok->assertCreated()
+            ->assertJsonPath('data.reason', 'item_not_as_advertised')
+            ->assertJsonPath('data.attachments_count', 1);
+        $this->assertNotEmpty($ok->json('data.ordered_at'));
+        $this->assertNotEmpty($ok->json('data.reported_at'));
+
+        // Even once the report is closed, the same product cannot be reported again on that order.
+        \App\Models\ProductReport::query()->update(['status' => \App\Models\ProductReport::STATUS_RESOLVED]);
+        $send(['comment' => 'Again.', 'photos' => [\Illuminate\Http\UploadedFile::fake()->image('b.jpg')]])
+            ->assertStatus(409)->assertJsonPath('reason', 'already_reported');
+    }
+
+    public function test_write_a_review_popup_reviews_every_product_of_a_completed_order_together(): void
+    {
+        $customer = $this->user('customer');
+        $stranger = $this->user('customer');
+        $make = fn (string $name, string $sku) => \App\Models\Product::create(['name' => $name, 'sku' => $sku, 'description' => 'x', 'price' => 20, 'is_active' => true, 'is_digital' => false, 'product_type' => 'physical', 'stock_quantity' => 10, 'attributes' => []]);
+        $cap = $make('Cap', 'CAP-9');
+        $polo = $make('Polo', 'POLO-9');
+        $other = $make('Towel', 'TOW-9');
+        $order = $this->order($customer, 'delivered');
+        $order->items()->first()->update(['product_id' => $cap->id, 'product_sku' => 'CAP-9']);
+        $order->items()->create(['product_id' => $polo->id, 'product_name' => 'Polo', 'product_sku' => 'POLO-9', 'quantity' => 1, 'unit_price' => 20, 'total_price' => 20]);
+        $url = '/api/ecommerce/order-reviews/' . $order->order_number;
+        $fake = \Illuminate\Http\UploadedFile::fake()->image('p.png', 20, 20);
+        $photo = 'data:image/png;base64,' . base64_encode($fake->get());
+        $both = ['confirmed' => true, 'reviews' => [
+            ['product_id' => $cap->id, 'rating' => 4, 'comment' => 'Great quality and the fit is perfect.', 'images' => [$photo]],
+            ['product_id' => $polo->id, 'rating' => 5, 'comment' => 'Material is high quality.'],
+        ]];
+
+        // Not received yet: the Error popup message.
+        $this->actAs($customer)->getJson($url)->assertOk()->assertJsonPath('data.can_review', false);
+        $this->actAs($customer)->postJson($url, $both)->assertStatus(403)
+            ->assertJsonPath('message', \App\Http\Controllers\Api\Ecommerce\EcommerceReviewController::ORDER_NOT_RECEIVED_MESSAGE);
+
+        $order->update(['status' => 'completed']);
+        $this->actAs($stranger)->getJson($url)->assertNotFound();
+        $this->actAs($customer)->postJson($url, array_merge($both, ['confirmed' => false]))->assertStatus(422)->assertJsonValidationErrors('confirmed');
+        $this->actAs($customer)->postJson($url, ['confirmed' => true, 'reviews' => [['product_id' => $cap->id, 'rating' => 5, 'comment' => str_repeat('a', 501)]]])
+            ->assertStatus(422)->assertJsonValidationErrors('reviews.0.comment');
+        $this->actAs($customer)->postJson($url, ['confirmed' => true, 'reviews' => [['product_id' => $cap->id, 'rating' => 5, 'images' => [$photo, $photo, $photo, $photo]]]])
+            ->assertStatus(422)->assertJsonValidationErrors('reviews.0.images');
+        // A product that is not in this order is refused, and nothing is saved.
+        $this->actAs($customer)->postJson($url, ['confirmed' => true, 'reviews' => [$both['reviews'][0], ['product_id' => $other->id, 'rating' => 5]]])
+            ->assertStatus(403)->assertJsonPath('reason', 'not_purchased');
+        $this->assertSame(0, \App\Models\EcommerceReview::count());
+
+        $res = $this->actAs($customer)->postJson($url, $both)->assertCreated();
+        $this->assertCount(2, $res->json('data.reviews'));
+        $this->assertSame('Cap', $res->json('data.reviews.0.product_name'));
+        $this->assertCount(1, $res->json('data.reviews.0.images'));
+        $this->assertSame(2, \App\Models\EcommerceReview::where('status', \App\Models\EcommerceReview::STATUS_PENDING)->where('verified_buyer', true)->count());
+
+        $status = $this->actAs($customer)->getJson($url)->assertOk();
+        $this->assertTrue($status->json('data.can_review'));
+        $this->assertSame([true, true], array_column($status->json('data.items'), 'already_reviewed'));
+        $this->actAs($customer)->postJson($url, ['confirmed' => true, 'reviews' => [['product_id' => $cap->id, 'rating' => 3]]])
+            ->assertStatus(409)->assertJsonPath('reason', 'already_reviewed');
+    }
 }

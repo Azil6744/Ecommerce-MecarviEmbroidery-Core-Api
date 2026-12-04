@@ -311,19 +311,32 @@ class ProductReportController extends Controller
             ], 401);
         }
 
+        // Reports filed from an order in the customer panels ("source=order") must describe the
+        // issue and include at least one photo. The product page form keeps both optional.
+        $fromOrder = $request->input('source') === 'order';
+
         $validated = $request->validate([
             'product_id' => ['required'],
+            'source' => ['nullable', 'string', 'max:30'],
             'reason' => ['nullable', 'string', 'max:100'],
             'issue' => ['nullable', 'string', 'max:100'],
-            'comment' => ['nullable', 'string', 'max:2000'],
-            'description' => ['nullable', 'string', 'max:2000'],
+            'comment' => [$fromOrder && ! $request->filled('description') ? 'required' : 'nullable', 'string', 'max:1000'],
+            'description' => ['nullable', 'string', 'max:1000'],
             'phone' => ['nullable', 'string', 'max:50'],
             'order_number' => ['nullable', 'string', 'max:100'],
             'date_received' => ['nullable', 'string', 'max:50'],
             'purchase_location' => ['nullable', 'string', 'max:100'],
             'quantity' => ['nullable', 'integer', 'min:1'],
-            'photos' => ['nullable', 'array', 'max:5'],
-            'photos.*' => ['nullable', 'image', 'mimes:jpeg,png,jpg,webp,gif', 'max:10240'],
+            // Up to 5 photos (JPG, PNG or WEBP, 10 MB each); at least one for order reports.
+            'photos' => [$fromOrder ? 'required' : 'nullable', 'array', $fromOrder ? 'min:1' : 'min:0', 'max:5'],
+            'photos.*' => ['required', 'image', 'mimes:jpeg,png,jpg,webp', 'max:10240'],
+        ], [
+            'comment.required' => 'Please describe the issue.',
+            'photos.required' => 'Please add at least one photo of the issue.',
+            'photos.min' => 'Please add at least one photo of the issue.',
+            'photos.max' => 'You can upload up to 5 photos.',
+            'photos.*.mimes' => 'Photos must be JPG, PNG or WEBP.',
+            'photos.*.max' => 'Each photo must be 10 MB or smaller.',
         ]);
 
         $reasonKey = self::reasonKey($validated['reason'] ?? $validated['issue'] ?? null);
@@ -343,6 +356,13 @@ class ProductReportController extends Controller
         }
 
         $order = $this->findPurchase($user, $product, $validated['order_number'] ?? null);
+        if ($order && $fromOrder && ! empty($validated['order_number'])) {
+            // A report filed from an order belongs to that order only.
+            $wanted = ltrim(trim((string) $validated['order_number']), '#');
+            if (ltrim((string) $order->order_number, '#') !== $wanted) {
+                $order = null;
+            }
+        }
         if (! $order) {
             return response()->json([
                 'success' => false,
@@ -351,16 +371,28 @@ class ProductReportController extends Controller
             ], 403);
         }
 
-        $openReport = ProductReport::where('product_id', $product->id)
+        $ownReports = ProductReport::where('product_id', $product->id)
             ->where(function ($q) use ($user) {
                 $email = strtolower(trim((string) $user->email));
                 $q->where('user_id', $user->id);
                 if ($email !== '') {
                     $q->orWhereRaw('LOWER(customer_email) = ?', [$email]);
                 }
-            })
-            ->whereIn('status', ProductReport::OPEN_STATUSES)
-            ->first();
+            });
+
+        // A product can be reported once per order (whatever the outcome of that report).
+        $sameOrderReport = (clone $ownReports)->where('order_number', $order->order_number)->first();
+        if ($sameOrderReport) {
+            return response()->json([
+                'success' => false,
+                'reason' => 'already_reported',
+                'message' => 'You already reported this product for order ' . $order->order_number
+                    . ' (' . $sameOrderReport->report_code . ').',
+                'existing_report_code' => $sameOrderReport->report_code,
+            ], 409);
+        }
+
+        $openReport = (clone $ownReports)->whereIn('status', ProductReport::OPEN_STATUSES)->first();
         if ($openReport) {
             return response()->json([
                 'success' => false,
@@ -445,10 +477,15 @@ class ProductReportController extends Controller
         $report->report_code = '#RPTO' . str_pad((string) $report->id, 5, '0', STR_PAD_LEFT);
         $report->save();
 
+        $data = self::transformReport($report);
+        $data['ordered_at'] = optional($order->created_at)->format('M d, Y \a\t h:i A');
+        $data['reported_at'] = optional($report->created_at)->format('M d, Y \a\t h:i A');
+        $data['order_item_options'] = is_array($orderItem?->product_options ?? null) ? $orderItem->product_options : null;
+
         return response()->json([
             'success' => true,
             'message' => 'Thank you. Your report was submitted and is private to our administrators.',
-            'data' => self::transformReport($report),
+            'data' => $data,
         ], 201);
     }
 

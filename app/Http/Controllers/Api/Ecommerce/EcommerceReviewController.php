@@ -54,6 +54,36 @@ class EcommerceReviewController extends Controller
             return [null, 'You can add up to ' . self::MAX_PHOTOS . ' photos.'];
         }
 
+        [$kept, $error] = $this->keepPhotoStrings($strings);
+        if ($error) {
+            return [null, $error];
+        }
+
+        foreach ($files as $file) {
+            if (! $file->isValid()) {
+                return [null, 'A photo could not be uploaded. Please try again.'];
+            }
+            $mime = strtolower((string) $file->getMimeType());
+            if (! in_array($mime, ['image/jpeg', 'image/png', 'image/webp', 'image/gif'], true)) {
+                return [null, 'Photos must be JPG, PNG, WEBP or GIF images.'];
+            }
+            if ($file->getSize() > 5 * 1024 * 1024) {
+                return [null, 'Each photo must be 5 MB or smaller.'];
+            }
+            $kept[] = '/storage/' . $file->store('reviews', 'public');
+        }
+
+        return [array_values(array_unique($kept)), null];
+    }
+
+    /**
+     * Photos sent as strings: base64 data URLs picked in the browser are saved under
+     * storage/reviews; paths already on this site's review storage are kept as they are.
+     *
+     * @return array{0: array, 1: ?string}
+     */
+    private function keepPhotoStrings(array $strings): array
+    {
         $kept = [];
         $storageBase = rtrim(asset('storage'), '/');
         foreach ($strings as $path) {
@@ -88,21 +118,7 @@ class EcommerceReviewController extends Controller
             $kept[] = '/' . ltrim($path, '/');
         }
 
-        foreach ($files as $file) {
-            if (! $file->isValid()) {
-                return [null, 'A photo could not be uploaded. Please try again.'];
-            }
-            $mime = strtolower((string) $file->getMimeType());
-            if (! in_array($mime, ['image/jpeg', 'image/png', 'image/webp', 'image/gif'], true)) {
-                return [null, 'Photos must be JPG, PNG, WEBP or GIF images.'];
-            }
-            if ($file->getSize() > 5 * 1024 * 1024) {
-                return [null, 'Each photo must be 5 MB or smaller.'];
-            }
-            $kept[] = '/storage/' . $file->store('reviews', 'public');
-        }
-
-        return [array_values(array_unique($kept)), null];
+        return [$kept, null];
     }
 
     public function index(Request $request)
@@ -462,6 +478,270 @@ class EcommerceReviewController extends Controller
             'success' => true,
             'message' => 'Review submitted successfully and is pending admin approval.',
             'data' => $review->load(['product'])->makeVisible(EcommerceReview::PRIVATE_FIELDS),
+        ], 201);
+    }
+
+    /** Shown in the Error popup when an order cannot be reviewed yet. */
+    public const ORDER_NOT_RECEIVED_MESSAGE = 'Review submissions are restricted to verified customers who have purchased and received this product.';
+
+    /** Max photos per product in the Write a Review popup. */
+    private const ORDER_REVIEW_MAX_PHOTOS = 3;
+
+    /** Max characters per review in the Write a Review popup. */
+    private const ORDER_REVIEW_MAX_CHARS = 500;
+
+    /** The signed-in customer's own order with this number. */
+    private function customerOrder(User $user, string $orderNumber): ?EcommerceOrder
+    {
+        $clean = ltrim(trim($orderNumber), '#');
+        if ($clean === '') {
+            return null;
+        }
+        $email = strtolower(trim((string) $user->email));
+
+        return EcommerceOrder::with('items.product')
+            ->where(fn ($q) => $q->where('order_number', $clean)->orWhere('order_number', '#' . $clean))
+            ->where(function ($q) use ($user, $email) {
+                $q->where('user_id', $user->id);
+                if ($email !== '') {
+                    $q->orWhereRaw('LOWER(customer_email) = ?', [$email]);
+                }
+            })
+            ->latest('id')
+            ->first();
+    }
+
+    /** The customer's reviews of these products, keyed by product id. */
+    private function existingReviews(User $user, array $productIds): \Illuminate\Support\Collection
+    {
+        if (empty($productIds)) {
+            return collect();
+        }
+        $table = (new EcommerceReview)->getTable();
+        $hasEmail = Schema::hasColumn($table, 'customer_email');
+        $email = strtolower(trim((string) $user->email));
+
+        return EcommerceReview::query()
+            ->whereIn('product_id', array_map('strval', $productIds))
+            ->where(function ($q) use ($user, $email, $hasEmail) {
+                $q->where('user_id', $user->id);
+                if ($email !== '' && $hasEmail) {
+                    $q->orWhereRaw('LOWER(customer_email) = ?', [$email]);
+                }
+            })
+            ->latest('id')
+            ->get()
+            ->unique('product_id')
+            ->keyBy(fn ($r) => (string) $r->product_id);
+    }
+
+    private static function reviewSummary(EcommerceReview $review, ?Product $product = null): array
+    {
+        $product = $product ?: $review->product;
+        $images = $product?->images;
+        $images = is_array($images) ? $images : (is_string($images) && $images !== '' ? (json_decode($images, true) ?: [$images]) : []);
+
+        return [
+            'id' => $review->id,
+            'product_id' => (string) $review->product_id,
+            'product_name' => $product?->name,
+            'product_image' => $images[0] ?? ($product?->thumbnail ?: null),
+            'rating' => (int) $review->rating,
+            'comment' => (string) $review->comment,
+            'images' => is_array($review->images) ? $review->images : [],
+            'status' => $review->status,
+            'created_at' => optional($review->created_at)->toIso8601String(),
+        ];
+    }
+
+    private function orderNotReviewable()
+    {
+        return response()->json([
+            'success' => false,
+            'reason' => 'not_received',
+            'message' => self::ORDER_NOT_RECEIVED_MESSAGE,
+        ], 403);
+    }
+
+    /**
+     * GET /ecommerce/order-reviews/{orderNumber}
+     * Which products of the customer's order can still be reviewed, for the Write a Review popup.
+     */
+    public function orderStatus(Request $request, string $orderNumber)
+    {
+        $user = $request->user();
+        if (! $user) {
+            return response()->json(['success' => false, 'reason' => 'login_required', 'message' => 'Please sign in to review products you have purchased.'], 401);
+        }
+        $order = $this->customerOrder($user, $orderNumber);
+        if (! $order) {
+            return response()->json(['success' => false, 'reason' => 'not_found', 'message' => 'Order not found.'], 404);
+        }
+
+        $reviewable = in_array(strtolower((string) $order->status), self::REVIEWABLE_ORDER_STATUSES, true);
+        $productIds = $order->items->pluck('product_id')->filter()->unique()->values()->all();
+        $existing = $this->existingReviews($user, $productIds);
+
+        $items = $order->items->filter(fn ($i) => $i->product_id)->unique('product_id')->map(function ($item) use ($existing) {
+            $review = $existing->get((string) $item->product_id);
+
+            return [
+                'order_item_id' => $item->id,
+                'product_id' => (string) $item->product_id,
+                'product_name' => $item->product_name ?: $item->product?->name,
+                'quantity' => (int) $item->quantity,
+                'already_reviewed' => (bool) $review,
+                'review' => $review ? self::reviewSummary($review, $item->product) : null,
+            ];
+        })->values();
+
+        return response()->json([
+            'success' => true,
+            'data' => [
+                'order_number' => $order->order_number,
+                'status' => $order->status,
+                'can_review' => $reviewable,
+                'message' => $reviewable ? null : self::ORDER_NOT_RECEIVED_MESSAGE,
+                'placed_at' => optional($order->order_date ?: $order->created_at)->toIso8601String(),
+                'delivered_at' => optional($order->delivered_at)->toIso8601String(),
+                'items' => $items,
+            ],
+        ]);
+    }
+
+    /**
+     * POST /ecommerce/order-reviews/{orderNumber}
+     * The Write a Review popup: one review per rated product of the order, saved together
+     * (all or none) and held for admin approval.
+     */
+    public function storeForOrder(Request $request, string $orderNumber)
+    {
+        $user = $request->user();
+        if (! $user) {
+            return response()->json(['success' => false, 'reason' => 'login_required', 'message' => 'Please sign in to review products you have purchased.'], 401);
+        }
+
+        $validated = $request->validate([
+            'reviews' => ['required', 'array', 'min:1', 'max:50'],
+            'reviews.*.product_id' => ['required'],
+            'reviews.*.rating' => ['required', 'integer', 'min:1', 'max:5'],
+            'reviews.*.comment' => ['nullable', 'string', 'max:' . self::ORDER_REVIEW_MAX_CHARS],
+            'reviews.*.images' => ['nullable', 'array', 'max:' . self::ORDER_REVIEW_MAX_PHOTOS],
+            'reviews.*.images.*' => ['string'],
+            'confirmed' => ['accepted'],
+        ], [
+            'reviews.required' => 'Please rate at least one product.',
+            'reviews.min' => 'Please rate at least one product.',
+            'reviews.*.rating.required' => 'Please choose a star rating for each product you review.',
+            'reviews.*.rating.min' => 'Please choose a star rating for each product you review.',
+            'reviews.*.comment.max' => 'Each review can be up to ' . self::ORDER_REVIEW_MAX_CHARS . ' characters.',
+            'reviews.*.images.max' => 'You can add up to ' . self::ORDER_REVIEW_MAX_PHOTOS . ' photos per product.',
+            'confirmed.accepted' => 'Please confirm that your reviews are based on your actual experience with these products.',
+        ]);
+
+        $order = $this->customerOrder($user, $orderNumber);
+        if (! $order) {
+            return response()->json(['success' => false, 'reason' => 'not_found', 'message' => 'Order not found.'], 404);
+        }
+        if (! in_array(strtolower((string) $order->status), self::REVIEWABLE_ORDER_STATUSES, true)) {
+            return $this->orderNotReviewable();
+        }
+
+        $orderProducts = $order->items->filter(fn ($i) => $i->product_id)->keyBy(fn ($i) => (string) $i->product_id);
+        $existing = $this->existingReviews($user, $orderProducts->keys()->all());
+        $seen = [];
+
+        // Check everything before saving anything.
+        foreach ($validated['reviews'] as $i => $entry) {
+            $pid = (string) $entry['product_id'];
+            $item = $orderProducts->get($pid);
+            if (! $item) {
+                return response()->json(['success' => false, 'reason' => 'not_purchased', 'message' => self::ORDER_NOT_RECEIVED_MESSAGE], 403);
+            }
+            $name = $item->product_name ?: ($item->product?->name ?? 'this product');
+            if (isset($seen[$pid])) {
+                return response()->json(['success' => false, 'reason' => 'duplicate', 'message' => "\"{$name}\" is listed twice."], 422);
+            }
+            $seen[$pid] = true;
+            if ($existing->has($pid)) {
+                return response()->json(['success' => false, 'reason' => 'already_reviewed', 'message' => "You have already reviewed \"{$name}\"."], 409);
+            }
+            if ($problem = ContentFilter::check(['review' => $entry['comment'] ?? null])) {
+                return response()->json(['success' => false, 'reason' => 'content_rejected', 'message' => "{$name}: {$problem}"], 422);
+            }
+        }
+
+        // Photos are stored once every review has passed.
+        $stored = [];
+        $photosByProduct = [];
+        foreach ($validated['reviews'] as $entry) {
+            [$kept, $error] = $this->keepPhotoStrings(array_values((array) ($entry['images'] ?? [])));
+            if ($error) {
+                \Illuminate\Support\Facades\Storage::disk('public')->delete(array_map(fn ($p) => substr($p, strlen('/storage/')), array_filter($stored, fn ($p) => str_starts_with($p, '/storage/reviews/'))));
+                return response()->json(['success' => false, 'reason' => 'invalid_photos', 'message' => $error], 422);
+            }
+            $photosByProduct[(string) $entry['product_id']] = array_values(array_unique($kept));
+            $stored = array_merge($stored, $kept);
+        }
+
+        $table = (new EcommerceReview)->getTable();
+        $columns = [
+            'customer_email' => Schema::hasColumn($table, 'customer_email'),
+            'order_number' => Schema::hasColumn($table, 'order_number'),
+            'verified_buyer' => Schema::hasColumn($table, 'verified_buyer'),
+            'images' => Schema::hasColumn($table, 'images'),
+        ];
+        $customerName = $user->name ?: ($order->customer_name ?: 'Customer');
+
+        try {
+            $created = \Illuminate\Support\Facades\DB::transaction(function () use ($validated, $orderProducts, $photosByProduct, $columns, $customerName, $user, $order) {
+                $out = [];
+                foreach ($validated['reviews'] as $entry) {
+                    $pid = (string) $entry['product_id'];
+                    $comment = trim((string) ($entry['comment'] ?? ''));
+                    $rating = (int) $entry['rating'];
+                    $data = [
+                        'product_id' => $pid,
+                        'user_id' => $user->id,
+                        'customer_name' => $customerName,
+                        'rating' => $rating,
+                        'title' => $comment !== '' ? \Illuminate\Support\Str::limit($comment, 57) : ($rating >= 4 ? 'Great Quality!' : 'Customer Review'),
+                        'comment' => $comment,
+                        'status' => EcommerceReview::STATUS_PENDING,
+                    ];
+                    if ($columns['customer_email']) {
+                        $data['customer_email'] = strtolower(trim((string) $user->email)) ?: $order->customer_email;
+                    }
+                    if ($columns['order_number']) {
+                        $data['order_number'] = $order->order_number;
+                    }
+                    if ($columns['verified_buyer']) {
+                        $data['verified_buyer'] = true;
+                    }
+                    if ($columns['images']) {
+                        $data['images'] = $photosByProduct[$pid] ?? [];
+                    }
+                    $out[] = self::reviewSummary(EcommerceReview::create($data), $orderProducts->get($pid)?->product);
+                }
+
+                return $out;
+            });
+        } catch (QueryException $e) {
+            if (str_contains(strtolower($e->getMessage()), 'unique')) {
+                return response()->json(['success' => false, 'reason' => 'already_reviewed', 'message' => 'You have already reviewed one of these products.'], 409);
+            }
+            throw $e;
+        }
+
+        return response()->json([
+            'success' => true,
+            'message' => count($created) === 1
+                ? 'Your review was submitted and is waiting for approval.'
+                : count($created) . ' reviews were submitted and are waiting for approval.',
+            'data' => [
+                'order_number' => $order->order_number,
+                'reviews' => $created,
+            ],
         ], 201);
     }
 
