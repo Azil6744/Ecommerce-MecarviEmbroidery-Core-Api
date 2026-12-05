@@ -85,3 +85,43 @@ Artisan::command('orders:auto-complete', function () {
 Artisan::command('order-verifications:expire-overdue', function () {
     $this->info('Expired ' . \App\Services\OrderVerificationService::expireOverdue() . ' order verification(s).');
 })->purpose('Close order verifications whose deadline passed');
+
+Artisan::command('downloads:send-expiry-reminders', function () {
+    $settings = \App\Services\DownloadSettingsService::get();
+    if (! $settings['notify_expiring']) {
+        $this->info('Download expiry reminders are disabled.');
+        return;
+    }
+
+    $days = $settings['notify_expiring_days'];
+    $now = now();
+    $sent = 0;
+
+    \App\Models\EcommerceCustomerFile::query()
+        ->where(fn ($q) => $q->whereNull('status')->orWhereNotIn('status', ['Inactive', 'Deactivated']))
+        ->chunkById(200, function ($files) use ($settings, $days, $now, &$sent) {
+            foreach ($files as $file) {
+                $expiry = $file->expires_at
+                    ?? ($settings['download_expiry'] > 0 && $file->created_at ? $file->created_at->copy()->addDays($settings['download_expiry']) : null);
+                if (! $expiry || $expiry->lte($now) || $expiry->gt($now->copy()->addDays($days))) {
+                    continue;
+                }
+                $n = \App\Models\UserNotification::firstOrCreate(
+                    ['user_id' => $file->user_id, 'dedupe_key' => 'download-expiring-' . $file->id . '-' . $expiry->format('Ymd')],
+                    [
+                        'category' => 'downloads',
+                        'type' => 'download_expiring',
+                        'title' => 'A file is about to expire',
+                        'body' => '"' . $file->file_name . '" expires on ' . $expiry->format('M j, Y g:i A') . '. Download it before then.',
+                        'link' => '/downloads',
+                        'data' => ['customer_file_id' => $file->id, 'expires_at' => $expiry->toIso8601String()],
+                    ]
+                );
+                if ($n->wasRecentlyCreated) {
+                    $sent++;
+                }
+            }
+        });
+
+    $this->info("Sent {$sent} download expiry reminder(s).");
+})->purpose('Notify customers when a downloadable file is about to expire (Download Settings)');

@@ -44,6 +44,7 @@ class EcommerceDownloadController extends Controller
             'success' => true,
             'data' => $paginator,
             'summary' => $this->summary($sorted),
+            'permissions' => $this->permissions(),
         ]);
     }
 
@@ -54,7 +55,7 @@ class EcommerceDownloadController extends Controller
 
         return response()->json([
             'success' => true,
-            'data' => $summary,
+            'data' => $summary + ['permissions' => $this->permissions()],
         ]);
     }
 
@@ -71,6 +72,15 @@ class EcommerceDownloadController extends Controller
     public function preview(Request $request, string $downloadId): StreamedResponse|\Illuminate\Http\JsonResponse
     {
         $entry = $this->findEntry($request, $downloadId);
+        if (! $this->downloadSettings()['allow_preview']) {
+            // Printing streams the file too, so it stays available when printing is allowed.
+            if (! ($request->query('purpose') === 'print' && $this->downloadSettings()['allow_print'])) {
+                return response()->json(['success' => false, 'message' => 'File preview is disabled.'], 403);
+            }
+        }
+        if (($entry['availability'] ?? 'available') === 'expired') {
+            return response()->json(['success' => false, 'message' => 'This file has expired.'], 403);
+        }
         $resolved = $this->resolveSource($entry);
 
         if (! $resolved) {
@@ -99,6 +109,21 @@ class EcommerceDownloadController extends Controller
             ], 422);
         }
 
+        if (($entry['availability'] ?? 'available') !== 'available') {
+            return response()->json([
+                'success' => false,
+                'message' => ($entry['availability'] ?? '') === 'expired'
+                    ? 'This file has expired and can no longer be downloaded.'
+                    : 'You have reached the download limit for this file.',
+            ], 403);
+        }
+
+        $this->recordActivity($request, $downloadId, 'download');
+        $this->logDownload($request, $downloadId, $entry);
+        if (($entry['remaining_downloads'] ?? null) === 1) {
+            $this->notifyLimitReached($request, $entry);
+        }
+
         // Increment download count if customer file
         if (($entry['source_type'] ?? '') === 'customer_file' && ! empty($entry['source_id'])) {
             try {
@@ -109,10 +134,43 @@ class EcommerceDownloadController extends Controller
         return $this->streamResolvedFile($resolved, 'attachment');
     }
 
+    /** Records that the signed-in user opened the File Preview popup. */
+    public function markViewed(Request $request, string $downloadId)
+    {
+        $this->findEntry($request, $downloadId);
+        if (! $this->downloadSettings()['allow_preview']) {
+            return response()->json(['success' => false, 'message' => 'File preview is disabled.'], 403);
+        }
+        $this->recordActivity($request, $downloadId, 'view');
+
+        return response()->json([
+            'success' => true,
+            'data' => $this->findEntry($request, $downloadId),
+        ]);
+    }
+
+    /** Records that the signed-in user printed the file. */
+    public function markPrinted(Request $request, string $downloadId)
+    {
+        $entry = $this->findEntry($request, $downloadId);
+        if (! $this->downloadSettings()['allow_print']) {
+            return response()->json(['success' => false, 'message' => 'File printing is disabled.'], 403);
+        }
+        if (($entry['availability'] ?? 'available') === 'expired') {
+            return response()->json([
+                'success' => false,
+                'message' => 'This file has expired and can no longer be printed.',
+            ], 403);
+        }
+        $this->recordActivity($request, $downloadId, 'print');
+
+        return response()->json(['success' => true]);
+    }
+
     public function bulkDownload(Request $request): StreamedResponse|\Illuminate\Http\JsonResponse
     {
         $entries = $this->applySort($this->applyFilters($this->entries($request), $request), (string) $request->query('sort', 'newest'));
-        $items = $entries->values();
+        $items = $entries->filter(fn ($e) => ($e['availability'] ?? 'available') === 'available')->values();
 
         if ($items->isEmpty()) {
             return response()->json([
@@ -285,13 +343,188 @@ class EcommerceDownloadController extends Controller
             });
         }
 
-        $customerFiles = $customerFilesQuery->latest()->get();
+        $customerFiles = $customerFilesQuery
+            ->where(fn ($q) => $q->whereNull('status')->orWhereNotIn('status', ['Inactive', 'Deactivated']))
+            ->latest()->get();
 
         foreach ($customerFiles as $cf) {
             $entries->push($this->customerFileEntry($cf));
         }
 
-        return $entries->filter(fn ($entry) => ! empty($entry['download_source']))->values();
+        $entries = $entries->filter(fn ($entry) => ! empty($entry['download_source']))->values();
+
+        $entries = $this->withAccess($entries, $user);
+
+        if ($this->downloadSettings()['auto_remove_expired']) {
+            $entries = $entries->reject(fn ($e) => $e['availability'] === 'expired')->values();
+        }
+
+        return $entries;
+    }
+
+    /**
+     * Adds per-user activity (viewed / downloaded / printed), the download
+     * limit, the expiry date and the resulting availability to every entry.
+     * Per-file values on customer files win; otherwise the admin Downloads
+     * settings (max_downloads_limit, download_expiry in days) apply.
+     */
+    private function withAccess($entries, $user)
+    {
+        $settings = $this->downloadSettings();
+        $defaultLimit = (int) $settings['max_downloads_limit'];
+        $defaultExpiryDays = (int) $settings['download_expiry'];
+
+        $activity = collect();
+        if ($user && Schema::hasTable('ecommerce_download_activities')) {
+            $activity = \App\Models\EcommerceDownloadActivity::query()
+                ->where('user_id', $user->id)
+                ->whereIn('download_id', $entries->pluck('id')->all())
+                ->get()
+                ->keyBy('download_id');
+        }
+
+        $now = now();
+
+        return $entries->map(function (array $entry) use ($activity, $defaultLimit, $defaultExpiryDays, $now) {
+            $row = $activity->get($entry['id']);
+            $downloads = (int) ($row->download_count ?? 0);
+            $views = (int) ($row->view_count ?? 0);
+            $prints = (int) ($row->print_count ?? 0);
+
+            $limit = $entry['download_limit'] ?? null;
+            $limit = $limit !== null ? (int) $limit : ($defaultLimit > 0 ? $defaultLimit : null);
+
+            $uploadedAt = ! empty($entry['created_at']) ? \Carbon\Carbon::parse($entry['created_at']) : null;
+            $expiresAt = ! empty($entry['expires_at'])
+                ? \Carbon\Carbon::parse($entry['expires_at'])
+                : ($uploadedAt && $defaultExpiryDays > 0 ? $uploadedAt->copy()->addDays($defaultExpiryDays) : null);
+
+            $remaining = $limit !== null ? max(0, $limit - $downloads) : null;
+            $expired = $expiresAt !== null && $expiresAt->lte($now);
+            $availability = $expired ? 'expired' : ($remaining === 0 ? 'limit_reached' : 'available');
+
+            return array_merge($entry, [
+                'description' => $entry['description'] ?? null,
+                'view_count' => $views,
+                'user_download_count' => $downloads,
+                'print_count' => $prints,
+                'is_viewed' => $views > 0,
+                'is_downloaded' => $downloads > 0,
+                'download_limit' => $limit,
+                'remaining_downloads' => $remaining,
+                'expires_at' => $expiresAt?->toIso8601String(),
+                'upload_label' => $uploadedAt ? $uploadedAt->format('M j, Y – g:i A') : null,
+                'expiry_label' => $expiresAt ? $expiresAt->format('M j, Y – g:i A') : null,
+                'nearing_expiry' => ! $expired && $expiresAt !== null && $expiresAt->lte($now->copy()->addDays(7)),
+                'availability' => $availability,
+                'availability_label' => match ($availability) {
+                    'expired' => 'Expired',
+                    'limit_reached' => 'Limit Reached',
+                    default => 'Available',
+                },
+            ]);
+        })->values();
+    }
+
+    private function recordActivity(Request $request, string $downloadId, string $kind): void
+    {
+        $user = $this->resolveUser($request);
+        if (! $user || ! Schema::hasTable('ecommerce_download_activities')) {
+            return;
+        }
+
+        $row = \App\Models\EcommerceDownloadActivity::firstOrCreate(
+            ['user_id' => $user->id, 'download_id' => $downloadId],
+            ['view_count' => 0, 'download_count' => 0, 'print_count' => 0]
+        );
+
+        $column = ['view' => 'view_count', 'download' => 'download_count', 'print' => 'print_count'][$kind];
+        $stamp = ['view' => 'last_viewed_at', 'download' => 'last_downloaded_at', 'print' => 'last_printed_at'][$kind];
+        $row->increment($column, 1, [$stamp => now()]);
+    }
+
+    private function downloadSettings(): array
+    {
+        return \App\Services\DownloadSettingsService::get();
+    }
+
+    /** Settings the panel page needs to show / hide actions. */
+    private function permissions(): array
+    {
+        $s = $this->downloadSettings();
+
+        return [
+            'allow_preview' => $s['allow_preview'],
+            'allow_print' => $s['allow_print'],
+        ];
+    }
+
+    private function logDownload(Request $request, string $downloadId, array $entry): void
+    {
+        if (! $this->downloadSettings()['enable_download_logs'] || ! Schema::hasTable('ecommerce_download_logs')) {
+            return;
+        }
+
+        try {
+            $ua = (string) $request->userAgent();
+            $parsed = \App\Services\LoginHistoryRecorder::parseUserAgent($ua);
+            \App\Models\EcommerceDownloadLog::create([
+                'user_id' => $this->resolveUser($request)?->id,
+                'download_id' => $downloadId,
+                'customer_file_id' => ($entry['source_type'] ?? '') === 'customer_file' ? (int) $entry['source_id'] : null,
+                'ip_address' => $request->ip(),
+                'location' => $this->requestLocation($request),
+                'device_type' => $parsed['device_type'],
+                'os' => $parsed['os'],
+                'browser' => trim($parsed['browser'] . ' ' . ltrim($parsed['browser_version'], 'v')),
+                'user_agent' => mb_substr($ua, 0, 1000),
+            ]);
+        } catch (\Throwable) {
+        }
+    }
+
+    /**
+     * Location from the edge proxy's geo headers when present (Cloudflare /
+     * load balancer). No third-party lookup is made with customer IPs.
+     */
+    private function requestLocation(Request $request): ?string
+    {
+        $city = $request->header('CF-IPCity') ?: $request->header('X-Geo-City');
+        $region = $request->header('CF-Region-Code') ?: $request->header('X-Geo-Region');
+        $country = $request->header('CF-IPCountry') ?: $request->header('X-Geo-Country');
+        $parts = array_values(array_filter([$city, $region, $country]));
+        if ($parts) {
+            return implode(', ', $parts);
+        }
+
+        $ip = (string) $request->ip();
+        if ($ip !== '' && ! filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) {
+            return 'Local network';
+        }
+
+        return null;
+    }
+
+    private function notifyLimitReached(Request $request, array $entry): void
+    {
+        $user = $this->resolveUser($request);
+        if (! $user || ! $this->downloadSettings()['notify_limit_reached']) {
+            return;
+        }
+        try {
+            \App\Models\UserNotification::firstOrCreate(
+                ['user_id' => $user->id, 'dedupe_key' => 'download-limit-' . $entry['id']],
+                [
+                    'category' => 'downloads',
+                    'type' => 'download_limit_reached',
+                    'title' => 'Download limit reached',
+                    'body' => 'You have used all downloads for "' . ($entry['title'] ?? 'your file') . '". Contact support if you need more.',
+                    'link' => '/downloads',
+                    'data' => ['download_id' => $entry['id']],
+                ]
+            );
+        } catch (\Throwable) {
+        }
     }
 
     private function customerFileEntry(\App\Models\EcommerceCustomerFile $file): array
@@ -314,6 +547,9 @@ class EcommerceDownloadController extends Controller
             'download_source' => $path,
             'download_name' => $this->safeFileName($file->file_name ?: 'download') . '.' . $ext,
             'source_label' => 'Customer file',
+            'description' => $file->description,
+            'download_limit' => $file->download_limit ?? null,
+            'expires_at' => $file->expires_at?->toIso8601String(),
         ]);
     }
 
@@ -337,6 +573,7 @@ class EcommerceDownloadController extends Controller
             'download_source' => $path,
             'download_name' => $this->safeFileName($proof->proof_type ?: 'proof') . '.' . $ext,
             'source_label' => 'Proof file',
+            'description' => 'Proof file for order #' . $order->order_number . '.',
         ]);
     }
 
@@ -363,6 +600,7 @@ class EcommerceDownloadController extends Controller
             'download_name' => $this->safeFileName($product->name ?? $item->product_name ?? 'download') . '.' . $ext,
             'thumbnail' => $image[0] ?? null,
             'source_label' => 'Digital product',
+            'description' => $product?->short_description ?: strip_tags((string) ($product?->description ?? '')) ?: null,
         ]);
     }
 
@@ -388,6 +626,7 @@ class EcommerceDownloadController extends Controller
             'download_source' => $path,
             'download_name' => $this->safeFileName($baseName) . '.' . $ext,
             'source_label' => 'Customization file',
+            'description' => 'Artwork uploaded with order #' . $order->order_number . '.',
         ]);
     }
 
@@ -496,34 +735,40 @@ class EcommerceDownloadController extends Controller
         $entry = $this->entries($request)->firstWhere('id', $downloadId);
 
         if (! $entry) {
-            // Direct lookup fallback
-            if (Str::startsWith($downloadId, 'customerfile-')) {
-                $cfId = (int) Str::after($downloadId, 'customerfile-');
+            // Direct lookup fallback — only for files the signed-in user owns
+            // (or a super admin), and never for deactivated files.
+            $user = $this->resolveUser($request);
+            $isAdmin = $user && method_exists($user, 'isSuperAdmin') && $user->isSuperAdmin();
+            $owns = fn ($ownerId) => $user && ($isAdmin || (int) $ownerId === (int) $user->id);
+
+            if (Str::startsWith($downloadId, 'customerfile-') || is_numeric($downloadId)) {
+                $cfId = (int) (is_numeric($downloadId) ? $downloadId : Str::after($downloadId, 'customerfile-'));
                 $cf = \App\Models\EcommerceCustomerFile::find($cfId);
-                if ($cf) {
+                if ($cf && $owns($cf->user_id) && ! in_array($cf->status, ['Inactive', 'Deactivated'], true)) {
                     $entry = $this->customerFileEntry($cf);
                 }
             } elseif (Str::startsWith($downloadId, 'proof-')) {
                 $proofId = (int) Str::after($downloadId, 'proof-');
                 $proof = EcommerceOrderProof::with('order')->find($proofId);
-                if ($proof && $proof->order) {
+                if ($proof && $proof->order && $owns($proof->order->user_id)) {
                     $entry = $this->proofEntry($proof->order, $proof);
                 }
             } elseif (Str::startsWith($downloadId, 'digital-')) {
                 $itemId = (int) Str::after($downloadId, 'digital-');
                 $item = \App\Models\EcommerceOrderItem::with(['order', 'product'])->find($itemId);
-                if ($item && $item->order) {
+                if ($item && $item->order && $owns($item->order->user_id)) {
                     $entry = $this->digitalProductEntry($item->order, $item);
-                }
-            } elseif (is_numeric($downloadId)) {
-                $cf = \App\Models\EcommerceCustomerFile::find((int) $downloadId);
-                if ($cf) {
-                    $entry = $this->customerFileEntry($cf);
                 }
             }
         }
 
         abort_if(! $entry, 404, 'Download not found.');
+
+        if (! array_key_exists('availability', $entry)) {
+            $entry = $this->withAccess(collect([$entry]), $this->resolveUser($request))->first();
+        }
+
+        abort_if($entry['availability'] === 'expired' && $this->downloadSettings()['auto_remove_expired'], 404, 'Download not found.');
 
         return $entry;
     }
@@ -533,8 +778,13 @@ class EcommerceDownloadController extends Controller
         $search = trim((string) $request->query('search', ''));
         $source = strtolower(trim((string) $request->query('source', 'all')));
         $status = strtolower(trim((string) $request->query('status', 'all')));
+        $type = strtoupper(trim((string) $request->query('type', 'all')));
 
-        return $entries->filter(function (array $entry) use ($search, $source, $status) {
+        return $entries->filter(function (array $entry) use ($search, $source, $status, $type) {
+            if ($type !== '' && $type !== 'ALL' && self::formatBucket((string) ($entry['format'] ?? '')) !== $type) {
+                return false;
+            }
+
             if ($search !== '') {
                 $haystack = strtolower(implode(' ', Arr::only($entry, ['title', 'category', 'order_number', 'status', 'source_label'])));
                 if (! str_contains($haystack, strtolower($search))) {
@@ -624,35 +874,46 @@ class EcommerceDownloadController extends Controller
         $verifiedCount = (int) $entries->where('status', 'Ready')->count();
         $total = max(1, $entries->count());
 
-        $typeCounts = [];
-        $typeBytes = [];
+        // Buckets shown on the page: PDF, PSD, AI, PNG, ZIP, DST, PES, Other.
+        $buckets = ['PDF', 'PSD', 'AI', 'PNG', 'ZIP', 'DST', 'PES', 'OTHER'];
+        $typeCounts = array_fill_keys($buckets, 0);
+        $typeBytes = array_fill_keys($buckets, 0);
         foreach ($entries as $e) {
-            $fmt = strtoupper($e['format'] ?? 'OTHER');
-            $sz = (int) ($e['size_bytes'] ?? 0);
-            $typeCounts[$fmt] = ($typeCounts[$fmt] ?? 0) + 1;
-            $typeBytes[$fmt] = ($typeBytes[$fmt] ?? 0) + $sz;
+            $fmt = self::formatBucket((string) ($e['format'] ?? ''));
+            $typeCounts[$fmt]++;
+            $typeBytes[$fmt] += (int) ($e['size_bytes'] ?? 0);
         }
 
-        $totalDownloads = (int) $entries->sum(fn ($e) => (int) ($e['download_count'] ?? 0));
         $storageLimit = 50 * 1024 * 1024 * 1024; // 50 GB
-        $usedPercentage = $storageLimit > 0 ? round(($bytes / $storageLimit) * 100, 2) : 0;
+        $usedPercentage = round(($bytes / $storageLimit) * 100, 2);
+        $downloaded = (int) $entries->where('is_downloaded', true)->count();
 
         return [
             'available_files' => $entries->count(),
             'storage_used_bytes' => $bytes,
-            'storage_used' => $this->humanSize($bytes),
+            'storage_used' => $this->humanSize($bytes) === '-' ? '0 B' : $this->humanSize($bytes),
             'storage_limit' => '50 GB',
             'storage_limit_bytes' => $storageLimit,
             'storage_used_percentage' => $usedPercentage,
-            'downloaded_files' => $totalDownloads,
-            'viewed_files' => max($entries->count(), $totalDownloads),
-            'printed_files' => (int) round($totalDownloads * 0.4),
-            'unviewed_files' => max(0, $entries->count() - $totalDownloads),
+            'downloaded_files' => $downloaded,
+            'not_downloaded_files' => $entries->count() - $downloaded,
+            'viewed_files' => (int) $entries->where('is_viewed', true)->count(),
+            'printed_files' => (int) $entries->filter(fn ($e) => ($e['print_count'] ?? 0) > 0)->count(),
+            'nearing_expiration_files' => (int) $entries->where('nearing_expiry', true)->count(),
+            'expired_files' => (int) $entries->where('availability', 'expired')->count(),
+            'unviewed_files' => (int) $entries->where('is_viewed', false)->count(),
             'file_type_counts' => $typeCounts,
             'storage_by_type' => $typeBytes,
+            'storage_by_type_label' => array_map(fn ($b) => $b > 0 ? $this->humanSize($b) : '0 MB', $typeBytes),
             'verified_assets' => (int) round(($verifiedCount / $total) * 100),
             'verified_assets_count' => $verifiedCount,
         ];
+    }
+
+    public static function formatBucket(string $format): string
+    {
+        $f = strtoupper(trim($format));
+        return in_array($f, ['PDF', 'PSD', 'AI', 'PNG', 'ZIP', 'DST', 'PES'], true) ? $f : 'OTHER';
     }
 
     private function customizationFiles($item): array

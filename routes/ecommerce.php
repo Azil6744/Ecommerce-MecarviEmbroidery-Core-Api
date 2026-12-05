@@ -380,6 +380,10 @@ Route::prefix('ecommerce')->group(function () {
             ->name('api.v1.ecommerce.downloads.preview');
         Route::get('/downloads/{downloadId}/download', [\App\Http\Controllers\Api\Ecommerce\EcommerceDownloadController::class, 'download'])
             ->name('api.v1.ecommerce.downloads.download');
+        Route::post('/downloads/{downloadId}/view', [\App\Http\Controllers\Api\Ecommerce\EcommerceDownloadController::class, 'markViewed'])
+            ->name('api.v1.ecommerce.downloads.view');
+        Route::post('/downloads/{downloadId}/print', [\App\Http\Controllers\Api\Ecommerce\EcommerceDownloadController::class, 'markPrinted'])
+            ->name('api.v1.ecommerce.downloads.print');
         Route::post('/downloads/request', [\App\Http\Controllers\Api\Ecommerce\EcommerceDownloadController::class, 'requestFiles'])
             ->name('api.v1.ecommerce.downloads.request');
     });
@@ -617,6 +621,11 @@ Route::prefix('ecommerce')->group(function () {
         Route::post('/admin/downloads', [\App\Http\Controllers\Api\Ecommerce\EcommerceAdminDownloadController::class, 'store']);
         Route::delete('/admin/downloads/{id}', [\App\Http\Controllers\Api\Ecommerce\EcommerceAdminDownloadController::class, 'destroy']);
         Route::match(['get', 'post'], '/admin/downloads/settings', [\App\Http\Controllers\Api\Ecommerce\EcommerceAdminDownloadController::class, 'settings']);
+        Route::get('/admin/downloads/{id}', [\App\Http\Controllers\Api\Ecommerce\EcommerceAdminDownloadController::class, 'show'])->whereNumber('id');
+        Route::get('/admin/downloads/{id}/logs', [\App\Http\Controllers\Api\Ecommerce\EcommerceAdminDownloadController::class, 'logs'])->whereNumber('id');
+        Route::post('/admin/downloads/{id}/expiry', [\App\Http\Controllers\Api\Ecommerce\EcommerceAdminDownloadController::class, 'updateExpiry'])->whereNumber('id');
+        Route::post('/admin/downloads/{id}/replace', [\App\Http\Controllers\Api\Ecommerce\EcommerceAdminDownloadController::class, 'replace'])->whereNumber('id');
+        Route::post('/admin/downloads/{id}/status', [\App\Http\Controllers\Api\Ecommerce\EcommerceAdminDownloadController::class, 'updateStatus'])->whereNumber('id');
 
         // Aliases for Customers & Businesses under ecommerce prefix
         Route::get('/admin/customers', [\App\Http\Controllers\Api\Admin\UserController::class, 'customers']);

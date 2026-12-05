@@ -491,6 +491,34 @@ class AssetController extends Controller
     /**
      * Store new asset
      */
+    /**
+     * Some asset columns are NOT NULL. A field the admin leaves blank arrives
+     * as null, so give it its fallback instead of letting the insert fail.
+     * A blank warranty means there is no warranty, not an "Active" one.
+     */
+    private function fillBlankRequiredColumns(array $data): array
+    {
+        $fallbacks = [
+            'warranty_status' => 'Not Applicable',
+            'condition' => 'New',
+            'purchase_type' => 'Purchased',
+            'purchase_cost' => 0,
+            'has_maintenance_schedule' => false,
+        ];
+
+        foreach ($fallbacks as $column => $fallback) {
+            if (array_key_exists($column, $data) && ($data[$column] === null || $data[$column] === '')) {
+                $data[$column] = $fallback;
+            }
+        }
+
+        if (array_key_exists('status', $data) && ($data['status'] === null || $data['status'] === '')) {
+            unset($data['status']);
+        }
+
+        return $data;
+    }
+
     public function store(Request $request)
     {
         $validator = Validator::make($request->all(), [
@@ -557,6 +585,8 @@ class AssetController extends Controller
         if (empty($data['images']) || !is_array($data['images'])) {
             $data['images'] = [];
         }
+
+        $data = $this->fillBlankRequiredColumns($data);
 
         $asset = CompanyAsset::create($data);
 
@@ -717,6 +747,7 @@ class AssetController extends Controller
         if (!empty($updateData['status'])) {
             $updateData['status'] = $this->normalizeStatus($updateData['status']);
         }
+        $updateData = $this->fillBlankRequiredColumns($updateData);
         $asset->update($updateData);
 
         // Sync maintenance schedule when next_service_date or has_maintenance_schedule is updated

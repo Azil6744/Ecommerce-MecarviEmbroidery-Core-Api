@@ -17,9 +17,15 @@ class EcommerceCustomerFile extends Model
         'category',
         'size_bytes',
         'download_count',
+        'download_limit',
+        'expires_at',
         'description',
         'notes',
         'status',
+    ];
+
+    protected $casts = [
+        'expires_at' => 'datetime',
     ];
 
     public function user()

@@ -22,6 +22,7 @@ class Kernel extends ConsoleKernel
         $schedule->command('ecommerce:send-membership-billing-notices')->dailyAt('06:00');
         // File Manager: permanently remove trash older than 30 days.
         $schedule->command('filemanager:purge-trash')->daily();
+        $schedule->command('downloads:send-expiry-reminders')->dailyAt('09:00');
         $schedule->command('mecarvi-cash:sweep')->dailyAt('01:00');
         $schedule->command('replacements:expire-overdue')->daily();
         $schedule->command('order-verifications:expire-overdue')->hourly();
