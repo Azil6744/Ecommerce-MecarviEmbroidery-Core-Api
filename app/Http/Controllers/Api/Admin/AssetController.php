@@ -496,6 +496,17 @@ class AssetController extends Controller
      * as null, so give it its fallback instead of letting the insert fail.
      * A blank warranty means there is no warranty, not an "Active" one.
      */
+    // Blank form fields arrive as "" and Postgres rejects "" for date and number columns.
+    private function blanksToNull(array $data): array
+    {
+        foreach ($data as $key => $value) {
+            if (is_string($value) && trim($value) === '') {
+                $data[$key] = null;
+            }
+        }
+        return $data;
+    }
+
     private function fillBlankRequiredColumns(array $data): array
     {
         $fallbacks = [
@@ -562,7 +573,7 @@ class AssetController extends Controller
             ], 422);
         }
 
-        $data = $request->all();
+        $data = $this->blanksToNull($request->all());
 
         // Auto generate tag if omitted
         if (empty($data['asset_tag'])) {
@@ -743,7 +754,7 @@ class AssetController extends Controller
 
         $oldStatus = $asset->status;
         $oldLocation = $asset->location;
-        $updateData = $request->all();
+        $updateData = $this->blanksToNull($request->all());
         if (!empty($updateData['status'])) {
             $updateData['status'] = $this->normalizeStatus($updateData['status']);
         }
@@ -955,7 +966,7 @@ class AssetController extends Controller
             return response()->json(['status' => 'error', 'errors' => $validator->errors()], 422);
         }
 
-        $data = $request->all();
+        $data = $this->blanksToNull($request->all());
         $data['asset_id'] = $asset->id;
         $recordType = $data['record_type'] ?? 'schedule';
         $data['record_type'] = $recordType;
@@ -1075,7 +1086,7 @@ class AssetController extends Controller
             ->where('id', $maintId)
             ->first();
 
-        $data = $request->all();
+        $data = $this->blanksToNull($request->all());
 
         if (!$record) {
             $data['asset_id'] = $asset->id;
@@ -1255,7 +1266,7 @@ class AssetController extends Controller
             return response()->json(['status' => 'error', 'errors' => $validator->errors()], 422);
         }
 
-        $data = $request->all();
+        $data = $this->blanksToNull($request->all());
         $data['asset_id'] = $asset->id;
         if (empty($data['expense_date'])) {
             $data['expense_date'] = $data['invoice_date'] ?? date('Y-m-d');
@@ -1540,7 +1551,7 @@ class AssetController extends Controller
             return response()->json(['status' => 'error', 'errors' => $validator->errors()], 422);
         }
 
-        $data = $request->all();
+        $data = $this->blanksToNull($request->all());
         $data['asset_id'] = $asset->id;
         $data['file_type'] = strtolower($data['file_type'] ?? 'pdf');
         $data['category'] = strtolower($data['category'] ?? 'purchase');

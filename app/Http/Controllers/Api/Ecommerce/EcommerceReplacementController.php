@@ -391,10 +391,20 @@ class EcommerceReplacementController extends Controller
             throw new ReplacementException('Only requests that have not been decided yet can be withdrawn.');
         }
 
-        DB::transaction(function () use ($replacement, $request) {
+        $validated = $request->validate([
+            'reason' => 'nullable|string|max:150',
+            'details' => 'nullable|string|max:1000',
+        ]);
+
+        DB::transaction(function () use ($replacement, $request, $validated) {
             $this->assertStatusUnchanged($replacement);
             $old = $replacement->status;
-            $replacement->update(['status' => EcommerceReplacement::STATUS_WITHDRAWN, 'withdrawn_at' => now()]);
+            $replacement->update([
+                'status' => EcommerceReplacement::STATUS_WITHDRAWN,
+                'withdrawn_at' => now(),
+                'withdraw_reason' => trim((string) ($validated['reason'] ?? '')) ?: null,
+                'withdraw_details' => trim((string) ($validated['details'] ?? '')) ?: null,
+            ]);
             $replacement->recordAudit('withdrawn', ['status' => $old], ['status' => $replacement->status], $request->user());
         });
 
@@ -643,6 +653,7 @@ class EcommerceReplacementController extends Controller
             'shipping_fee_status' => $r->shipping_fee_status ?? 'none',
             'fulfillment_method' => $r->fulfillment_method ?? 'shipping',
             'require_return' => (bool) $r->require_return,
+            'return_address' => \App\Services\ReturnSettingsService::address(),
             'return_tracking_carrier' => $r->return_tracking_carrier,
             'return_tracking_number' => $r->return_tracking_number,
             'return_deadline_at' => $r->return_deadline_at?->toIso8601String(),
@@ -650,11 +661,17 @@ class EcommerceReplacementController extends Controller
             'return_shipped_at' => $r->return_shipped_at?->toIso8601String(),
             'return_estimated_delivery_at' => $r->return_estimated_delivery_at?->toDateString(),
             'return_shipping_documents' => array_values((array) ($r->return_shipping_documents ?? [])),
+            'return_tracking_submitted_at' => $r->return_declaration_confirmed_at ? \Illuminate\Support\Carbon::parse($r->return_declaration_confirmed_at)->toIso8601String() : null,
+            'return_tracking_files' => \App\Services\ReplacementEvidenceService::describeFiles((array) ($r->return_shipping_documents ?? []), $r->return_declaration_confirmed_at),
             'customer_response_deadline_at' => $r->customer_response_deadline_at?->toIso8601String(),
             'replacement_tracking_carrier' => $r->replacement_tracking_carrier,
             'replacement_tracking_number' => $r->replacement_tracking_number,
             'decline_reason' => $r->decline_reason,
             'decline_details' => $r->decline_details,
+            'withdraw_reason' => $r->withdraw_reason,
+            'withdraw_details' => $r->withdraw_details,
+            'withdrawn_at' => $r->withdrawn_at?->toIso8601String(),
+            'order_date' => $r->order?->created_at?->toIso8601String(),
             'can_withdraw' => in_array($status, EcommerceReplacement::WITHDRAWABLE_STATUSES, true),
             'can_respond' => $status === EcommerceReplacement::STATUS_AWAITING_CUSTOMER_RESPONSE,
             'can_upload_tracking' => $status === EcommerceReplacement::STATUS_AWAITING_PRODUCT_RETURN,

@@ -54,6 +54,7 @@ class EcommerceReturn extends Model
         'inspection_condition',
         'inspection_notes',
         'inspection_evidence',
+        'inspection_report',
         'decline_reason',
         'decline_details',
         'customer_explanation',
@@ -65,6 +66,7 @@ class EcommerceReturn extends Model
         'return_receipt_urls',
         'customer_declaration_confirmed',
         'return_tracking_status',
+        'return_tracking_submitted_at',
     ];
 
     protected $casts = [
@@ -80,6 +82,7 @@ class EcommerceReturn extends Model
         'return_receipt_urls' => 'array',
         'customer_declaration_confirmed' => 'boolean',
         'inspection_evidence' => 'array',
+        'inspection_report' => 'array',
         'payment_method_details' => 'array',
         'requested_info' => 'array',
         'requested_at' => 'datetime',
@@ -89,6 +92,7 @@ class EcommerceReturn extends Model
         'cancelled_at' => 'datetime',
         'return_shipping_date' => 'date',
         'return_estimated_delivery' => 'date',
+        'return_tracking_submitted_at' => 'datetime',
         'return_window_deadline' => 'datetime',
     ];
 

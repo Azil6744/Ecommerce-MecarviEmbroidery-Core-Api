@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\Admin;
 use App\Exceptions\ReturnRefundException;
 use App\Http\Controllers\Controller;
 use App\Models\EcommerceReturn;
+use App\Services\ReturnInspectionService;
 use App\Services\ReturnNotificationService;
 use App\Services\ReturnRefundService;
 use App\Services\ReturnSettingsService;
@@ -158,6 +159,16 @@ class AdminReturnController extends Controller
                     'order_item_id' => $oid,
                     'productName' => $origItem?->product_name ?? $it['productName'] ?? $it['product_name'] ?? $it['name'] ?? 'Mecarvi Product',
                     'variant' => $it['variant'] ?? $it['variant_title'] ?? 'Standard',
+                    // Colour and size as chosen on the order (return popups).
+                    ...(function () use ($it, $origItem) {
+                        $opts = $origItem && is_array($origItem->product_options) ? $origItem->product_options : [];
+                        $parts = array_map('trim', explode('|', (string) ($opts['variant'] ?? '')));
+                        $pick = fn (array $keys) => collect($keys)->map(fn ($k) => is_array($opts[$k] ?? null) ? reset($opts[$k]) : ($opts[$k] ?? null))->first(fn ($v) => is_scalar($v) && trim((string) $v) !== '');
+                        return [
+                            'color' => $it['color'] ?? $pick(['color', 'Color', 'product_color']) ?? (count($parts) > 1 ? $parts[0] : null),
+                            'size' => $it['size'] ?? $pick(['size', 'Size', 'size_label']) ?? (count($parts) > 1 ? $parts[1] : null),
+                        ];
+                    })(),
                     'sku' => $origItem?->product_sku ?? $it['sku'] ?? $it['product_sku'] ?? ('SKU-' . ($idx + 1)),
                     'unitPrice' => $unitPrice,
                     'quantity' => $qty,
@@ -169,12 +180,13 @@ class AdminReturnController extends Controller
                     'conditionNote' => $it['conditionNote'] ?? $return->inspection_notes ?? null,
                     'acceptedQty' => isset($it['accepted_qty']) ? (int) $it['accepted_qty'] : null,
                     'reason' => $it['reason'] ?? null,
+                    'decision' => $it['decision'] ?? null,
                 ];
             }
         }
 
         $computedItemsSubtotal = count($items) > 0
-            ? round(array_reduce($items, fn ($sum, $it) => $sum + ($it['unitPrice'] * $it['quantity']), 0.0), 2)
+            ? round(array_reduce($items, fn ($sum, $it) => $sum + (($it['decision'] ?? null) === 'declined' ? 0 : $it['unitPrice'] * $it['quantity']), 0.0), 2)
             : (float) ($return->items_subtotal ?: $return->refund_amount ?: 0);
 
         // A direct claim is for the amount the customer claimed, not for the order's items.
@@ -299,6 +311,18 @@ class AdminReturnController extends Controller
             'statusKey' => $rawStatus,
             'trackingCarrier' => $return->return_tracking_carrier,
             'trackingNumber' => $return->return_tracking_number,
+            // What the customer submitted with their return shipment (Return Tracking Details popup).
+            'returnTrackingDetails' => $return->return_tracking_number ? [
+                'orderNumber' => $return->order_number ?: optional($order)->order_number,
+                'rmaNumber' => $return->rma_number,
+                'submittedAt' => optional($return->return_tracking_submitted_at)->toIso8601String(),
+                'carrier' => $return->return_tracking_carrier,
+                'trackingNumber' => $return->return_tracking_number,
+                'shippingDate' => optional($return->return_shipping_date)->format('Y-m-d'),
+                'estimatedDelivery' => optional($return->return_estimated_delivery)->format('Y-m-d'),
+                'files' => \App\Services\ReplacementEvidenceService::describeFiles((array) ($return->return_receipt_urls ?: []), $return->return_tracking_submitted_at),
+                'declarationConfirmed' => (bool) $return->customer_declaration_confirmed,
+            ] : null,
             'orderTracking' => $order ? ['carrier' => $order->tracking_carrier, 'number' => $order->tracking_number, 'deliveredAt' => optional($order->delivered_at)->format('M d, Y'), 'status' => $order->status] : null,
             'declineDetails' => $return->decline_details,
             'customerResponse' => $return->customer_response,
@@ -376,6 +400,9 @@ class AdminReturnController extends Controller
             'inspectionCondition' => $return->inspection_condition ?: null,
             'inspectionNotes' => $return->inspection_notes ?: null,
             'inspectionEvidence' => is_array($return->inspection_evidence) ? $return->inspection_evidence : [],
+            'inspection' => $return->received_at && ! ReturnRefundService::isDirect($return)
+                ? ReturnInspectionService::payload($return, true, request()->user())
+                : null,
             'requestedResolution' => $return->resolution ?: 'original_payment',
             'auditLog' => is_array($return->adjustments) && isset($return->adjustments['audit_log']) ? $return->adjustments['audit_log'] : [],
             'declineReason' => $return->decline_reason ?: $return->cancellation_reason,
@@ -522,6 +549,15 @@ class AdminReturnController extends Controller
         ]);
     }
 
+    /** Activity log entry made by the system (notification sent, label issued, return completed). */
+    protected function appendSystemLog(EcommerceReturn $return, string $action, array $details = []): void
+    {
+        $adjustments = is_array($return->adjustments) ? $return->adjustments : [];
+        $adjustments['audit_log'][] = \App\Support\ReturnAuditContext::system($action, $details);
+        $return->adjustments = $adjustments;
+        $return->save();
+    }
+
     /**
      * Append an entry to the return/refund audit log
      */
@@ -537,7 +573,7 @@ class AdminReturnController extends Controller
             'actor_name' => $actor?->name ?: 'Admin',
             'timestamp' => now()->toIso8601String(),
             'details' => $details,
-        ];
+        ] + \App\Support\ReturnAuditContext::fields(null, 'Admin');
 
         $log[] = $entry;
         $adjustments['audit_log'] = $log;
@@ -601,6 +637,10 @@ class AdminReturnController extends Controller
      */
     public function recordInspection(Request $request, $return)
     {
+        if ($request->filled('report')) {
+            return $this->recordInspectionReport($request, $return);
+        }
+
         $request->validate([
             'inspection_condition' => 'required|string|max:255',
             'inspection_notes' => 'nullable|string|max:2000',
@@ -674,6 +714,66 @@ class AdminReturnController extends Controller
             return response()->json([
                 'success' => true,
                 'message' => 'Inspection results recorded successfully.',
+                'data' => $this->transformReturn($return->fresh(['order.items.product', 'user'])),
+            ]);
+        });
+    }
+
+    /**
+     * Save the full Return Inspection popup (per-product findings, checklist, evidence, result).
+     */
+    protected function recordInspectionReport(Request $request, $return)
+    {
+        return $this->guarded($return, function (EcommerceReturn $return) use ($request) {
+            ReturnRefundService::assertOpen($return);
+            if (ReturnRefundService::isDirect($return)) {
+                throw new ReturnRefundException('A direct refund claim has no returned item to inspect.', 'not_a_return');
+            }
+            if (! $return->received_at) {
+                throw new ReturnRefundException('Log the returned item as received before recording the inspection.', 'not_received');
+            }
+            if (ReturnRefundService::payoutStarted($return)) {
+                throw new ReturnRefundException('A payout was already started for this request. The inspection can no longer change.', 'payout_started');
+            }
+            if (filled($return->inspection_report)) {
+                throw new ReturnRefundException('This return has already been inspected. A submitted inspection can only be viewed.', 'already_inspected');
+            }
+
+            $actor = $request->user();
+            [$report, $items, $evidence] = ReturnInspectionService::build($request, $return, $actor);
+            $resultLabel = ReturnInspectionService::RESULTS[$report['result']];
+            $again = filled($return->inspection_report);
+
+            $return->update([
+                'return_items' => $items,
+                'status' => 'inspection',
+                'return_status' => 'Inspection',
+                'return_status_detail' => "Merchandise inspected: {$resultLabel}. Recommended: {$report['recommended_action']}.",
+                'inspection_condition' => $resultLabel,
+                'inspection_notes' => $report['details'],
+                'inspection_evidence' => $evidence,
+                'inspection_report' => $report,
+            ]);
+
+            $this->appendAuditLog($return, $again ? 'inspection_updated' : 'inspection_recorded', [
+                'result' => $resultLabel,
+                'issue_verified' => ReturnInspectionService::ISSUE_VERIFIED[$report['issue_verified']],
+                'disposition' => $report['disposition'],
+                'recommended_action' => $report['recommended_action'],
+                'inspected_by' => $report['inspected_by'],
+                'inspected_at' => $report['inspection_date'] . ' ' . $report['inspection_time'],
+                'products' => collect($report['products'])->map(fn ($p) => [
+                    'received_qty' => $p['received_qty'],
+                    'condition' => $p['condition'],
+                    'score' => $p['score'],
+                ])->all(),
+                'evidence_count' => count($evidence),
+                'notification' => $again ? null : ReturnNotificationService::send($return, 'inspected', "Returned item inspected for {$return->return_number}", "Your returned item was inspected ({$resultLabel}). We will now complete your request."),
+            ]);
+
+            return response()->json([
+                'success' => true,
+                'message' => 'Inspection submitted successfully.',
                 'data' => $this->transformReturn($return->fresh(['order.items.product', 'user'])),
             ]);
         });
@@ -812,8 +912,33 @@ class AdminReturnController extends Controller
             'files' => 'nullable|array|max:1',
             'estimated_fees' => 'nullable|array',
             'estimated_fees.*' => 'numeric|min:0|max:1000000',
+            'label_carrier' => 'nullable|string|max:100',
+            'label_tracking_number' => 'nullable|string|max:100',
+            'label_shipping_speed' => 'nullable|string|max:100',
+            // One decision per requested item, in the order of return_items.
+            'item_decisions' => 'nullable|array',
+            'item_decisions.*' => 'in:approved,declined',
         ]);
         $settings = ReturnSettingsService::get();
+
+        // Items the admin declined stay on the request but are not returned or refunded.
+        $returnItems = array_values((array) ($return->return_items ?: []));
+        $decisions = array_values((array) $request->input('item_decisions', []));
+        $declinedNames = [];
+        if ($decisions !== []) {
+            if (count($decisions) !== count($returnItems)) {
+                throw new ReturnRefundException('Choose Approve or Decline for every item.', 'item_decisions_incomplete');
+            }
+            if (! in_array('approved', $decisions, true)) {
+                throw new ReturnRefundException('Approve at least one item, or decline the whole request instead.', 'nothing_approved');
+            }
+            foreach ($returnItems as $i => $it) {
+                $returnItems[$i] = array_merge((array) $it, ['decision' => $decisions[$i]]);
+                if ($decisions[$i] === 'declined') {
+                    $declinedNames[] = $it['productName'] ?? $it['product_name'] ?? $it['name'] ?? 'Item';
+                }
+            }
+        }
         $rmaNumber = $request->get('rma_number') ?: ($return->rma_number ?: ($settings['rmaPrefix'] . now()->format('Y') . '-' . str_pad($return->id, 5, '0', STR_PAD_LEFT)));
         if (EcommerceReturn::where('rma_number', $rmaNumber)->where('id', '!=', $return->id)->exists()) {
             throw new ReturnRefundException("The RMA number {$rmaNumber} is already used.", 'rma_used');
@@ -837,15 +962,30 @@ class AdminReturnController extends Controller
             'return_window_days' => $returnWindowDays,
             'return_window_deadline' => now()->addDays($returnWindowDays),
         ];
+        if ($decisions !== []) {
+            $updateData['return_items'] = $returnItems;
+        }
 
         // The label the customer prints, and the fees announced now; the real fees are decided after inspection.
         $label = \App\Services\ReplacementEvidenceService::store($request, 1, 'return_labels');
         if ($label) {
             $updateData['return_shipping_label_urls'] = array_merge((array) ($return->return_shipping_label_urls ?: []), $label);
         }
-        $fees = array_intersect_key((array) $request->input('estimated_fees', []), array_flip(['restockingFee', 'returnShippingCost', 'otherFee']));
+        $fees = array_intersect_key((array) $request->input('estimated_fees', []), array_flip(['restockingFee', 'returnShippingCost', 'otherFee', 'refundableTax']));
         if (array_sum($fees) > 0) {
             $updateData['adjustments'] = array_merge((array) ($return->adjustments ?: []), ['estimated_fees' => array_map(fn ($v) => round((float) $v, 2), $fees)]);
+        }
+        // Carrier and tracking number of the prepaid label, shown to the customer when Mecarvi pays.
+        if ($whoPaysShipping === 'mecarvi' && ($request->filled('label_carrier') || $request->filled('label_tracking_number') || $request->filled('label_shipping_speed'))) {
+            $updateData['adjustments'] = array_merge($updateData['adjustments'] ?? (array) ($return->adjustments ?: []), ['return_label' => [
+                'carrier' => trim((string) $request->get('label_carrier')) ?: null,
+                'tracking_number' => trim((string) $request->get('label_tracking_number')) ?: null,
+                'shipping_speed' => trim((string) $request->get('label_shipping_speed')) ?: null,
+            ]]);
+        }
+        // The return notes the customer sees on the request.
+        if ($request->filled('instructions')) {
+            $updateData['adjustments'] = array_merge($updateData['adjustments'] ?? (array) ($return->adjustments ?: []), ['return_notes' => trim((string) $request->get('instructions'))]);
         }
 
         $return->update($updateData);
@@ -855,6 +995,7 @@ class AdminReturnController extends Controller
             'who_pays_shipping' => $whoPaysShipping,
             'return_window_days' => $returnWindowDays,
             'estimated_fees' => $fees,
+            'declined_items' => $declinedNames,
             'shipping_label' => $label[0] ?? null,
             'notification' => ReturnNotificationService::send(
                 $return,
@@ -862,9 +1003,14 @@ class AdminReturnController extends Controller
                 "Return {$return->return_number} approved",
                 "Your return was approved. RMA number: {$rmaNumber}. Return method: {$returnMethod}. Return shipping is paid by "
                     . ($whoPaysShipping === 'mecarvi' ? 'Mecarvi' : 'you') . ". Please return the item by {$return->return_window_deadline->format('M d, Y')} to:\n{$return->return_address}"
+                    . ($declinedNames ? "\n\nNot approved for return: " . implode(', ', $declinedNames) . '. Please keep these items.' : '')
                     . ($request->filled('instructions') ? "\n\n" . $request->get('instructions') : '')
             ),
         ]);
+        $this->appendSystemLog($return, 'approval_notification_sent');
+        if ($label || ($whoPaysShipping === 'mecarvi' && $request->filled('label_tracking_number'))) {
+            $this->appendSystemLog($return, 'return_label_issued', ['tracking_number' => $request->get('label_tracking_number')]);
+        }
 
         return response()->json([
             'success' => true,
@@ -955,11 +1101,11 @@ class AdminReturnController extends Controller
             $before = (array) ($return->adjustments ?: []);
             foreach (['restockingFee', 'originalShippingCost', 'returnShippingCost', 'otherFee'] as $feeKey) {
                 if ((float) ($before[$feeKey] ?? 0) !== (float) ($adjustments[$feeKey] ?? 0)) {
-                    $adjustments['audit_log'][] = ['action' => 'fee_adjusted', 'actor_id' => $actor?->id, 'actor_name' => $actor?->name ?: 'Admin', 'timestamp' => now()->toIso8601String(), 'details' => ['fee' => $feeKey, 'from' => (float) ($before[$feeKey] ?? 0), 'to' => (float) ($adjustments[$feeKey] ?? 0)]];
+                    $adjustments['audit_log'][] = ['action' => 'fee_adjusted', 'actor_id' => $actor?->id, 'actor_name' => $actor?->name ?: 'Admin', 'timestamp' => now()->toIso8601String(), ...\App\Support\ReturnAuditContext::fields(null, 'Admin'), 'details' => ['fee' => $feeKey, 'from' => (float) ($before[$feeKey] ?? 0), 'to' => (float) ($adjustments[$feeKey] ?? 0)]];
                 }
             }
             if ($return->refund_method && strcasecmp((string) $return->refund_method, $refundMethod) !== 0) {
-                $adjustments['audit_log'][] = ['action' => 'refund_method_changed', 'actor_id' => $actor?->id, 'actor_name' => $actor?->name ?: 'Admin', 'timestamp' => now()->toIso8601String(), 'details' => ['from' => $return->refund_method, 'to' => $refundMethod]];
+                $adjustments['audit_log'][] = ['action' => 'refund_method_changed', 'actor_id' => $actor?->id, 'actor_name' => $actor?->name ?: 'Admin', 'timestamp' => now()->toIso8601String(), ...\App\Support\ReturnAuditContext::fields(null, 'Admin'), 'details' => ['from' => $return->refund_method, 'to' => $refundMethod]];
             }
             unset($adjustments['payout_unknown']);
             $return->update(['adjustments' => $adjustments]);
@@ -1051,6 +1197,7 @@ class AdminReturnController extends Controller
             'deductions' => ReturnRefundService::isDirect($return) ? 0 : ReturnRefundService::deductions($adjustments),
             'notification' => $refundNotice,
         ]);
+        $this->appendSystemLog($return, 'return_completed', ['approved_amount' => $approvedAmount]);
 
         $parts = [];
         if ($tenderBack['gift_card'] > 0) {
@@ -1092,6 +1239,7 @@ class AdminReturnController extends Controller
             'request_number' => $replacement->request_number,
             'replacement_order_number' => $orderNumber,
         ]);
+        $this->appendSystemLog($return, 'return_completed', ['replacement_order_number' => $orderNumber]);
 
         if ($request->boolean('notify_customer', true)) {
             app(\App\Services\ReplacementNotificationService::class)->notifyCustomer(
@@ -1119,6 +1267,7 @@ class AdminReturnController extends Controller
             'decline_reason' => 'nullable|string|max:255',
             'admin_note' => 'nullable|string|max:1000',
             'decline_details' => 'nullable|string|max:1000',
+            'next_steps' => 'nullable|string|max:1000',
             'inspection_evidence' => 'nullable|array|max:20',
             'inspection_evidence.*' => 'file|mimes:jpg,jpeg,png,webp,pdf|max:10240',
         ]);
@@ -1159,12 +1308,12 @@ class AdminReturnController extends Controller
                 'decline_details' => $request->decline_details,
                 'inspection_evidence' => $evidence,
                 'cancelled_at' => now(),
-            ]);
+            ] + ($request->filled('next_steps') ? ['adjustments' => array_merge((array) ($return->adjustments ?: []), ['decline_next_steps' => trim((string) $request->next_steps)])] : []));
 
             $this->appendAuditLog($return, 'request_declined', [
                 'reason' => $reason,
                 'details' => $request->decline_details,
-                'notification' => ReturnNotificationService::send($return, 'declined', "Request {$return->return_number} declined", trim("Your request was declined. Reason: {$reason}. " . $request->decline_details), $request->boolean('notify_customer', true)),
+                'notification' => ReturnNotificationService::send($return, 'declined', "Request {$return->return_number} declined", trim("Your request was declined. Reason: {$reason}. " . $request->decline_details . ($request->filled('next_steps') ? "\n\nWhat you can do: " . trim((string) $request->next_steps) : '')), $request->boolean('notify_customer', true)),
             ]);
 
             return response()->json([
@@ -1173,6 +1322,84 @@ class AdminReturnController extends Controller
                 'data' => $this->transformReturn($return->fresh(['order.items.product', 'user'])),
             ]);
         });
+    }
+
+    /**
+     * Answer the customer's request to cancel an approved return (Order Return Cancellation Request popup).
+     * Accept cancels the return; decline keeps it approved. The note is sent to the customer.
+     */
+    protected function decideCancellation(Request $request, $return, string $decision)
+    {
+        $request->validate([
+            'note' => ($decision === 'decline' ? 'required' : 'nullable') . '|string|max:2000',
+        ]);
+
+        return $this->guarded($return, function (EcommerceReturn $return) use ($request, $decision) {
+            $adjustments = (array) ($return->adjustments ?: []);
+            $pending = (array) ($adjustments['cancellation_request'] ?? []);
+            if (($pending['status'] ?? null) !== 'pending') {
+                throw new ReturnRefundException('There is no open cancellation request on this return.', 'no_cancellation_request');
+            }
+            ReturnRefundService::assertOpen($return);
+
+            $note = trim((string) $request->get('note'));
+            $adjustments['cancellation_request'] = array_merge($pending, [
+                'status' => $decision === 'accept' ? 'accepted' : 'declined',
+                'decided_at' => now()->toIso8601String(),
+                'decided_by' => optional(auth()->user())->name ?: 'Admin',
+                'admin_message' => $note ?: null,
+            ]);
+
+            $update = ['adjustments' => $adjustments];
+            if ($decision === 'accept') {
+                if ($return->received_at || ReturnRefundService::payoutStarted($return)) {
+                    throw new ReturnRefundException('The items were already received, so the return can no longer be cancelled.', 'already_received');
+                }
+                $update += [
+                    'status' => 'cancelled',
+                    'return_status' => 'Cancelled',
+                    'return_status_detail' => 'Cancelled at the customer\'s request.',
+                    'cancellation_reason' => $pending['reason'] ?? 'Cancelled by customer',
+                    'cancellation_details' => $pending['details'] ?? null,
+                    'cancelled_at' => now(),
+                ];
+            } else {
+                $update['return_status_detail'] = 'Cancellation request declined. The return is still approved.';
+            }
+            $return->update($update);
+
+            $this->appendAuditLog($return, $decision === 'accept' ? 'cancellation_accepted' : 'cancellation_declined', [
+                'reason' => $pending['reason'] ?? null,
+                'note' => $note ?: null,
+                'notification' => ReturnNotificationService::send(
+                    $return,
+                    $decision === 'accept' ? 'cancelled' : 'cancellation_declined',
+                    $decision === 'accept'
+                        ? "Return {$return->return_number} cancelled"
+                        : "Cancellation of return {$return->return_number} declined",
+                    ($decision === 'accept'
+                        ? 'Your return was cancelled as you asked. You can keep the items.'
+                        : 'Your request to cancel this return was declined. The return is still approved; please send the items back as instructed.')
+                        . ($note !== '' ? "\n\n{$note}" : '')
+                ),
+            ]);
+
+            return response()->json([
+                'success' => true,
+                'message' => $decision === 'accept' ? 'Return cancelled.' : 'Cancellation request declined.',
+                'data' => $this->transformReturn($return->fresh(['order.items.product', 'user'])),
+            ]);
+        });
+    }
+
+    public function acceptCancellation(Request $request, $return)
+    {
+        return $this->decideCancellation($request, $return, 'accept');
+    }
+
+    public function declineCancellation(Request $request, $return)
+    {
+        return $this->decideCancellation($request, $return, 'decline');
     }
 
     /**

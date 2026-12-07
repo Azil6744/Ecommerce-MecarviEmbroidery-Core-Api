@@ -102,7 +102,7 @@ class PaymentController extends Controller
             ]);
         }
 
-        $query = EcommerceOrder::with(['items.product']);
+        $query = EcommerceOrder::with(['items.product.category']);
 
         if (is_numeric($order)) {
             $query->where(function ($q) use ($order) {
@@ -117,7 +117,7 @@ class PaymentController extends Controller
 
         return response()->json([
             'success' => true,
-            'data' => [
+            'data' => array_merge([
                 'id' => $item->id,
                 'order_number' => $item->order_number,
                 'status' => strtolower((string) $item->status),
@@ -150,7 +150,7 @@ class PaymentController extends Controller
                 'estimated_delivery_at' => optional($item->estimated_delivery_at)->toIso8601String(),
                 'created_at' => optional($item->created_at)->toIso8601String(),
                 'items' => $item->items,
-            ],
+            ], \App\Services\OrderConfirmationPresenter::extras($item)),
         ]);
     }
 

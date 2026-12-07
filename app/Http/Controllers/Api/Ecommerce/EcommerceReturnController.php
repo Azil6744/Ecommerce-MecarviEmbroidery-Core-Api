@@ -177,7 +177,8 @@ class EcommerceReturnController extends Controller
         foreach ($existingReturns as $er) {
             foreach ((array) ($er->return_items ?? []) as $eri) {
                 $oid = (int) ($eri['order_item_id'] ?? $eri['id'] ?? 0);
-                if ($oid > 0) {
+                // An item declined at approval was never taken back, so it may be requested again.
+                if ($oid > 0 && ($eri['decision'] ?? null) !== 'declined') {
                     $alreadyReturnedQty[$oid] = ($alreadyReturnedQty[$oid] ?? 0) + (int) ($eri['quantity'] ?? $eri['qty'] ?? 1);
                 }
             }
@@ -195,7 +196,8 @@ class EcommerceReturnController extends Controller
                     ->flatMap(fn ($er) => (array) ($er->return_items ?? []))
                     ->filter(fn ($eri) => (int) ($eri['order_item_id'] ?? $eri['id'] ?? 0) === $oid)
                     ->sum(fn ($eri) => (int) ($eri['quantity'] ?? $eri['qty'] ?? 1));
-                if ($replaced > 0 && (int) ($alreadyReturnedQty[$oid] ?? 0) - $viaReturn + $replaced + (int) ($ni['quantity'] ?? 1) > $purchased) {
+                // A product gets either a return or a replacement, never both.
+                if ($replaced > 0 && $viaReturn === 0) {
                     return response()->json([
                         'success' => false,
                         'message' => ($ni['product_name'] ?? 'This item') . ' is already covered by a replacement request, so it cannot also be returned or refunded.',
@@ -348,6 +350,32 @@ class EcommerceReturnController extends Controller
         }
 
         $status = strtolower((string) $item->status);
+
+        // Once approved, the return can only be cancelled by Mecarvi: the customer's cancel becomes a request.
+        if ($status === 'approved' && ! $item->received_at) {
+            $adjustments = (array) ($item->adjustments ?: []);
+            if ((($adjustments['cancellation_request'] ?? [])['status'] ?? null) === 'pending') {
+                return response()->json(['success' => false, 'message' => 'Your cancellation request is already waiting for review.'], 422);
+            }
+            $adjustments['cancellation_request'] = [
+                'status' => 'pending',
+                'requested_at' => now()->toIso8601String(),
+                'requested_by' => 'Customer',
+                'reason' => $validated['cancellation_reason'] ?? null,
+                'details' => $validated['cancellation_details'] ?? null,
+            ];
+            $item->update(['adjustments' => $adjustments, 'return_status_detail' => 'Customer asked to cancel the return.']);
+            $this->log($request, $item, 'cancellation_requested', ['reason' => $validated['cancellation_reason'] ?? null], \App\Services\ReturnNotificationService::send(
+                $item, 'cancellation_requested', "Cancellation requested for {$item->return_number}", 'We received your request to cancel this return. We will let you know once it is reviewed.'
+            ));
+
+            return response()->json([
+                'success' => true,
+                'message' => 'Your cancellation request was sent for review.',
+                'data' => $this->returnPayload($item->fresh(['user', 'order.items.product'])),
+            ]);
+        }
+
         if (! in_array($status, ReturnRefundService::REVIEW_STATUSES, true) && $status !== 'investigation') {
             return response()->json(['success' => false, 'message' => 'Only a request that has not been decided yet can be cancelled.'], 422);
         }
@@ -506,6 +534,7 @@ class EcommerceReturnController extends Controller
             'return_receipt_urls' => $uploadedReceipts,
             'customer_declaration_confirmed' => $confirmed,
             'return_tracking_status' => 'shipped',
+            'return_tracking_submitted_at' => now(),
             'status' => 'item_returned',
             'return_status' => 'Item Returned',
             'return_status_detail' => 'Customer has shipped the item back. Tracking: ' . $carrier . ' ' . $trackingNumber,
@@ -634,7 +663,7 @@ class EcommerceReturnController extends Controller
     private function returnProblem(EcommerceOrder $order, ?array $items, string $reason): ?string
     {
         $settings = \App\Services\ReturnSettingsService::get();
-        if (strtolower((string) $order->status) !== 'completed') {
+        if (! in_array(strtolower((string) $order->status), ['completed', 'delivered', 'picked_up'], true)) {
             return 'An order can be returned once it is marked as completed.';
         }
         $deliveredAt = $order->delivered_at ?? $order->statusEvents()->whereIn('status', ['delivered', 'completed'])->oldest()->first()?->created_at;
@@ -677,7 +706,7 @@ class EcommerceReturnController extends Controller
             'actor_name' => $request->user()?->name ?: 'Customer',
             'timestamp' => now()->toIso8601String(),
             'details' => $details + ['notification' => $notification],
-        ];
+        ] + \App\Support\ReturnAuditContext::fields($request, 'Customer');
         $item->update(['adjustments' => $adjustments]);
     }
 
@@ -912,6 +941,28 @@ class EcommerceReturnController extends Controller
             'return_receipt_urls' => $return->return_receipt_urls ?: [],
             'customer_declaration_confirmed' => (bool) ($return->customer_declaration_confirmed ?? false),
             'return_tracking_status' => $return->return_tracking_status ?: 'pending_shipment',
+            'return_tracking_submitted_at' => optional($return->return_tracking_submitted_at)->toIso8601String(),
+            'return_tracking_files' => \App\Services\ReplacementEvidenceService::describeFiles(
+                (array) ($return->return_receipt_urls ?: []),
+                $return->return_tracking_submitted_at
+            ),
+            // Set by staff on approval: fees announced up front and, when Mecarvi pays, the prepaid label.
+            'estimated_fees' => (array) ($adjustments['estimated_fees'] ?? []),
+            'return_label' => [
+                'url' => ((array) ($return->return_shipping_label_urls ?: []))[0] ?? null,
+                'carrier' => $adjustments['return_label']['carrier'] ?? null,
+                'tracking_number' => $adjustments['return_label']['tracking_number'] ?? null,
+                'shipping_speed' => $adjustments['return_label']['shipping_speed'] ?? null,
+            ],
+            'return_notes' => $adjustments['return_notes'] ?? null,
+            'decline_next_steps' => $adjustments['decline_next_steps'] ?? null,
+            // Customer-visible part of a cancellation request on an approved return.
+            'cancellation_request' => isset($adjustments['cancellation_request']) ? array_intersect_key(
+                (array) $adjustments['cancellation_request'],
+                array_flip(['status', 'requested_at', 'reason', 'details', 'decided_at', 'admin_message'])
+            ) : null,
+            'refund_transaction_id' => $this->refundTransactionId($return),
+            'refund_payout_status' => $adjustments['refund_payout']['status'] ?? null,
             'created_at' => optional($return->created_at)->toIso8601String(),
             'updated_at' => optional($return->updated_at)->toIso8601String(),
             'order_total' => (float) ($order?->total_amount ?? $return->refund_amount ?? 0),
@@ -926,10 +977,27 @@ class EcommerceReturnController extends Controller
                 'items' => $order->items,
             ] : null,
             // Items saved without a picture get the product's own image (as the approved view does).
-            'return_items' => array_map(function ($it, $idx) use ($approvedItems) {
+            'return_items' => array_map(function ($it, $idx) use ($approvedItems, $orderItemsById) {
                 if (empty($it['image']) && ! empty($approvedItems[$idx]['image'])) {
                     $it['image'] = $approvedItems[$idx]['image'];
                 }
+                // Colour and size as chosen on the order, for the status popups.
+                $orig = ! empty($it['order_item_id']) ? $orderItemsById->get((int) $it['order_item_id']) : null;
+                $opts = $orig ? (is_array($orig->product_options) ? $orig->product_options : (json_decode((string) $orig->product_options, true) ?: [])) : [];
+                $pick = function (array $keys) use ($opts) {
+                    foreach ($keys as $k) {
+                        $v = $opts[$k] ?? null;
+                        if (is_array($v)) {
+                            $v = reset($v);
+                        }
+                        if (is_scalar($v) && trim((string) $v) !== '') {
+                            return trim((string) $v);
+                        }
+                    }
+                    return null;
+                };
+                $it['color'] = $it['color'] ?? $pick(['color', 'Color', 'product_color']);
+                $it['size'] = $it['size'] ?? $pick(['size', 'Size', 'size_label']);
                 return $it;
             }, array_values($items), array_keys(array_values($items))),
             'approved_view_data' => $approvedViewData,
@@ -941,11 +1009,13 @@ class EcommerceReturnController extends Controller
     private function customerTimeline(EcommerceReturn $return, string $status): array
     {
         $date = fn ($d, $f) => $d ? $d->format($f) : null;
-        $row = fn (string $step, bool $done, $at = null) => ['step' => $step, 'date' => $date($at, 'M d'), 'time' => $date($at, 'h:i A'), 'completed' => $done];
+        $row = fn (string $step, bool $done, $at = null) => ['step' => $step, 'date' => $date($at, 'M d'), 'time' => $date($at, 'h:i A'), 'completed' => $done, 'at' => $at ? $at->toIso8601String() : null];
         $requested = $return->requested_at ?: $return->created_at;
         $closedBad = in_array($status, ['declined', 'rejected', 'cancelled'], true);
         $label = $status === 'cancelled' ? 'Cancelled' : 'Declined';
         $direct = ReturnRefundService::isDirect($return);
+        $audit = $this->auditTimes($return);
+        $reviewedAt = $audit['status:under_review'] ?? $audit['status:processing'] ?? $audit['more_info_requested'] ?? $return->approved_at;
 
         // The furthest stage reached; a declined case keeps the stages it passed.
         $rank = ['pending' => 0, 'return_requested' => 0, 'processing' => 1, 'under_review' => 1, 'more_details_requested' => 1, 'investigation' => 2, 'approved' => 3, 'item_returned' => 4, 'item_received' => 5, 'inspection' => 6, 'resolution' => 7, 'refunded' => 8, 'completed' => 8];
@@ -954,11 +1024,11 @@ class EcommerceReturnController extends Controller
             : ($rank[$status] ?? 0);
 
         $steps = $direct
-            ? [$row('Refund Requested', true, $requested), $row('Under Review', $at >= 1), $row('Investigation', $at >= 2)]
+            ? [$row('Refund Requested', true, $requested), $row('Under Review', $at >= 1, $reviewedAt), $row('Investigation', $at >= 2, $audit['status:investigation'] ?? null)]
             : [
-                $row('Return Requested', true, $requested), $row('Under Review', $at >= 1), $row('Approved', $at >= 3, $return->approved_at),
-                $row('Item Returned', $at >= 4 || (bool) $return->return_tracking_number, $return->return_shipping_date), $row('Item Received', $at >= 5, $return->received_at),
-                $row('Inspection', $at >= 6),
+                $row('Return Requested', true, $requested), $row('Under Review', $at >= 1, $reviewedAt), $row('Approved', $at >= 3, $return->approved_at),
+                $row('Item Returned', $at >= 4 || (bool) $return->return_tracking_number, $return->return_tracking_submitted_at ?: $return->return_shipping_date), $row('Item Received', $at >= 5, $return->received_at),
+                $row('Inspection', $at >= 6, $audit['inspection_recorded'] ?? null),
             ];
         if ($closedBad) {
             $steps = array_values(array_filter($steps, fn ($s) => $s['completed']));
@@ -975,6 +1045,33 @@ class EcommerceReturnController extends Controller
         }
 
         return $steps;
+    }
+
+    /** The processor / store-credit reference of the refund, or this refund's own reference when the wallet was credited. */
+    private function refundTransactionId(EcommerceReturn $return): ?string
+    {
+        if (! $return->refunded_at) {
+            return null;
+        }
+        $adjustments = (array) ($return->adjustments ?: []);
+        $reference = $adjustments['refund_payout']['reference'] ?? $adjustments['refund_breakdown']['gateway_refund_id'] ?? null;
+
+        return $reference ?: 'RFD-' . $return->refunded_at->format('Y') . '-' . str_pad((string) $return->id, 6, '0', STR_PAD_LEFT);
+    }
+
+    /** When staff first did each step, read from the case's audit log. */
+    private function auditTimes(EcommerceReturn $return): array
+    {
+        $times = [];
+        foreach ((array) (((array) ($return->adjustments ?: []))['audit_log'] ?? []) as $entry) {
+            $action = $entry['action'] ?? '';
+            $key = $action === 'status_updated' ? 'status:' . ($entry['details']['to'] ?? '') : $action;
+            if (! isset($times[$key]) && ! empty($entry['timestamp'])) {
+                $times[$key] = \Illuminate\Support\Carbon::parse($entry['timestamp']);
+            }
+        }
+
+        return $times;
     }
 
     private function filterWritableColumns(array $payload): array

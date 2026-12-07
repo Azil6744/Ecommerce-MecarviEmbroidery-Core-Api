@@ -142,6 +142,7 @@ class CheckoutController extends Controller
             'guest_shipping_address' => 'nullable|array',
             'guest_billing_address' => 'nullable|array',
             'shipping_type' => 'nullable|string|max:20',
+            'delivery_estimate' => 'nullable|string|max:60',
             'shipping_rate_token' => 'nullable|string',
             'shipping_groups' => 'nullable|array',
         ]);
@@ -780,6 +781,14 @@ class CheckoutController extends Controller
                 'order_number' => EcommerceOrder::generateOrderNumber(),
                 'order_date' => Carbon::today(),
             ];
+
+            // Delivery estimate the customer chose at checkout ("2-3 Business Days" → order date + 3 business days).
+            if ($range = \App\Services\OrderConfirmationPresenter::parseDays($validated['delivery_estimate'] ?? null)) {
+                $orderData['metadata']['delivery_window'] = $validated['delivery_estimate'];
+                $orderData['estimated_delivery_at'] = $range['unit'] === 'hours'
+                    ? now()->addHours($range['max'])
+                    : now()->addWeekdays($range['max']);
+            }
 
             // Lock the coupon/deal row and re-check its limits, so two checkouts at the same time
             // cannot both use the last remaining use.

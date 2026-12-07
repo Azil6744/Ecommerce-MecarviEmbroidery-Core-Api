@@ -205,7 +205,7 @@ class EcommerceReviewController extends Controller
      * Order statuses that make a purchase eligible for a review.
      * A customer can only review a product once the order is marked completed in admin.
      */
-    private const REVIEWABLE_ORDER_STATUSES = ['completed', 'complete'];
+    private const REVIEWABLE_ORDER_STATUSES = ['completed', 'complete', 'delivered', 'picked_up'];
 
     /**
      * Resolve the product a review refers to (by id or SKU). Returns null when it does not exist.

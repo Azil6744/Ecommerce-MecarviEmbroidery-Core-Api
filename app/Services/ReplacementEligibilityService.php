@@ -35,7 +35,7 @@ class ReplacementEligibilityService
         if ($order->is_replacement || strtolower((string) $order->payment_status) === 'complimentary') {
             throw new ReplacementException('A replacement or complimentary item cannot be replaced again.');
         }
-        if (strtolower((string) ($order->order_status ?: $order->status)) !== 'completed') {
+        if (! in_array(strtolower((string) ($order->order_status ?: $order->status)), ['completed', 'delivered', 'picked_up'], true)) {
             throw new ReplacementException('A replacement can be requested once the order is marked as completed.');
         }
         if (in_array(strtolower((string) $order->payment_status), ['refunded', 'voided', 'failed', 'payment_failed', 'chargeback'], true)) {
@@ -84,6 +84,10 @@ class ReplacementEligibilityService
         }
 
         $compensated = $this->compensatedQty($order, $item);
+        // A product gets either a return or a replacement, never both.
+        if ($compensated > 0) {
+            throw new ReplacementException("{$name} already has a return request, so a replacement cannot also be requested.");
+        }
         $inProgress = (int) $related
             ->filter(fn ($i) => in_array($i->replacement->status, EcommerceReplacement::IN_PROGRESS_STATUSES, true)
                 && (int) $i->original_order_item_id === (int) $item->id)

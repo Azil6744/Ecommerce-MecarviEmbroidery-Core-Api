@@ -139,6 +139,10 @@ class AdminReviewController extends Controller
                 return $missing;
             }
             $replyText = trim((string) ($request->input('admin_reply') ?? $request->input('reply') ?? ''));
+            $effectiveStatus = $updates['status'] ?? $oldStatus;
+            if ($replyText !== '' && in_array($effectiveStatus, [EcommerceReview::STATUS_REJECTED, 'declined'], true)) {
+                return response()->json(['message' => 'Declined reviews are not published, so they cannot be replied to.'], 422);
+            }
             $updates['admin_reply'] = $replyText !== '' ? $replyText : null;
             $updates['admin_reply_at'] = $replyText !== '' ? now() : null;
         }
@@ -192,6 +196,11 @@ class AdminReviewController extends Controller
 
         if ($missing = $this->missingReplyColumnsResponse($review)) {
             return $missing;
+        }
+
+        $currentStatus = strtolower(trim((string) $review->status));
+        if ($replyText !== '' && in_array($currentStatus, [EcommerceReview::STATUS_REJECTED, 'declined'], true)) {
+            return response()->json(['message' => 'Declined reviews are not published, so they cannot be replied to.'], 422);
         }
 
         $review->forceFill([

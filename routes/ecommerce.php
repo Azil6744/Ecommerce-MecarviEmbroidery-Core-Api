@@ -399,6 +399,7 @@ Route::prefix('ecommerce')->group(function () {
             $c = \App\Http\Controllers\Api\Admin\AdminFileManagerController::class;
             Route::get('/', [$c, 'dashboard']);
             Route::get('/activity', [$c, 'activityIndex']);
+            Route::delete('/activity/{id}', [$c, 'activityDestroy'])->whereNumber('id');
 
             Route::get('/folders', [$c, 'folderIndex']);
             Route::post('/folders/list', [$c, 'folderIndex']); // same as GET, lets a folder password travel in the body
@@ -527,6 +528,8 @@ Route::prefix('ecommerce')->group(function () {
             Route::post('/admin/refunds/{return}/receive', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'markReceived']);
             Route::post('/admin/refunds/{return}/inspect', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'recordInspection']);
             Route::post('/admin/refunds/{return}/request-info', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'requestInfo']);
+            Route::post('/admin/refunds/{return}/cancellation/accept', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'acceptCancellation']);
+            Route::post('/admin/refunds/{return}/cancellation/decline', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'declineCancellation']);
             Route::put('/admin/refunds/{return}/note', [\App\Http\Controllers\Api\Admin\AdminReturnController::class, 'updateNote']);
         });
 

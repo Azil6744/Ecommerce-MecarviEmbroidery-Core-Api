@@ -93,13 +93,16 @@ class MecarviCashService
         $ids = $collection->pluck('id')->all();
         $existing = EcommerceWalletAccount::whereIn('user_id', $ids)->get()->keyBy('user_id');
         $missing = [];
+        $newNumbers = [];
         $now = now();
 
         foreach ($collection as $u) {
             if (! $existing->has($u->id)) {
+                $newNumbers[] = $number = EcommerceWalletAccount::newVaultNumber($newNumbers);
                 $missing[] = [
                     'user_id' => $u->id,
                     'wallet_code' => 'WLT-' . str_pad((string) $u->id, 7, '0', STR_PAD_LEFT),
+                    'vault_number' => $number,
                     'wallet_type' => strtolower((string) $u->role) === 'business' ? 'business' : 'customer',
                     'status' => 'active',
                     'created_at' => $now,
@@ -111,6 +114,13 @@ class MecarviCashService
         if ($missing) {
             EcommerceWalletAccount::insertOrIgnore($missing);
             $existing = EcommerceWalletAccount::whereIn('user_id', $ids)->get()->keyBy('user_id');
+        }
+
+        // Older vaults created before vault numbers existed get one the first time they are listed.
+        foreach ($existing as $account) {
+            if (! $account->vault_number) {
+                $account->forceFill(['vault_number' => EcommerceWalletAccount::newVaultNumber()])->save();
+            }
         }
 
         return $existing;

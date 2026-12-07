@@ -843,6 +843,17 @@ class AdminReplacementController extends Controller
             'trackingNumber' => $r->replacement_tracking_number ?? '',
             'returnTrackingCarrier' => $r->return_tracking_carrier ?? '',
             'returnTrackingNumber' => $r->return_tracking_number ?? '',
+            'returnTrackingDetails' => $r->return_tracking_number ? [
+                'orderNumber' => $r->order_number ?: ($r->order?->order_number ?? ''),
+                'rmaNumber' => $r->rma_number ?? '',
+                'submittedAt' => $r->return_declaration_confirmed_at?->toIso8601String(),
+                'carrier' => $r->return_tracking_carrier,
+                'trackingNumber' => $r->return_tracking_number,
+                'shippingDate' => $r->return_shipped_at?->toDateString(),
+                'estimatedDelivery' => $r->return_estimated_delivery_at?->toDateString(),
+                'files' => \App\Services\ReplacementEvidenceService::describeFiles((array) ($r->return_shipping_documents ?? []), $r->return_declaration_confirmed_at),
+                'declarationConfirmed' => (bool) $r->return_declaration_confirmed_at,
+            ] : null,
         ];
     }
 

@@ -552,15 +552,21 @@ class EcommerceOrderController extends Controller
         $replacedQtyByItem = [];
         $replacementStatusByItem = [];
         $replacementInfoByItem = [];
+        // Which request (return or replacement) already covers each item, and when it was made.
+        $requestByItem = [];
         foreach ($order->returns as $ret) {
             $st = strtolower((string) $ret->status);
             if (in_array($st, ['rejected', 'cancelled', 'declined'], true)) {
                 continue;
             }
+            $direct = $ret->refund_origin === \App\Services\ReturnRefundService::DIRECT;
             foreach ((array) ($ret->return_items ?? []) as $ri) {
                 $oid = (int) ($ri['order_item_id'] ?? $ri['id'] ?? 0);
                 if ($oid > 0) {
                     $returnedQtyByItem[$oid] = ($returnedQtyByItem[$oid] ?? 0) + (int) ($ri['quantity'] ?? $ri['qty'] ?? 1);
+                    if (! $direct && $ret->resolution !== 'replacement') {
+                        $requestByItem[$oid] ??= ['type' => 'return', 'at' => optional($ret->requested_at ?: $ret->created_at)->toIso8601String()];
+                    }
                 }
             }
         }
@@ -577,6 +583,7 @@ class EcommerceOrderController extends Controller
                     $replacedQtyByItem[$oid] = ($replacedQtyByItem[$oid] ?? 0) + $qty;
                     $replacementStatusByItem[$oid] = $repStatus;
                     $replacementInfoByItem[$oid] = ['number' => $rep->request_number, 'label' => $rep->statusLabel()];
+                    $requestByItem[$oid] ??= ['type' => 'replacement', 'at' => optional($rep->created_at)->toIso8601String()];
                 }
             }
         }
@@ -594,7 +601,7 @@ class EcommerceOrderController extends Controller
             $billingAddress = $shippingAddress;
         }
 
-        $items = $order->items->map(function ($item) use ($returnedQtyByItem, $replacedQtyByItem, $replacementStatusByItem, $replacementInfoByItem) {
+        $items = $order->items->map(function ($item) use ($returnedQtyByItem, $replacedQtyByItem, $replacementStatusByItem, $replacementInfoByItem, $requestByItem) {
             $options = $item->product_options ?? $item->options ?? [];
             $options = is_array($options) ? $options : (is_string($options) ? (json_decode($options, true) ?: []) : []);
             
@@ -707,6 +714,9 @@ class EcommerceOrderController extends Controller
                 'replacement_status_label' => $replacementInfoByItem[$item->id]['label'] ?? null,
                 'already_replaced' => $replacedQty > 0 && $replacedQty >= (int) $item->quantity,
                 'already_returned' => $returnedQty >= (int) $item->quantity,
+                // Either a return or a replacement covers the item; then neither can be requested again.
+                'request_type' => $requestByItem[$item->id]['type'] ?? null,
+                'requested_at' => $requestByItem[$item->id]['at'] ?? null,
                 'unit_price' => (float) $item->unit_price,
                 'total_price' => (float) $item->total_price,
                 'image' => $img,
@@ -836,6 +846,27 @@ class EcommerceOrderController extends Controller
             'payment_date' => is_array($order->metadata) && isset($order->metadata['payment_date']) ? $order->metadata['payment_date'] : (optional($order->created_at ?: $order->order_date)->format('M d, Y h:i A')),
             'items' => $items,
             'proofs' => $proofs,
+            // The logo / artwork the customer uploaded with each item when ordering.
+            'artwork' => $order->items->flatMap(function ($item) {
+                $options = is_array($item->product_options) ? $item->product_options : (json_decode((string) $item->product_options, true) ?: []);
+                $urls = [];
+                foreach (['uploaded_logo_path', 'logo_url', 'artwork_url', 'design_url'] as $key) {
+                    foreach ((array) ($options[$key] ?? []) as $u) {
+                        if (is_string($u) && trim($u) !== '' && ! str_starts_with($u, 'data:')) {
+                            $urls[] = trim($u);
+                        }
+                    }
+                }
+                $toUrl = fn (string $u) => preg_match('#^https?://#', $u) ? $u
+                    : (str_starts_with(ltrim($u, '/'), 'storage/') ? asset(ltrim($u, '/')) : asset('storage/' . ltrim($u, '/')));
+
+                return collect(array_values(array_unique(array_map($toUrl, $urls))))->map(fn ($url) => [
+                    'url' => $url,
+                    'name' => basename((string) parse_url($url, PHP_URL_PATH)),
+                    'item_name' => $item->product_name ?: optional($item->product)->name,
+                    'placement' => is_scalar($options['placement'] ?? null) ? (string) $options['placement'] : (is_scalar($options['Embroidery Placement'] ?? null) ? (string) $options['Embroidery Placement'] : null),
+                ]);
+            })->values(),
             // Staff notes and fraud reasons never reach the customer.
             'verifications' => $order->verifications->map(fn ($v) => \App\Services\OrderVerificationService::customerPayload($v->setRelation('order', null)))->values(),
             'status_events' => $order->statusEvents->reject(fn ($e) => $e->is_internal)->map(fn ($e) => [
@@ -907,7 +938,7 @@ class EcommerceOrderController extends Controller
                 ];
             })(),
             'can_cancel' => ! $order->is_replacement && in_array(strtolower($order->status), self::CANCELABLE_STATUSES, true),
-            'can_return' => ! $order->is_replacement && strtolower((string) $order->payment_status) !== 'complimentary' && strtolower((string) $order->status) === 'completed',
+            'can_return' => ! $order->is_replacement && strtolower((string) $order->payment_status) !== 'complimentary' && in_array(strtolower((string) $order->status), ['completed', 'delivered', 'picked_up'], true),
             'can_dispute' => ! in_array(strtolower($order->status), ['cancelled', 'refunded'], true),
             'can_reorder' => $items->isNotEmpty(),
             'cancellation_reason' => is_array($order->metadata) && isset($order->metadata['cancellation_reason'])

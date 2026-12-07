@@ -78,4 +78,30 @@ class ReplacementEvidenceService
             return asset('storage/' . $path);
         }, $contents);
     }
+
+    /**
+     * Name, type, size and upload time for files this app stored on the public disk,
+     * so a customer and staff can see what was sent with a return shipment.
+     */
+    public static function describeFiles(array $urls, $uploadedAt = null): array
+    {
+        $prefix = rtrim(asset('storage'), '/') . '/';
+        $files = [];
+        foreach (array_values(array_unique(array_filter($urls, 'is_string'))) as $url) {
+            $path = str_starts_with($url, $prefix) ? substr($url, strlen($prefix)) : (preg_match('#/storage/(.+)$#', (string) parse_url($url, PHP_URL_PATH), $m) ? $m[1] : null);
+            $disk = Storage::disk('public');
+            $exists = $path !== null && $disk->exists($path);
+            $ext = strtolower(pathinfo((string) parse_url($url, PHP_URL_PATH), PATHINFO_EXTENSION));
+            $files[] = [
+                'url' => $url,
+                'name' => basename((string) parse_url($url, PHP_URL_PATH)),
+                'type' => $ext === 'pdf' ? 'pdf' : 'image',
+                'size' => $exists ? (int) $disk->size($path) : null,
+                'uploaded_at' => $uploadedAt ? \Illuminate\Support\Carbon::parse($uploadedAt)->toIso8601String()
+                    : ($exists ? \Illuminate\Support\Carbon::createFromTimestamp($disk->lastModified($path))->toIso8601String() : null),
+            ];
+        }
+
+        return $files;
+    }
 }

@@ -38,7 +38,7 @@ class ReturnRefundService
     public const REVIEW_STATUSES = ['pending', 'return_requested', 'under_review', 'processing', 'more_details_requested'];
 
     /** Keys inside `adjustments` that belong to the system and must survive a form submit. */
-    private const SYSTEM_KEYS = ['audit_log', 'refund_breakdown', 'refund_payout', 'payout_unknown', 'replacement', 'estimated_fees'];
+    private const SYSTEM_KEYS = ['audit_log', 'refund_breakdown', 'refund_payout', 'payout_unknown', 'replacement', 'estimated_fees', 'return_label', 'return_notes', 'decline_next_steps', 'cancellation_request'];
 
     public static function isDirect(EcommerceReturn $return): bool
     {
@@ -115,6 +115,10 @@ class ReturnRefundService
         $prices = $return->order ? $return->order->items->keyBy('id') : collect();
         $sum = 0.0;
         foreach ((array) ($return->return_items ?: []) as $it) {
+            // Items declined when the return was approved are not part of it.
+            if (($it['decision'] ?? null) === 'declined') {
+                continue;
+            }
             $orig = $prices->get((int) ($it['order_item_id'] ?? 0));
             $price = $orig ? (float) $orig->unit_price : (float) ($it['unitPrice'] ?? $it['unit_price'] ?? $it['price'] ?? 0);
             // After inspection only the accepted quantity is refundable.
@@ -386,7 +390,7 @@ class ReturnRefundService
         $value = 0.0;
         foreach ((array) ($return->return_items ?: []) as $it) {
             $orig = $byId->get((int) ($it['order_item_id'] ?? 0));
-            if (! $orig) {
+            if (! $orig || ($it['decision'] ?? null) === 'declined') {
                 continue;
             }
             $qty = min((int) $orig->quantity, (int) ($it['accepted_qty'] ?? $it['quantity'] ?? $it['qty'] ?? 1));
@@ -472,6 +476,7 @@ class ReturnRefundService
                     'replacement' => [
                         'request_number' => $rep->request_number,
                         'order_number' => $replacementOrder->order_number,
+                        'created_at' => now()->toIso8601String(),
                     ],
                 ]),
             ]);

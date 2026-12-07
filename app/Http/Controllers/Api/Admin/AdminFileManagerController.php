@@ -98,6 +98,14 @@ class AdminFileManagerController extends Controller
      * GET activity?search=&actor_id=&type=files|folders|departments|categories|<action>&page=&per_page=
      * Full activity log for the "View All" popup.
      */
+    /** Removes one entry from the File Manager activity log. */
+    public function activityDestroy(int $id): JsonResponse
+    {
+        FmActivity::query()->whereKey($id)->firstOrFail()->delete();
+
+        return response()->json(['success' => true, 'message' => 'Activity removed.']);
+    }
+
     public function activityIndex(Request $request): JsonResponse
     {
         $q = FmActivity::query();

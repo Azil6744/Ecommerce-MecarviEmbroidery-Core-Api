@@ -76,6 +76,7 @@ class AdminMecarviCashController extends Controller
         return [
             'id' => $u->id,
             'wallet_id' => $a->wallet_code,
+            'vault_number' => $a->vault_number,
             'wallet_type' => ucfirst($a->wallet_type),
             'name' => $u->business_name ?: $u->name,
             'email' => $u->email,

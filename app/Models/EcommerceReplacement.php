@@ -114,6 +114,8 @@ class EcommerceReplacement extends Model
         'admin_notes',
         'supporting_documents',
         'withdrawn_at',
+        'withdraw_reason',
+        'withdraw_details',
         'completed_at',
         'review_flags',
         'original_shipping_address',
