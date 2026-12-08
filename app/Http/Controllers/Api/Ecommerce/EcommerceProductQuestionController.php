@@ -462,7 +462,9 @@ class EcommerceProductQuestionController extends Controller
     public function show(Request $request, $id)
     {
         $user = $request->user();
-        $admin = $this->isAdmin($user);
+        // Full (unmoderated) view only on admin routes: an admin browsing the storefront
+        // sees what customers see, plus their own pending posts.
+        $admin = $this->isAdminRequest($request);
 
         $question = EcommerceProductQuestion::with($this->relations($admin, $user))->findOrFail($id);
 
@@ -775,13 +777,14 @@ class EcommerceProductQuestionController extends Controller
             }
         }
 
-        $updatedQuestion = EcommerceProductQuestion::with($this->relations($isAdminUser, $user))->find($id);
+        $adminView = $this->isAdminRequest($request);
+        $updatedQuestion = EcommerceProductQuestion::with($this->relations($adminView, $user))->find($id);
 
         return response()->json([
             'success' => true,
             'message' => $role === 'admin' ? 'Answer posted.' : 'Your answer was submitted and will appear once it has been approved.',
             'data' => $reply,
-            'question' => $isAdminUser ? $updatedQuestion : $this->publicView($updatedQuestion),
+            'question' => $adminView ? $updatedQuestion : $this->publicView($updatedQuestion),
         ], 201);
     }
 
