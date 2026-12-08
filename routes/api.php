@@ -1155,6 +1155,8 @@ Route::prefix('v1')->group(function () {
         Route::get('/admin/order-proofs/stats', [\App\Http\Controllers\Api\Admin\OrderProofController::class, 'stats']);
         Route::get('/admin/order-proofs', [\App\Http\Controllers\Api\Admin\OrderProofController::class, 'index']);
         Route::post('/admin/order-proofs', [\App\Http\Controllers\Api\Admin\OrderProofController::class, 'store']);
+        Route::get('/admin/order-proofs/builder-options', [\App\Http\Controllers\Api\Admin\OrderProofController::class, 'builderOptions']);
+        Route::post('/admin/order-proofs/builder', [\App\Http\Controllers\Api\Admin\OrderProofController::class, 'storeBuilder']);
         Route::get('/admin/order-proofs/{id}', [\App\Http\Controllers\Api\Admin\OrderProofController::class, 'show']);
         Route::put('/admin/order-proofs/{id}', [\App\Http\Controllers\Api\Admin\OrderProofController::class, 'update']);
         Route::post('/admin/order-proofs/{id}/send', [\App\Http\Controllers\Api\Admin\OrderProofController::class, 'send']);
@@ -3188,6 +3190,9 @@ Route::prefix('v1')->group(function () {
             ->name('api.v1.service-how-it-works-section.store');
 
         // Categories Management (Admin Only)
+        // Choose which 6 top-level categories fill the storefront mega menu cards
+        Route::put('categories-mega-menu', [CategoryController::class, 'updateMegaMenu'])
+            ->name('api.v1.categories.mega-menu');
         Route::apiResource('categories', CategoryController::class);
 
         // Products Management (Admin Only)
@@ -3416,6 +3421,9 @@ Route::get('admin/moderation-logs', [\App\Http\Controllers\Api\Admin\ModerationA
 
 // Public / User Product Questions Direct alias
 Route::prefix('product-questions')->middleware(['central.auth:optional'])->group(function () {
+    Route::get('/my-summary', [\App\Http\Controllers\Api\Ecommerce\EcommerceProductQuestionController::class, 'mySummary'])->middleware('central.auth');
+    Route::get('/ask-catalog', [\App\Http\Controllers\Api\Ecommerce\EcommerceProductQuestionController::class, 'askCatalog']);
+    Route::post('/batch', [\App\Http\Controllers\Api\Ecommerce\EcommerceProductQuestionController::class, 'storeBatch'])->middleware('central.auth');
     Route::get('/stats', [\App\Http\Controllers\Api\Ecommerce\EcommerceProductQuestionController::class, 'stats']);
     Route::get('/', [\App\Http\Controllers\Api\Ecommerce\EcommerceProductQuestionController::class, 'index']);
     Route::post('/', [\App\Http\Controllers\Api\Ecommerce\EcommerceProductQuestionController::class, 'store'])->middleware('central.auth');

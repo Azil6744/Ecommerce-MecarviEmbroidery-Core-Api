@@ -34,6 +34,7 @@ class CategoryController extends Controller
             'product_types',
             'is_active',
             'sort_order',
+            'mega_menu_position',
             'created_at',
             'updated_at',
         ])->filter(fn ($column) => Schema::hasColumn('categories', $column))->values()->all();
@@ -236,6 +237,42 @@ class CategoryController extends Controller
         $category->update($updateData);
 
         return response()->json($category->fresh());
+    }
+
+    /**
+     * Save the 6 mega menu cards. Body: { slots: [categoryId|null x 6] } where
+     * index 0 is card 1 (big left card) ... index 5 is card 6 (bottom right).
+     * Categories not picked lose their position and show under "See More".
+     */
+    public function updateMegaMenu(Request $request)
+    {
+        $request->validate([
+            'slots' => 'required|array|max:6',
+            'slots.*' => 'nullable|integer|exists:categories,id',
+        ]);
+
+        $slots = array_values(array_pad($request->input('slots', []), 6, null));
+        $picked = array_values(array_filter($slots, fn ($id) => $id !== null));
+        if (count($picked) !== count(array_unique($picked))) {
+            return response()->json(['message' => 'A category can only fill one mega menu card.'], 422);
+        }
+        if ($picked && Category::whereIn('id', $picked)->whereNotNull('parent_id')->exists()) {
+            return response()->json(['message' => 'Only main categories can be shown as mega menu cards.'], 422);
+        }
+
+        DB::transaction(function () use ($slots) {
+            Category::whereNotNull('mega_menu_position')->update(['mega_menu_position' => null]);
+            foreach ($slots as $index => $id) {
+                if ($id !== null) {
+                    Category::whereKey($id)->update(['mega_menu_position' => $index + 1]);
+                }
+            }
+        });
+
+        return response()->json([
+            'message' => 'Mega menu updated',
+            'slots' => $slots,
+        ]);
     }
 
     /**

@@ -69,7 +69,7 @@ class EcommerceDownloadController extends Controller
         ]);
     }
 
-    public function preview(Request $request, string $downloadId): StreamedResponse|\Illuminate\Http\JsonResponse
+    public function preview(Request $request, string $downloadId): StreamedResponse|\Symfony\Component\HttpFoundation\BinaryFileResponse|\Illuminate\Http\JsonResponse
     {
         $entry = $this->findEntry($request, $downloadId);
         if (! $this->downloadSettings()['allow_preview']) {
@@ -94,6 +94,11 @@ class EcommerceDownloadController extends Controller
             ? 'inline'
             : 'attachment';
 
+        // A locked deliverable may be looked at, never saved: no preview when the browser would download it.
+        if (($entry['can_preview'] ?? true) === false || (($entry['availability'] ?? '') === 'locked' && $disposition === 'attachment')) {
+            return response()->json(['success' => false, 'message' => $entry['locked_reason'] ?? 'Preview is not available for this file.'], 403);
+        }
+
         return $this->streamResolvedFile($resolved, $disposition);
     }
 
@@ -112,9 +117,11 @@ class EcommerceDownloadController extends Controller
         if (($entry['availability'] ?? 'available') !== 'available') {
             return response()->json([
                 'success' => false,
-                'message' => ($entry['availability'] ?? '') === 'expired'
-                    ? 'This file has expired and can no longer be downloaded.'
-                    : 'You have reached the download limit for this file.',
+                'message' => match ($entry['availability'] ?? '') {
+                    'expired' => 'This file has expired and can no longer be downloaded.',
+                    'locked' => $entry['locked_reason'] ?? 'This file cannot be downloaded yet.',
+                    default => 'You have reached the download limit for this file.',
+                },
             ], 403);
         }
 
@@ -313,7 +320,16 @@ class EcommerceDownloadController extends Controller
 
         foreach ($orders as $order) {
             foreach ($order->proofs as $proof) {
+                // Draft proofs are the team's work in progress: the customer never sees them.
+                if (in_array(strtolower((string) $proof->status), ['draft', 'pending'], true)) {
+                    continue;
+                }
                 $entries->push($this->proofEntry($order, $proof));
+                foreach ((array) (($proof->details ?? [])['deliverables'] ?? []) as $deliverable) {
+                    if (is_array($deliverable) && ! empty($deliverable['path'])) {
+                        $entries->push($this->deliverableEntry($order, $proof, $deliverable));
+                    }
+                }
             }
 
             foreach ($order->items as $item) {
@@ -402,6 +418,10 @@ class EcommerceDownloadController extends Controller
             $remaining = $limit !== null ? max(0, $limit - $downloads) : null;
             $expired = $expiresAt !== null && $expiresAt->lte($now);
             $availability = $expired ? 'expired' : ($remaining === 0 ? 'limit_reached' : 'available');
+            // Proof deliverables follow their Download Permission (after approval / payment, preview only).
+            if ($availability === 'available' && ($entry['can_download'] ?? true) === false) {
+                $availability = 'locked';
+            }
 
             return array_merge($entry, [
                 'description' => $entry['description'] ?? null,
@@ -419,6 +439,7 @@ class EcommerceDownloadController extends Controller
                 'availability' => $availability,
                 'availability_label' => match ($availability) {
                     'expired' => 'Expired',
+                    'locked' => ($entry['permission'] ?? '') === 'preview_only' ? 'Preview Only' : 'Locked',
                     'limit_reached' => 'Limit Reached',
                     default => 'Available',
                 },
@@ -574,6 +595,37 @@ class EcommerceDownloadController extends Controller
             'download_name' => $this->safeFileName($proof->proof_type ?: 'proof') . '.' . $ext,
             'source_label' => 'Proof file',
             'description' => 'Proof file for order #' . $order->order_number . '.',
+        ]);
+    }
+
+    /** One File Deliverable of a proof (Add Order Proof popup), with its download permission. */
+    private function deliverableEntry(EcommerceOrder $order, EcommerceOrderProof $proof, array $d): array
+    {
+        $proof->setRelation('order', $order);
+        $access = \App\Services\OrderProofBuilderService::deliverableAccess($proof, $d);
+        $path = (string) $d['path'];
+        $ext = strtolower(pathinfo($path, PATHINFO_EXTENSION) ?: 'file');
+
+        return $this->makeEntry([
+            'id' => 'proofdeliv-' . $proof->id . '-' . ($d['id'] ?? md5($path)),
+            'source_type' => 'proof_deliverable',
+            'source_id' => (string) $proof->id,
+            'order_id' => $order->id,
+            'order_number' => $order->order_number,
+            'title' => $d['display_name'] ?? ($d['name'] ?? 'Proof file'),
+            'category' => $d['category'] ?? 'Order Proof',
+            'format' => strtoupper($ext),
+            'status' => $this->mapProofStatus($proof->status),
+            'status_key' => $proof->status,
+            'created_at' => optional($proof->created_at)->toIso8601String(),
+            'download_source' => $path,
+            'download_name' => $d['name'] ?? basename($path),
+            'source_label' => 'Proof ' . ($proof->reference_code ?: '#' . $proof->id),
+            'description' => ($d['description'] ?? null) ?: 'Proof file for order #' . $order->order_number . '.',
+            'permission' => $d['permission'] ?? 'immediate',
+            'can_download' => $access['can_download'],
+            'can_preview' => $access['can_preview'],
+            'locked_reason' => $access['reason'],
         ]);
     }
 
@@ -752,6 +804,16 @@ class EcommerceDownloadController extends Controller
                 $proof = EcommerceOrderProof::with('order')->find($proofId);
                 if ($proof && $proof->order && $owns($proof->order->user_id)) {
                     $entry = $this->proofEntry($proof->order, $proof);
+                }
+            } elseif (Str::startsWith($downloadId, 'proofdeliv-')) {
+                $proofId = (int) Str::between($downloadId, 'proofdeliv-', '-');
+                $proof = EcommerceOrderProof::with('order')->find($proofId);
+                if ($proof && $proof->order && $owns($proof->order->user_id) && ! in_array($proof->status, ['draft', 'pending'], true)) {
+                    foreach ((array) (($proof->details ?? [])['deliverables'] ?? []) as $d) {
+                        if (is_array($d) && ! empty($d['path']) && $downloadId === 'proofdeliv-' . $proof->id . '-' . ($d['id'] ?? md5($d['path']))) {
+                            $entry = $this->deliverableEntry($proof->order, $proof, $d);
+                        }
+                    }
                 }
             } elseif (Str::startsWith($downloadId, 'digital-')) {
                 $itemId = (int) Str::after($downloadId, 'digital-');

@@ -61,7 +61,7 @@ class OrderProofController extends Controller
         }
 
         $proofs = (clone $baseQuery)
-            ->with(['order:id,order_number,user_id,customer_name', 'comments.user:id,name,email'])
+            ->with(['order:id,order_number,user_id,customer_name,payment_status', 'comments.user:id,name,email'])
             ->withCount('comments')
             ->paginate((int) ($validated['per_page'] ?? 9));
 
@@ -106,7 +106,7 @@ class OrderProofController extends Controller
             ->whereHas('order', function ($q) use ($user) {
                 $q->where('user_id', $user->id);
             })
-            ->with(['order:id,order_number,user_id,customer_name', 'comments.user:id,name,email'])
+            ->with(['order:id,order_number,user_id,customer_name,payment_status', 'comments.user:id,name,email'])
             ->withCount('comments')
             ->latest();
 
@@ -130,7 +130,7 @@ class OrderProofController extends Controller
     public function show(Request $request, $id)
     {
         $proof = $this->ownedProofQuery($request)
-            ->with(['order:id,order_number,user_id,customer_name,customer_email,customer_phone', 'comments.user:id,name,email'])
+            ->with(['order:id,order_number,user_id,customer_name,customer_email,customer_phone,payment_status', 'comments.user:id,name,email'])
             ->withCount('comments')
             ->findOrFail($id);
 
@@ -329,8 +329,56 @@ class OrderProofController extends Controller
             }, $metadata['preview_images']);
         }
 
+        // Admin-only notes never reach the customer.
+        unset($metadata['internal_notes'], $metadata['created_by']);
+
+        $details = $proof->details ?? [];
+        $deliverables = array_values(array_map(function ($d) use ($proof) {
+            $access = \App\Services\OrderProofBuilderService::deliverableAccess($proof, $d);
+            $isImage = str_starts_with((string) ($d['mime'] ?? ''), 'image/') || str_ends_with(strtolower((string) ($d['mime'] ?? '')), '/pdf');
+            $url = EcommerceOrderProof::normalizeStorageUrl($d['path'] ?? null);
+
+            return [
+                'id' => $d['id'] ?? null,
+                'name' => $d['name'] ?? null,
+                'display_name' => $d['display_name'] ?? ($d['name'] ?? 'File'),
+                'category' => $d['category'] ?? null,
+                'description' => $d['description'] ?? null,
+                'size' => (int) ($d['size'] ?? 0),
+                'mime' => $d['mime'] ?? null,
+                'permission' => $d['permission'] ?? 'immediate',
+                'can_download' => $access['can_download'],
+                'locked_reason' => $access['reason'],
+                // Locked files are only shown when the browser can display them (images / PDF).
+                'preview_url' => $access['can_preview'] && ($access['can_download'] || $isImage) ? $url : null,
+                'download_url' => $access['can_download'] ? $url : null,
+            ];
+        }, (array) ($details['deliverables'] ?? [])));
+
         $payload = [
             'id' => $proof->id,
+            'reference_code' => $proof->reference_code,
+            'version' => $proof->version,
+            'revision_limit' => $proof->revision_limit,
+            'design_description' => $details['design_description'] ?? null,
+            'checklist' => $details['checklist'] ?? [],
+            'final_confirmation' => $details['final_confirmation'] ?? null,
+            'proof_uploads' => array_values(array_map(fn ($u) => [
+                'name' => $u['name'] ?? null,
+                'view_option' => $u['view_option'] ?? null,
+                'primary' => (bool) ($u['primary'] ?? false),
+                'url' => EcommerceOrderProof::normalizeStorageUrl($u['path'] ?? null),
+            ], (array) ($details['uploads'] ?? []))),
+            'mockups' => array_values(array_map(fn ($m) => [
+                'title' => $m['title'] ?? null,
+                'position' => $m['position'] ?? null,
+                'width' => $m['width'] ?? null,
+                'height' => $m['height'] ?? null,
+                'order_item_id' => $m['order_item_id'] ?? null,
+                'url' => EcommerceOrderProof::normalizeStorageUrl($m['path'] ?? null),
+            ], (array) ($details['mockups'] ?? []))),
+            'digitizing' => $details['digitizing'] ?? null,
+            'deliverables' => $deliverables,
             'order_id' => $proof->order_id,
             'order_number' => $proof->order?->order_number,
             'customer_name' => $proof->order?->customer_name,

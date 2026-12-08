@@ -20,11 +20,13 @@ class Category extends Model
         'product_types',
         'is_active',
         'sort_order',
+        'mega_menu_position',
     ];
 
     protected $casts = [
         'is_active' => 'boolean',
         'product_types' => 'array',
+        'mega_menu_position' => 'integer',
     ];
 
     // Relationship with parent category

@@ -368,6 +368,45 @@ class OrderProofController extends Controller
     }
 
     /**
+     * Option lists, templates, a fresh Proof Reference ID and (with order_id) the order's
+     * customer, items and existing files for the "Add Order Proof" popup.
+     */
+    public function builderOptions(Request $request, \App\Services\OrderProofBuilderService $builder)
+    {
+        $order = $request->filled('order_id') ? EcommerceOrder::find((int) $request->order_id) : null;
+
+        return response()->json(['success' => true, 'data' => $builder->options($order)]);
+    }
+
+    /**
+     * "Add Order Proof" popup: saves the whole proof (multipart `payload` JSON + `files[key]`) as a Draft.
+     */
+    public function storeBuilder(Request $request, \App\Services\OrderProofBuilderService $builder)
+    {
+        $request->validate([
+            'order_id' => 'required|exists:ecommerce_orders,id',
+            'payload' => 'required|string',
+            'files' => 'nullable|array',
+            'files.*' => 'file|max:' . \App\Services\OrderProofBuilderService::MAX_KB,
+        ]);
+
+        $order = EcommerceOrder::findOrFail((int) $request->order_id);
+        $proof = $builder->create($request, $order);
+        $proof->load([
+            'order:id,order_number,user_id,customer_name,customer_email,customer_phone,total_amount,status,created_at',
+            'order.user:id,name,email,avatar',
+            'order.items:id,order_id,product_name,quantity,unit_price,product_options',
+            'comments.user:id,name,email',
+        ])->loadCount('comments');
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Proof ' . $proof->reference_code . ' added as a draft.',
+            'data' => $this->proofPayload($proof, true),
+        ], 201);
+    }
+
+    /**
      * Show single proof details.
      */
     public function show($id)
@@ -722,7 +761,7 @@ class OrderProofController extends Controller
         $productName = $metadata['product_name'] ?? $firstItem?->product_name ?? 'Premium Business Cards';
         $productSpecs = $metadata['product_specs'] ?? 'Matte Finish • 350gsm';
         $itemCount = $metadata['item_count'] ?? ($order?->items?->count() ?: 2);
-        $version = $metadata['version'] ?? $metadata['proof_version'] ?? 'v3 (3 of 3)';
+        $version = $proof->version ?: ($metadata['version'] ?? $metadata['proof_version'] ?? 'v3 (3 of 3)');
 
         // Ensure files list exists and normalize URLs
         $files = $metadata['files'] ?? [];
@@ -767,7 +806,12 @@ class OrderProofController extends Controller
 
         $payload = [
             'id' => $proof->id,
-            'proof_code' => '#PH-2024-' . str_pad($proof->id, 4, '0', STR_PAD_LEFT),
+            'proof_code' => $proof->reference_code ?: '#PH-2024-' . str_pad($proof->id, 4, '0', STR_PAD_LEFT),
+            'reference_code' => $proof->reference_code,
+            'revision_limit' => $proof->revision_limit,
+            'deadline_timezone' => $proof->deadline_timezone,
+            'details' => $this->detailsPayload($proof->details),
+            'submitted_at' => $metadata['sent_at'] ?? null,
             'order_id' => $proof->order_id,
             'order_number' => $order?->order_number ?: ('#OR-2024-' . str_pad($proof->order_id, 4, '0', STR_PAD_LEFT)),
             'order_date' => $order?->created_at ? $order->created_at->format('M d, Y') : 'May 20, 2024',
@@ -822,6 +866,24 @@ class OrderProofController extends Controller
         }
 
         return $payload;
+    }
+
+    /** Builder sections with public URLs added to every stored file. */
+    private function detailsPayload(?array $details): ?array
+    {
+        if (! $details) {
+            return null;
+        }
+        foreach (['uploads', 'mockups', 'deliverables'] as $group) {
+            $details[$group] = array_map(function ($file) {
+                if (is_array($file) && ! empty($file['path'])) {
+                    $file['url'] = EcommerceOrderProof::normalizeStorageUrl($file['path']);
+                }
+                return $file;
+            }, (array) ($details[$group] ?? []));
+        }
+
+        return $details;
     }
 
     /**

@@ -66,11 +66,23 @@ class WishlistApiTest extends TestCase
             ->assertJsonPath('quantity', 2)
             ->assertJsonPath('options.size', 'XL');
 
+        foreach ([5, 4, 1] as $rating) {
+            \App\Models\EcommerceReview::create([
+                'product_id' => $product->id,
+                'customer_name' => 'Reviewer',
+                'rating' => $rating,
+                'status' => $rating === 1 ? 'pending' : 'approved',
+            ]);
+        }
+
         // Verify item is returned in wishlist index
         $indexResponse = $this->withHeaders($headers)->getJson('/api/ecommerce/wishlist');
         $indexResponse->assertOk()
             ->assertJsonPath('summary.saved_count', 1)
-            ->assertJsonPath('summary.estimated_total', 79.98); // 39.99 * 2
+            ->assertJsonPath('summary.estimated_total', 79.98) // 39.99 * 2
+            ->assertJsonPath('items.0.product.review_count', 2) // pending review not counted
+            ->assertJsonPath('items.0.product.average_rating', 4.5)
+            ->assertJsonPath('items.0.product.is_active', true);
     }
 
     public function test_user_can_manage_collections_and_move_items(): void

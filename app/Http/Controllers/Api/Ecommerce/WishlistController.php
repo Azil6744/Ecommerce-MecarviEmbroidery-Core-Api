@@ -70,6 +70,9 @@ class WishlistController extends Controller
                 'attributes' => $product->attributes,
                 'category' => $product->category,
                 'previewAssets' => $product->previewAssets,
+                'is_active' => (bool) ($product->is_active ?? true),
+                'average_rating' => round((float) ($product->approved_reviews_avg_rating ?? 0), 1),
+                'review_count' => (int) ($product->approved_reviews_count ?? 0),
             ] : $snapshot,
         ];
     }
@@ -79,6 +82,9 @@ class WishlistController extends Controller
         $query = $wishlist->items()
             ->with([
                 'collection',
+                'product' => fn ($productQuery) => $productQuery
+                    ->withCount('approvedReviews')
+                    ->withAvg('approvedReviews', 'rating'),
                 'product.category',
                 'product.previewAssets' => fn ($assetQuery) => $assetQuery->where('is_active', true),
             ]);

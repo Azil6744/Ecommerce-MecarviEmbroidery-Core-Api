@@ -99,6 +99,13 @@ Route::prefix('ecommerce')->group(function () {
         ->middleware('central.auth');
     Route::get('/products/{product}/can-review', [\App\Http\Controllers\Api\Ecommerce\EcommerceReviewController::class, 'canReview'])
         ->middleware('central.auth:optional');
+    // Customer panel Q&A page and its Ask a Question popup.
+    Route::get('/product-questions/my-summary', [\App\Http\Controllers\Api\Ecommerce\EcommerceProductQuestionController::class, 'mySummary'])
+        ->middleware('central.auth');
+    Route::get('/product-questions/ask-catalog', [\App\Http\Controllers\Api\Ecommerce\EcommerceProductQuestionController::class, 'askCatalog'])
+        ->middleware('central.auth:optional');
+    Route::post('/product-questions/batch', [\App\Http\Controllers\Api\Ecommerce\EcommerceProductQuestionController::class, 'storeBatch'])
+        ->middleware('central.auth');
     Route::get('/product-questions', [\App\Http\Controllers\Api\Ecommerce\EcommerceProductQuestionController::class, 'index'])
         ->middleware('central.auth:optional');
     Route::get('/product-questions/{question}', [\App\Http\Controllers\Api\Ecommerce\EcommerceProductQuestionController::class, 'show'])

@@ -11,17 +11,22 @@ class EcommerceOrderProof extends Model
 
     protected $fillable = [
         'order_id',
+        'reference_code',
         'proof_type',
         'title',
+        'version',
+        'revision_limit',
         'file_path',
         'preview_file_path',
         'status',
         'expires_at',
+        'deadline_timezone',
         'approved_at',
         'rejected_at',
         'reviewed_at',
         'rejection_reason',
         'metadata',
+        'details',
     ];
 
     protected $casts = [
@@ -30,6 +35,8 @@ class EcommerceOrderProof extends Model
         'rejected_at' => 'datetime',
         'reviewed_at' => 'datetime',
         'metadata' => 'array',
+        'details' => 'array',
+        'revision_limit' => 'integer',
     ];
 
     public function order()

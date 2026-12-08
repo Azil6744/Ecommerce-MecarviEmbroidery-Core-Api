@@ -77,7 +77,11 @@ class EcommerceProductQuestionController extends Controller
         return $relations;
     }
 
-    /** Questions owned by the signed-in customer (by account, or older ones by account email). */
+    /**
+     * Questions the signed-in customer asked (by account, or older ones by account email).
+     * Replying to someone else's question never adds it to the replier's panel: other
+     * customers can only answer from the product details page.
+     */
     private function scopeOwned(Builder $query, User $user): void
     {
         $email = strtolower(trim((string) $user->email));
@@ -88,11 +92,49 @@ class EcommerceProductQuestionController extends Controller
                     $eq->whereNull('user_id')->whereRaw('LOWER(customer_email) = ?', [$email]);
                 });
             }
-            $q->orWhereHas('replies', function ($rq) use ($user) {
-                $rq->where('user_id', $user->id);
-            });
         });
     }
+
+    /** Product summary shown in the Q&A popups and panel cards. */
+    private function productCard(?Product $product): ?array
+    {
+        if (! $product) {
+            return null;
+        }
+
+        $prices = [$product->effectiveUnitPrice()];
+        foreach ((array) ($product->variants ?? []) as $variant) {
+            if (is_array($variant) && isset($variant['price']) && is_numeric($variant['price']) && (float) $variant['price'] > 0) {
+                $prices[] = round((float) $variant['price'], 2);
+            }
+        }
+        $prices = array_values(array_filter($prices, fn ($p) => $p > 0));
+
+        // Website static assets (e.g. /assets/images/...) are served by the storefront, not storage.
+        $rawFirst = is_array($product->images) ? ($product->images[0] ?? null) : null;
+        $image = is_string($rawFirst) && preg_match('#^/(assets|images)/#', $rawFirst) ? $rawFirst : $product->image_url;
+        if (! $image) {
+            $assets = $product->relationLoaded('previewAssets') ? $product->previewAssets : $product->previewAssets()->where('is_active', true)->get();
+            $image = optional($assets->first(fn ($a) => ! empty($a->image_path)))->image_path;
+        }
+
+        $stock = $product->stock_quantity;
+        $inStock = (bool) $product->is_digital || $stock === null || (int) $stock > 0;
+
+        return [
+            'id' => $product->id,
+            'name' => $product->name,
+            'sku' => $product->sku ?: 'MEC-' . str_pad((string) $product->id, 3, '0', STR_PAD_LEFT),
+            'image' => $image,
+            'price_min' => $prices ? min($prices) : null,
+            'price_max' => $prices ? max($prices) : null,
+            'in_stock' => $inStock,
+            'is_active' => (bool) $product->is_active,
+        ];
+    }
+
+    /** Longest question or customer reply, in characters (the popups count to 500). */
+    private const CUSTOMER_TEXT_MAX = 500;
 
     private function ownsQuestion(?User $user, EcommerceProductQuestion $question): bool
     {
@@ -336,7 +378,7 @@ class EcommerceProductQuestionController extends Controller
 
         $validated = $request->validate([
             'product_id' => ['required'],
-            'question' => ['required', 'string', 'min:5', 'max:1000'],
+            'question' => ['required', 'string', 'min:5', 'max:' . self::CUSTOMER_TEXT_MAX],
         ]);
 
         $rawProductId = trim((string) $validated['product_id']);
@@ -433,7 +475,216 @@ class EcommerceProductQuestionController extends Controller
         return response()->json([
             'success' => true,
             'data' => $admin ? $question : $this->publicView($question),
+            'product_card' => $this->productCard($question->product),
+            'is_owner' => $this->ownsQuestion($user, $question),
         ]);
+    }
+
+    /**
+     * Customer panel: the signed-in customer's own questions grouped by product, newest
+     * product first, plus total / unanswered / answered counts. A question counts as
+     * answered once it has at least one published reply.
+     */
+    public function mySummary(Request $request)
+    {
+        $user = $request->user();
+        $perPage = max(1, min(20, (int) $request->input('per_page', 4)));
+        $page = max(1, (int) $request->input('page', 1));
+
+        $query = EcommerceProductQuestion::query()
+            ->with([
+                'replies' => $this->replyScope(false, $user),
+                'product.previewAssets' => fn ($q) => $q->where('is_active', true),
+            ]);
+        $this->scopeOwned($query, $user);
+        $questions = $query->orderBy('created_at', 'desc')->get();
+
+        $rows = $questions->map(function (EcommerceProductQuestion $q) {
+            $published = $q->replies->where('moderation_status', EcommerceProductQuestion::MODERATION_APPROVED)->count();
+            $answered = $published > 0 || $q->status === 'answered';
+
+            return [
+                'id' => $q->id,
+                'product_id' => $q->product_id,
+                'question' => $q->question,
+                'created_at' => optional($q->created_at)->toIso8601String(),
+                'answers_count' => $published,
+                'status' => $answered ? 'answered' : 'unanswered',
+                'moderation_status' => $q->moderation_status,
+            ];
+        });
+
+        $groups = $questions->groupBy('product_id')->map(function ($items, $productId) use ($rows) {
+            $first = $items->first();
+            $ids = $items->pluck('id')->all();
+
+            return [
+                'product' => $this->productCard($first->product) ?? [
+                    'id' => (int) $productId, 'name' => 'Product no longer available', 'sku' => '', 'image' => null,
+                    'price_min' => null, 'price_max' => null, 'in_stock' => false, 'is_active' => false,
+                ],
+                // Oldest first inside a product so Q1, Q2 … follow the order they were asked.
+                'questions' => $rows->whereIn('id', $ids)->sortBy('created_at')->values(),
+            ];
+        })->values();
+
+        $total = $groups->count();
+        $lastPage = max(1, (int) ceil($total / $perPage));
+        $page = min($page, $lastPage);
+
+        $answered = $rows->where('status', 'answered')->count();
+
+        return response()->json([
+            'success' => true,
+            'stats' => [
+                'total_questions' => $rows->count(),
+                'unanswered_questions' => $rows->count() - $answered,
+                'answered_questions' => $answered,
+            ],
+            'data' => $groups->slice(($page - 1) * $perPage, $perPage)->values(),
+            'meta' => [
+                'current_page' => $page,
+                'last_page' => $lastPage,
+                'per_page' => $perPage,
+                'total' => $total,
+            ],
+        ]);
+    }
+
+    /**
+     * Ask a Question popup (customer panel): active categories as parent → children, and the
+     * active products that can be asked about, each tagged with its category.
+     */
+    public function askCatalog(Request $request)
+    {
+        $categories = \App\Models\Category::query()
+            ->where('is_active', true)
+            ->orderBy('sort_order')->orderBy('name')
+            ->get(['id', 'name', 'slug', 'parent_id']);
+
+        $products = Product::query()
+            ->where('is_active', true)
+            ->with(['previewAssets' => fn ($q) => $q->where('is_active', true)])
+            ->orderBy('name')
+            ->get();
+
+        $productRows = $products->map(fn (Product $p) => array_merge($this->productCard($p), [
+            'category_id' => $p->category_id,
+        ]))->values();
+
+        $withProducts = $productRows->pluck('category_id')->filter()->unique()->flip();
+        $parents = $categories->whereNull('parent_id');
+        $tree = $parents->map(function ($parent) use ($categories, $withProducts) {
+            $children = $categories->where('parent_id', $parent->id)
+                ->filter(fn ($c) => $withProducts->has($c->id))
+                ->map(fn ($c) => ['id' => $c->id, 'name' => $c->name, 'slug' => $c->slug])
+                ->values();
+
+            return [
+                'id' => $parent->id,
+                'name' => $parent->name,
+                'slug' => $parent->slug,
+                'children' => $children,
+                'has_products' => $withProducts->has($parent->id) || $children->isNotEmpty(),
+            ];
+        })->filter(fn ($c) => $c['has_products'])->values();
+
+        return response()->json([
+            'success' => true,
+            'categories' => $tree,
+            'products' => $productRows,
+        ]);
+    }
+
+    /**
+     * Ask several questions about one product at once (customer panel popup).
+     * All-or-nothing: if any question is rejected, none are saved.
+     */
+    public function storeBatch(Request $request)
+    {
+        $user = $request->user();
+
+        $validated = $request->validate([
+            'product_id' => ['required', 'integer'],
+            'questions' => ['required', 'array', 'min:1', 'max:5'],
+            'questions.*' => ['required', 'string', 'min:5', 'max:' . self::CUSTOMER_TEXT_MAX],
+        ], [
+            'questions.*.required' => 'Please fill in every question or remove the empty one.',
+            'questions.*.min' => 'Each question must be at least 5 characters.',
+            'questions.*.max' => 'Each question can be at most 500 characters.',
+            'questions.max' => 'You can ask up to 5 questions at once.',
+        ]);
+
+        $product = Product::where('is_active', true)->find($validated['product_id']);
+        if (! $product) {
+            return response()->json(['success' => false, 'message' => 'Selected product was not found.'], 422);
+        }
+
+        $texts = array_map(fn ($t) => trim((string) $t), $validated['questions']);
+        $seen = [];
+        foreach ($texts as $i => $text) {
+            $n = $i + 1;
+            if ($problem = ContentFilter::check(['question' => $text])) {
+                return response()->json(['success' => false, 'reason' => 'content_rejected', 'index' => $i, 'message' => "Question {$n}: {$problem}"], 422);
+            }
+            $normalized = EcommerceProductQuestion::normalizeText($text);
+            if (isset($seen[$normalized])) {
+                return response()->json(['success' => false, 'reason' => 'duplicate_question', 'index' => $i, 'message' => "Question {$n} is the same as question " . ($seen[$normalized] + 1) . '.'], 422);
+            }
+            $seen[$normalized] = $i;
+
+            $duplicate = EcommerceProductQuestion::where('product_id', $product->id)
+                ->where('normalized_question', $normalized)
+                ->where('moderation_status', '!=', EcommerceProductQuestion::MODERATION_HIDDEN)
+                ->first();
+            if ($duplicate) {
+                return response()->json([
+                    'success' => false,
+                    'reason' => 'duplicate_question',
+                    'index' => $i,
+                    'message' => $this->ownsQuestion($user, $duplicate)
+                        ? "Question {$n}: you have already asked this question about this product."
+                        : "Question {$n}: this question has already been asked about this product.",
+                ], 409);
+            }
+        }
+
+        $customerName = ! empty($user->name) ? $user->name : 'Customer';
+        $customerEmail = strtolower(trim((string) $user->email)) ?: null;
+
+        $created = \Illuminate\Support\Facades\DB::transaction(function () use ($texts, $product, $user, $customerName, $customerEmail) {
+            return collect($texts)->map(fn ($text) => EcommerceProductQuestion::create([
+                'product_id' => $product->id,
+                'user_id' => $user->id,
+                'customer_name' => $customerName,
+                'customer_email' => $customerEmail,
+                'question' => $text,
+                'normalized_question' => EcommerceProductQuestion::normalizeText($text),
+                'status' => 'unanswered',
+                'moderation_status' => EcommerceProductQuestion::MODERATION_PENDING,
+            ]));
+        });
+
+        try {
+            app(\App\Services\EmailNotificationService::class)->sendEvent('message_from_customer', [
+                'customer_name' => $customerName,
+                'customer_email' => $customerEmail,
+                'message_preview' => "Question(s) on {$product->name}: " . implode(' | ', $texts),
+                'site_name' => config('app.name', 'Mecarvi Embroidery'),
+            ], $customerEmail);
+        } catch (\Throwable $e) {
+            Log::warning('Failed to send product question admin notification email: ' . $e->getMessage());
+        }
+
+        $count = $created->count();
+
+        return response()->json([
+            'success' => true,
+            'message' => $count === 1
+                ? 'Your question was submitted and will appear on the product page once it has been approved.'
+                : "Your {$count} questions were submitted and will appear on the product page once they have been approved.",
+            'data' => $this->publicView($created),
+        ], 201);
     }
 
     /**
@@ -465,6 +716,9 @@ class EcommerceProductQuestionController extends Controller
         if ($role === 'customer') {
             if ($question->moderation_status !== EcommerceProductQuestion::MODERATION_APPROVED && ! $this->ownsQuestion($user, $question)) {
                 abort(404);
+            }
+            if (mb_strlen(trim($validated['content'])) > self::CUSTOMER_TEXT_MAX) {
+                return response()->json(['success' => false, 'message' => 'Replies can be at most 500 characters.'], 422);
             }
             if ($problem = ContentFilter::check(['answer' => $validated['content']])) {
                 return response()->json(['success' => false, 'reason' => 'content_rejected', 'message' => $problem], 422);

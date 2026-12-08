@@ -328,6 +328,13 @@ class AdminReturnController extends Controller
             'customerResponse' => $return->customer_response,
             'maxRefund' => rescue(fn () => ReturnRefundService::isClosed($return) ? 0.0 : ReturnRefundService::maxRefund($return, (array) ($return->adjustments ?: [])), 0.0, false),
             'refundNumber' => $return->return_number,
+            // Order Refunds list: where the refund money goes, the request date and the date it was resolved.
+            'refundSplit' => rescue(fn () => $this->refundSplit($return, $order, $displayAmount), [], false),
+            'requestedDate' => ($return->requested_at ?: $return->created_at)?->format('M d, Y'),
+            'resolutionDate' => in_array($rawStatus, ['completed', 'refunded'], true)
+                ? ($return->refunded_at ?: $return->updated_at)?->format('M d, Y')
+                : (in_array($rawStatus, ['declined', 'rejected', 'cancelled'], true) ? ($return->cancelled_at ?: $return->updated_at)?->format('M d, Y') : null),
+            'orderItemsCount' => $order ? (int) $order->items->sum('quantity') : (int) array_sum(array_column($items, 'quantity')),
             'status' => $status,
             'requestedAt' => $return->requested_at ? $return->requested_at->format('M d, Y • h:i A') : ($return->created_at ? $return->created_at->format('M d, Y • h:i A') : ''),
             'customer' => [
@@ -416,6 +423,120 @@ class AdminReturnController extends Controller
             ],
             'raw' => $return->toArray(),
         ];
+    }
+
+    /**
+     * Where the refund money goes, one entry per destination ("Mecarvi Wallet $10", "Card xxxx4455 $12").
+     * Once refunded: what was actually paid out (refund_breakdown). Before that: the amount split the way
+     * the order was paid (gift card / voucher share, then wallet and card in proportion).
+     *
+     * @return array<int, array{kind: string, label: string, detail: ?string, amount: float}>
+     */
+    protected function refundSplit(EcommerceReturn $return, ?\App\Models\EcommerceOrder $order, float $amount): array
+    {
+        $parts = [];
+        $add = function (string $kind, string $label, ?string $detail, float $amt) use (&$parts) {
+            $amt = round($amt, 2);
+            if ($amt <= 0.004) {
+                return;
+            }
+            foreach ($parts as $i => $p) {
+                if ($p['kind'] === $kind && $p['label'] === $label) {
+                    $parts[$i]['amount'] = round($p['amount'] + $amt, 2);
+
+                    return;
+                }
+            }
+            $parts[] = ['kind' => $kind, 'label' => $label, 'detail' => $detail, 'amount' => $amt];
+        };
+
+        $adjustments = (array) ($return->adjustments ?: []);
+        $breakdown = $adjustments['refund_breakdown'] ?? null;
+        if ($return->refunded_at && is_array($breakdown)) {
+            $add('gift_card', 'Gift Card', null, (float) ($breakdown['gift_card'] ?? 0));
+            $add('voucher', 'Voucher', null, (float) ($breakdown['voucher'] ?? 0));
+            $method = (string) ($breakdown['refund_method'] ?? $return->refund_method ?? '');
+            $this->addMethodShare($add, $method, (float) ($breakdown['refund_method_amount'] ?? 0), $order);
+        } else {
+            if ($amount <= 0) {
+                return [];
+            }
+            $split = $order
+                ? \App\Services\OrderTenderRefundService::split($order, $amount)
+                : ['gift_card' => 0.0, 'voucher' => 0.0, 'other' => $amount];
+            $add('gift_card', 'Gift Card', null, (float) $split['gift_card']);
+            $add('voucher', 'Voucher', null, (float) $split['voucher']);
+            $this->addMethodShare($add, (string) ($return->refund_method ?: 'Original Payment Method'), (float) $split['other'], $order);
+        }
+
+        return $parts;
+    }
+
+    /** Adds the share refunded through $method; "original payment method" follows how the order was paid. */
+    protected function addMethodShare(\Closure $add, string $method, float $amount, ?\App\Models\EcommerceOrder $order): void
+    {
+        if ($amount <= 0.004) {
+            return;
+        }
+        $type = ReturnRefundService::methodType($method ?: 'Original Payment Method', $order);
+        if ($type === 'wallet') {
+            $add('wallet', 'Mecarvi Wallet', null, $amount);
+
+            return;
+        }
+        if ($type === 'gift_card') {
+            $add('gift_card', 'Store Credit', null, $amount);
+
+            return;
+        }
+        if ($type === 'bank_transfer') {
+            $add('bank', 'Bank Transfer', null, $amount);
+
+            return;
+        }
+
+        $meta = $order && is_array($order->metadata) ? $order->metadata : [];
+        $walletPaid = (float) ($meta['wallet_amount'] ?? 0);
+        $otherPaid = (float) ($meta['wallet_secondary_amount'] ?? 0);
+        if (! empty($meta['wallet_secondary_method']) && $walletPaid > 0 && $otherPaid > 0) {
+            $walletShare = round($amount * $walletPaid / ($walletPaid + $otherPaid), 2);
+            $add('wallet', 'Mecarvi Wallet', null, $walletShare);
+            [$kind, $label, $detail] = $this->orderTender((string) $meta['wallet_secondary_method'], $meta);
+            $add($kind, $label, $detail, $amount - $walletShare);
+
+            return;
+        }
+
+        [$kind, $label, $detail] = $this->orderTender((string) optional($order)->payment_method, $meta);
+        $add($kind, $label, $detail, $amount);
+    }
+
+    /** [kind, label, detail] for a payment method an order was paid with. */
+    protected function orderTender(string $method, array $meta): array
+    {
+        $m = strtolower(trim($method));
+        $last4 = (string) ($meta['card_last_four'] ?? $meta['card_last4'] ?? '');
+        $last4 = preg_match('/^\d{4}$/', $last4) ? $last4 : '';
+        $funding = strtolower((string) ($meta['card_funding'] ?? ''));
+        $brand = strtolower((string) ($meta['card_brand'] ?? ''));
+
+        return match (true) {
+            $m === '' => ['card', 'Original Payment', null],
+            str_contains($m, 'wallet') => ['wallet', 'Mecarvi Wallet', null],
+            str_contains($m, 'paypal') => ['paypal', 'PayPal', null],
+            str_contains($m, 'cashapp') || str_contains($m, 'cash app') => ['other', 'Cash App', null],
+            str_contains($m, 'financ') => ['other', 'Financing', null],
+            str_contains($m, 'voucher') => ['voucher', 'Voucher', null],
+            str_contains($m, 'gift') => ['gift_card', 'Gift Card', null],
+            in_array($m, ['card', 'stripe', 'saved_card', 'credit_card', 'debit_card'], true) || str_contains($m, 'card') || str_contains($m, 'visa') || str_contains($m, 'master') => [
+                'card',
+                $funding === 'debit' || $m === 'debit_card' ? 'Debit Card'
+                    : ($funding === 'credit' || $m === 'credit_card' ? 'Credit Card'
+                    : (in_array($brand, ['visa', 'mastercard', 'amex', 'discover'], true) ? ucfirst($brand) . ' Card' : 'Card')),
+                $last4 !== '' ? 'xxxx' . $last4 : null,
+            ],
+            default => ['other', ucwords(str_replace('_', ' ', $m)), null],
+        };
     }
 
     /**
@@ -1422,7 +1543,7 @@ class AdminReturnController extends Controller
         $approvedCount = (clone $approvedQuery)->count();
         $approvedAmount = (float) $approvedQuery->sum(\DB::raw($amountExpr));
 
-        $declinedQuery = EcommerceReturn::whereIn(\DB::raw('LOWER(status)'), ['declined', 'rejected']);
+        $declinedQuery = EcommerceReturn::whereIn(\DB::raw('LOWER(status)'), ['declined', 'rejected', 'cancelled']);
         $declinedCount = (clone $declinedQuery)->count();
         $declinedAmount = (float) $declinedQuery->sum(\DB::raw($amountExpr));
 
