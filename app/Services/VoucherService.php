@@ -78,6 +78,10 @@ class VoucherService
                 return ['valid' => false, 'message' => "Single-use voucher {$code} has already been redeemed.", 'vouchers' => [], 'total_applied' => 0.0];
             }
 
+            if ($voucher->usage_type === 'multi' && $voucher->max_uses && (int) $voucher->use_count >= (int) $voucher->max_uses) {
+                return ['valid' => false, 'message' => "Voucher {$code} has reached its limit of {$voucher->max_uses} uses.", 'vouchers' => [], 'total_applied' => 0.0];
+            }
+
             $balance = (float) $voucher->balance;
             if (! $allowPartial && $remaining < $balance) {
                 return [
@@ -133,11 +137,15 @@ class VoucherService
 
             $oldBalance = (float) $voucher->balance;
             $newBalance = max(0.0, round($oldBalance - $deduct, 2));
-            $newStatus = $newBalance <= 0 ? EcommerceVoucher::STATUS_REDEEMED : EcommerceVoucher::STATUS_ACTIVE;
+            $useCount = (int) ($voucher->use_count ?? 0) + 1;
+            // Fully redeemed when the money is gone, or a Multi Use voucher has used up its allowed times.
+            $limitReached = $voucher->usage_type === 'multi' && $voucher->max_uses && $useCount >= (int) $voucher->max_uses;
+            $newStatus = ($newBalance <= 0 || $limitReached) ? EcommerceVoucher::STATUS_REDEEMED : EcommerceVoucher::STATUS_ACTIVE;
 
             $voucher->update([
                 'balance' => $newBalance,
                 'status' => $newStatus,
+                'use_count' => $useCount,
                 'last_used_at' => now(),
             ]);
 
@@ -145,7 +153,8 @@ class VoucherService
                 'voucher_id' => $voucher->id,
                 'log_type' => 'activity',
                 'action' => 'Redeemed',
-                'details' => sprintf('$%s applied to Order #%s', number_format($deduct, 2), $order->order_number),
+                'details' => sprintf('$%s applied to Order #%s', number_format($deduct, 2), $order->order_number)
+                    . ($voucher->usage_type === 'multi' && $voucher->max_uses ? sprintf(' (use %d of %d)', $useCount, (int) $voucher->max_uses) : ''),
                 'performed_by' => 'System',
                 'performed_by_id' => $userId,
             ]);

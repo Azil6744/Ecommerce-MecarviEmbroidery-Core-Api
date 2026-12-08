@@ -146,6 +146,7 @@ class EcommerceVoucherController extends Controller
 
         $data = $request->validate([
             'usage_type' => 'nullable|in:single,multi',
+            'max_uses' => 'nullable|integer|min:2|max:100000',
             'expires_at' => 'nullable|date',
             'order_number' => 'nullable|string|max:60',
             'issue_category' => 'nullable|string|max:80',
@@ -160,11 +161,38 @@ class EcommerceVoucherController extends Controller
         if (array_key_exists('usage_type', $data) && $data['usage_type'] !== $voucher->usage_type) {
             $changes[] = 'Usage type changed to ' . ($data['usage_type'] === 'multi' ? 'Multi Use' : 'Single Use');
         }
+        $nextUsage = $data['usage_type'] ?? $voucher->usage_type;
+        if ($nextUsage === 'multi') {
+            $nextMax = array_key_exists('max_uses', $data) ? $data['max_uses'] : $voucher->max_uses;
+            if (! $nextMax) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Enter how many times the Multi Use voucher can be used.',
+                    'errors' => ['max_uses' => ['Enter how many times the Multi Use voucher can be used.']],
+                ], 422);
+            }
+            if ((int) $nextMax < (int) $voucher->use_count) {
+                return response()->json([
+                    'success' => false,
+                    'message' => "This voucher has already been used {$voucher->use_count} times; the limit cannot be lower.",
+                    'errors' => ['max_uses' => ["The limit cannot be lower than {$voucher->use_count}."]],
+                ], 422);
+            }
+            if ((int) $nextMax !== (int) $voucher->max_uses) {
+                $changes[] = "Use limit set to {$nextMax} times";
+            }
+            $data['max_uses'] = (int) $nextMax;
+        } else {
+            unset($data['max_uses']);
+        }
         if (array_key_exists('order_number', $data) && $data['order_number'] !== $voucher->order_number) {
             $changes[] = 'Order # updated to ' . ($data['order_number'] ?: 'None');
         }
 
         $voucher->update(array_filter($data, fn ($v) => $v !== null));
+        if ($nextUsage === 'single' && $voucher->max_uses !== null) {
+            $voucher->update(['max_uses' => null]);
+        }
 
         $actor = $request->user()?->name ?: 'Admin';
         EcommerceVoucherLog::create([
@@ -235,6 +263,8 @@ class EcommerceVoucherController extends Controller
             'case_id' => 'nullable|string|max:40',
             'amount' => 'required|numeric|min:0.01|max:1000000',
             'usage_type' => 'required|in:single,multi',
+            // Multi Use: how many times (orders) it can be redeemed
+            'max_uses' => 'required_if:usage_type,multi|nullable|integer|min:2|max:100000',
             'expires_at' => 'nullable|date|after_or_equal:today',
             'currency' => 'nullable|string|max:10',
             'notes' => 'nullable|string|max:2000',
@@ -254,6 +284,8 @@ class EcommerceVoucherController extends Controller
             'balance' => $data['amount'],
             'status' => EcommerceVoucher::STATUS_ACTIVE,
             'usage_type' => $data['usage_type'],
+            'max_uses' => $data['usage_type'] === 'multi' ? (int) $data['max_uses'] : null,
+            'use_count' => 0,
             'issued_at' => $data['issued_at'] ?? Carbon::today(),
             'expires_at' => $data['expires_at'] ?? null,
             'currency' => $data['currency'] ?? 'USD',
@@ -487,6 +519,9 @@ class EcommerceVoucherController extends Controller
             'status' => $v->status,
             'status_label' => $label,
             'usage_type' => $v->usage_type,
+            'max_uses' => $v->max_uses,
+            'use_count' => (int) ($v->use_count ?? 0),
+            'uses_left' => $v->usage_type === 'multi' && $v->max_uses ? max(0, (int) $v->max_uses - (int) $v->use_count) : null,
             'issued_at' => optional($v->issued_at)->format('Y-m-d'),
             'expires_at' => optional($v->expires_at)->format('Y-m-d'),
             'scheduled_void_at' => optional($v->scheduled_void_at)->format('Y-m-d'),

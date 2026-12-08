@@ -23,6 +23,8 @@ class EcommerceVoucher extends Model
         'balance',
         'status',
         'usage_type',
+        'max_uses',
+        'use_count',
         'issued_at',
         'expires_at',
         'currency',
@@ -51,6 +53,8 @@ class EcommerceVoucher extends Model
         'scheduled_void_at' => 'date:Y-m-d',
         'last_used_at' => 'datetime',
         'user_id' => 'integer',
+        'max_uses' => 'integer',
+        'use_count' => 'integer',
         'issued_by_admin_id' => 'integer',
         'refunded_from_voucher_id' => 'integer',
     ];

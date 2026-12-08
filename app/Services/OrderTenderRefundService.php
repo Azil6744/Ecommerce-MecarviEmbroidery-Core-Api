@@ -211,6 +211,10 @@ class OrderTenderRefundService
                         'balance' => $back,
                         'status' => EcommerceVoucher::STATUS_ACTIVE,
                         'usage_type' => $original->usage_type ?: 'single',
+                        // Multi Use: the refund voucher gets the original's remaining uses plus the refunded one back.
+                        'max_uses' => $original->usage_type === 'multi' && $original->max_uses
+                            ? max(1, (int) $original->max_uses - (int) $original->use_count + 1)
+                            : null,
                         'issued_at' => Carbon::today()->toDateString(),
                         'expires_at' => $expires,
                         'currency' => $original->currency ?: 'USD',
