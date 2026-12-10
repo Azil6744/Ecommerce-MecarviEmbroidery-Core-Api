@@ -229,7 +229,109 @@ class OrderProofBuilderService
         ];
     }
 
+    /** Variable Settings type that holds the admin's digitizing templates (Admin > Variable Settings > Order Proofs). */
+    public const TEMPLATE_TYPE = 'digitizing_templates';
+
+    public const TEMPLATE_GROUP = 'order_proofs';
+
+    /**
+     * The digitizing templates the popup offers (and preloads, first one), as entered on the
+     * Variable Settings page. Only active templates, in their sort order.
+     */
     public function digitizingTemplates(): array
+    {
+        return \App\Models\VariableSetting::where('type', self::TEMPLATE_TYPE)
+            ->where('is_active', true)
+            ->orderBy('sort_order')
+            ->orderBy('id')
+            ->get()
+            ->map(fn ($row) => [
+                'id' => 'vs-' . $row->id,
+                'name' => $row->name,
+                'sections' => $this->cleanTemplateSections((array) (($row->extra_data ?? [])['sections'] ?? [])),
+            ])
+            ->values()
+            ->all();
+    }
+
+    /** Sections of a stored template, cleaned the same way as a saved proof (field ids dropped). */
+    public function cleanTemplateSections(array $sections): array
+    {
+        $out = [];
+        foreach ($sections as $section) {
+            if (! is_array($section)) {
+                continue;
+            }
+            $fields = [];
+            foreach ((array) ($section['fields'] ?? []) as $field) {
+                $clean = $this->cleanField($field);
+                if ($clean) {
+                    unset($clean['id']);
+                    $fields[] = $clean;
+                }
+            }
+            $out[] = ['title' => mb_substr(trim((string) ($section['title'] ?? '')) ?: 'Details', 0, 120), 'fields' => $fields];
+        }
+
+        return $out;
+    }
+
+    /**
+     * Customers and businesses for the popup's search box, each with their orders (newest first).
+     * Matches registered accounts (name, email, business name) and guest orders (customer name / email).
+     */
+    public function searchCustomers(string $search): array
+    {
+        $search = trim($search);
+        $like = DB::getDriverName() === 'pgsql' ? 'ILIKE' : 'LIKE';
+        $term = '%' . str_replace(['%', '_'], ['\%', '\_'], $search) . '%';
+
+        $orders = EcommerceOrder::query()
+            ->with('user:id,name,email,business_name')
+            ->when($search !== '', function ($q) use ($like, $term) {
+                $q->where(function ($w) use ($like, $term) {
+                    $w->where('customer_name', $like, $term)
+                        ->orWhere('customer_email', $like, $term)
+                        ->orWhere('company_name', $like, $term)
+                        ->orWhere('order_number', $like, $term)
+                        ->orWhereHas('user', fn ($u) => $u->where('name', $like, $term)->orWhere('email', $like, $term)->orWhere('business_name', $like, $term));
+                });
+            })
+            ->orderByDesc('created_at')
+            ->limit(300)
+            ->get(['id', 'order_number', 'user_id', 'customer_name', 'customer_email', 'company_name', 'created_at']);
+
+        $groups = [];
+        foreach ($orders as $order) {
+            $user = $order->user;
+            $key = $user ? 'u' . $user->id : 'g' . strtolower(trim((string) $order->customer_email ?: (string) $order->customer_name));
+            if (! isset($groups[$key])) {
+                $company = $user ? trim((string) $user->business_name) : trim((string) $order->company_name);
+                $business = $company !== '';
+                $person = $user?->name ?: ($order->customer_name ?: 'Guest');
+                $groups[$key] = [
+                    'key' => $key,
+                    'name' => $business ? $company : $person,
+                    'contact' => $business ? $person : null,
+                    'email' => $user?->email ?: $order->customer_email,
+                    'type' => $business ? 'business' : 'customer',
+                    'orders' => [],
+                ];
+            }
+            if (count($groups[$key]['orders']) < 50) {
+                $groups[$key]['orders'][] = [
+                    'id' => $order->id,
+                    'order_number' => $order->order_number,
+                    'order_date' => optional($order->created_at)->toIso8601String(),
+                ];
+            }
+        }
+
+        return array_slice(array_values($groups), 0, 20);
+    }
+
+    /** Built-in templates; copied into Variable Settings once by a migration so the admin can edit them. */
+    public static function defaultDigitizingTemplates(): array
     {
         $dropdown = fn (string $label, array $options, string $value, bool $required = true) => [
             'type' => 'dropdown', 'label' => $label, 'required' => $required, 'options' => $options, 'value' => $value,
@@ -621,6 +723,12 @@ class OrderProofBuilderService
                 $clean['width'] = is_numeric($field['width'] ?? null) ? (string) $field['width'] : '';
                 $clean['height'] = is_numeric($field['height'] ?? null) ? (string) $field['height'] : '';
                 $clean['unit'] = in_array($field['unit'] ?? '', ['Inches', 'cm', 'mm'], true) ? $field['unit'] : 'Inches';
+                foreach (['width_label', 'height_label'] as $labelKey) {
+                    $own = trim((string) ($field[$labelKey] ?? ''));
+                    if ($own !== '') {
+                        $clean[$labelKey] = mb_substr($own, 0, 120);
+                    }
+                }
                 break;
             case 'color':
                 $clean['colors'] = array_values(array_filter(array_map(fn ($c) => is_array($c) && trim((string) ($c['name'] ?? '')) !== '' ? [

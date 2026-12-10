@@ -11,8 +11,16 @@ class EcommerceVoucherLog extends Model
         'log_type',
         'action',
         'details',
+        'order_number',
+        'amount_used',
+        'remaining_balance',
         'performed_by',
         'performed_by_id',
+    ];
+
+    protected $casts = [
+        'amount_used' => 'decimal:2',
+        'remaining_balance' => 'decimal:2',
     ];
 
     public function voucher()

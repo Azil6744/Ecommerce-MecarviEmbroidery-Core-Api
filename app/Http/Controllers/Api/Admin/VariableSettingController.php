@@ -14,7 +14,8 @@ class VariableSettingController extends Controller
      */
     public function index(Request $request)
     {
-        if (VariableSetting::count() === 0) {
+        // Order-proof digitizing templates are seeded by their own migration, so they don't count here.
+        if (VariableSetting::where('group', '!=', 'order_proofs')->count() === 0) {
             $this->seedDefaults();
         }
 

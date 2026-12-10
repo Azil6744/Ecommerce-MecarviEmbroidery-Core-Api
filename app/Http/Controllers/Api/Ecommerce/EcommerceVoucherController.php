@@ -56,7 +56,7 @@ class EcommerceVoucherController extends Controller
 
         $this->syncExpired();
 
-        $vouchers = EcommerceVoucher::query()->with(['refundedFrom:id,code', 'refundVouchers'])
+        $vouchers = EcommerceVoucher::query()->with(['refundedFrom:id,code', 'refundVouchers', 'logs'])
             ->where(function ($q) use ($user) {
                 $q->where('user_id', $user->id);
                 if (! empty($user->email)) {
@@ -70,6 +70,37 @@ class EcommerceVoucherController extends Controller
             'success' => true,
             'data' => $vouchers->map(fn (EcommerceVoucher $v) => $this->payload($v))->values(),
             'stats' => $this->stats(EcommerceVoucher::query()->whereIn('id', $vouchers->pluck('id'))),
+        ]);
+    }
+
+    /**
+     * Customer / business panel: single voucher detail (including activity & redemption history).
+     */
+    public function myVoucherShow(Request $request, $id)
+    {
+        $user = $request->user();
+        if (! $user) {
+            return response()->json(['success' => false, 'message' => 'Unauthenticated.'], 401);
+        }
+
+        $this->syncExpired();
+
+        $voucher = EcommerceVoucher::with(['refundedFrom:id,code', 'refundVouchers', 'logs'])
+            ->where(function ($q) use ($user) {
+                $q->where('user_id', $user->id);
+                if (! empty($user->email)) {
+                    $q->orWhereRaw('LOWER(holder_email) = ?', [strtolower($user->email)]);
+                }
+            })
+            ->find($id);
+
+        if (! $voucher) {
+            return response()->json(['success' => false, 'message' => 'Voucher not found.'], 404);
+        }
+
+        return response()->json([
+            'success' => true,
+            'data' => $this->payload($voucher, true),
         ]);
     }
 
@@ -102,7 +133,7 @@ class EcommerceVoucherController extends Controller
         }
 
         $perPage = max(1, min(100, (int) $request->input('per_page', 12)));
-        $page = $query->with(['refundedFrom:id,code', 'refundVouchers'])->orderByDesc('id')->paginate($perPage);
+        $page = $query->with(['refundedFrom:id,code', 'refundVouchers', 'logs'])->orderByDesc('id')->paginate($perPage);
 
         return response()->json([
             'success' => true,
@@ -507,6 +538,43 @@ class EcommerceVoucherController extends Controller
             default => ucfirst((string) $v->status),
         };
 
+        $logs = $v->relationLoaded('logs') ? $v->logs : $v->logs()->get();
+        $redemptions = [];
+        $runningBalance = $amount;
+
+        foreach ($logs->where('log_type', 'activity')->values() as $l) {
+            if (strtolower((string) $l->action) !== 'redeemed') {
+                continue;
+            }
+
+            $used = $l->amount_used !== null ? (float) $l->amount_used : null;
+            if ($used === null && preg_match('/\$([0-9,]+(?:\.\d{1,2})?)/', (string) $l->details, $m)) {
+                $used = (float) str_replace(',', '', $m[1]);
+            }
+            $used = (float) ($used ?? 0.0);
+
+            $remaining = $l->remaining_balance !== null
+                ? (float) $l->remaining_balance
+                : max(0.0, round($runningBalance - $used, 2));
+            $runningBalance = $remaining;
+
+            $orderNum = $l->order_number;
+            if (empty($orderNum) && preg_match('/Order\s+#([A-Za-z0-9_-]+)/i', (string) $l->details, $m)) {
+                $orderNum = $m[1];
+            }
+
+            $redemptions[] = [
+                'id' => $l->id,
+                'redeemed_at' => optional($l->created_at)->toIso8601String(),
+                'amount_used' => $used,
+                'remaining_amount' => $remaining,
+                'order_number' => $orderNum ?: null,
+            ];
+        }
+
+        $lastRedemption = ! empty($redemptions) ? $redemptions[count($redemptions) - 1] : null;
+        $fallbackUsed = $balance < $amount ? round($amount - $balance, 2) : null;
+
         $data = [
             'id' => $v->id,
             'code' => $v->code,
@@ -524,11 +592,17 @@ class EcommerceVoucherController extends Controller
             'uses_left' => $v->usage_type === 'multi' && $v->max_uses ? max(0, (int) $v->max_uses - (int) $v->use_count) : null,
             'issued_at' => optional($v->issued_at)->format('Y-m-d'),
             'expires_at' => optional($v->expires_at)->format('Y-m-d'),
+            'last_used_at' => optional($v->last_used_at)->toIso8601String(),
             'scheduled_void_at' => optional($v->scheduled_void_at)->format('Y-m-d'),
             'notes' => $v->notes,
             'void_reason' => $v->void_reason,
             'void_notes' => $v->void_notes,
             'order_number' => $v->order_number,
+            'redemptions' => $redemptions,
+            'redemption_count' => count($redemptions),
+            'redemption_amount' => $lastRedemption['amount_used'] ?? $fallbackUsed,
+            'redemption_date' => $lastRedemption['redeemed_at'] ?? optional($v->last_used_at)->toIso8601String(),
+            'redemption_order_number' => $lastRedemption['order_number'] ?? $v->order_number,
             'issue_category' => $v->issue_category,
             'issue_summary' => $v->issue_summary,
             'compensation_reason' => $v->compensation_reason,
@@ -546,7 +620,6 @@ class EcommerceVoucherController extends Controller
         ];
 
         if ($withLogs) {
-            $logs = $v->relationLoaded('logs') ? $v->logs : $v->logs()->get();
             $activities = $logs->where('log_type', 'activity')->values()->map(fn (EcommerceVoucherLog $l) => [
                 'id' => $l->id,
                 'action' => $l->action,

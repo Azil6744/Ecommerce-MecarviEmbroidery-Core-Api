@@ -379,6 +379,14 @@ class OrderProofController extends Controller
     }
 
     /**
+     * "Add Order Proof" popup: customer / business search box (each result carries its orders).
+     */
+    public function builderCustomers(Request $request, \App\Services\OrderProofBuilderService $builder)
+    {
+        return response()->json(['success' => true, 'data' => $builder->searchCustomers((string) $request->query('search', ''))]);
+    }
+
+    /**
      * "Add Order Proof" popup: saves the whole proof (multipart `payload` JSON + `files[key]`) as a Draft.
      */
     public function storeBuilder(Request $request, \App\Services\OrderProofBuilderService $builder)

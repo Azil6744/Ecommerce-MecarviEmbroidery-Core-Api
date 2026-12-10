@@ -16,6 +16,7 @@ use App\Http\Controllers\Api\Admin\ProductReportController;
 use App\Http\Controllers\Api\Admin\ProductDetailDataController;
 use App\Http\Controllers\Api\Admin\HomePageController;
 use App\Http\Controllers\Api\Admin\MembershipPageController;
+use App\Http\Controllers\Api\Admin\AffiliatePageController;
 use App\Http\Controllers\Api\Admin\GiftCardPageController;
 use App\Http\Controllers\Api\Admin\AboutSectionController;
 use App\Http\Controllers\Api\Admin\ServiceSectionController;
@@ -824,6 +825,16 @@ Route::prefix('v1')->group(function () {
     // Get Gift Card Page Content (Public)
     Route::get('/gift-card-page', [GiftCardPageController::class, 'index'])
         ->name('api.v1.gift-card-page.index');
+    Route::get('/affiliate-page', [AffiliatePageController::class, 'index'])
+        ->name('api.v1.affiliate-page.index');
+    // CMS pages stored in the database (About Us, Contact Us, Careers, Scholarships, Sponsorships, Financing, Corporate Account)
+    Route::get('/cms-pages/{pageKey}', [\App\Http\Controllers\Api\Admin\CmsPageController::class, 'show'])
+        ->where('pageKey', '[a-z-]+')
+        ->name('api.v1.cms-pages.show');
+    Route::post('/cms-pages/{pageKey}/inquiries', [\App\Http\Controllers\Api\Admin\CmsPageController::class, 'storeInquiry'])
+        ->where('pageKey', '[a-z-]+')
+        ->middleware('throttle:60,1')
+        ->name('api.v1.cms-pages.inquiries.store');
 
     // Get Page Popups (Public)
     Route::get('/popups/page/{pageKey}', [\App\Http\Controllers\Api\PopupController::class, 'byPage'])
@@ -1151,11 +1162,50 @@ Route::prefix('v1')->group(function () {
         Route::put('/admin/orders/{id}/payment-status', [\App\Http\Controllers\Api\Admin\AdminOrderController::class, 'updatePaymentStatus']);
         Route::put('/admin/orders/{id}/after-sales-status', [\App\Http\Controllers\Api\Admin\AdminOrderController::class, 'updateAfterSalesStatus']);
 
+        // Sales & CRM builders (admin only): invoices, estimates, credit memos
+        Route::get('/admin/sales-documents', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'index']);
+        Route::get('/admin/sales-documents/options', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'options']);
+        Route::get('/admin/sales-documents/customers', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'customers']);
+        Route::get('/admin/sales-documents/products', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'products']);
+        Route::get('/admin/sales-documents/customers/{userId}/orders', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'customerOrders']);
+        Route::get('/admin/sales-documents/orders/{id}', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'order']);
+        Route::post('/admin/sales-documents', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'store']);
+        Route::get('/admin/sales-documents/{id}', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'show'])->whereNumber('id');
+        Route::put('/admin/sales-documents/{id}/payment-status', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'updatePaymentStatus'])->whereNumber('id');
+        Route::post('/admin/sales-documents/{id}', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'update'])->whereNumber('id');
+
+        // Invoice List (all invoices: sales invoices + order invoices)
+        // Credit Memo List (admin Sales & CRM)
+        Route::get('/admin/credit-memo-list', [\App\Http\Controllers\Api\Admin\AdminCreditMemoListController::class, 'index']);
+        Route::put('/admin/credit-memo-list/{id}/status', [\App\Http\Controllers\Api\Admin\AdminCreditMemoListController::class, 'changeStatus'])->whereNumber('id');
+        Route::post('/admin/credit-memo-list/{id}/apply', [\App\Http\Controllers\Api\Admin\AdminCreditMemoListController::class, 'apply'])->whereNumber('id');
+        Route::get('/admin/credit-memo-list/{id}/activity', [\App\Http\Controllers\Api\Admin\AdminCreditMemoListController::class, 'activity'])->whereNumber('id');
+        Route::delete('/admin/credit-memo-list/{id}', [\App\Http\Controllers\Api\Admin\AdminCreditMemoListController::class, 'destroy'])->whereNumber('id');
+
+        // Estimate List (admin Sales & CRM)
+        Route::get('/admin/estimate-list', [\App\Http\Controllers\Api\Admin\AdminEstimateListController::class, 'index']);
+        Route::put('/admin/estimate-list/{id}/status', [\App\Http\Controllers\Api\Admin\AdminEstimateListController::class, 'changeStatus'])->whereNumber('id');
+        Route::post('/admin/estimate-list/{id}/duplicate', [\App\Http\Controllers\Api\Admin\AdminEstimateListController::class, 'duplicate'])->whereNumber('id');
+        Route::post('/admin/estimate-list/{id}/convert', [\App\Http\Controllers\Api\Admin\AdminEstimateListController::class, 'convert'])->whereNumber('id');
+        Route::delete('/admin/estimate-list/{id}', [\App\Http\Controllers\Api\Admin\AdminEstimateListController::class, 'destroy'])->whereNumber('id');
+        Route::get('/admin/estimate-list/{id}/activity', [\App\Http\Controllers\Api\Admin\AdminEstimateListController::class, 'activity'])->whereNumber('id');
+
+        Route::get('/admin/invoice-list', [\App\Http\Controllers\Api\Admin\AdminInvoiceListController::class, 'index']);
+        Route::put('/admin/invoice-list/sales/{id}/status', [\App\Http\Controllers\Api\Admin\AdminInvoiceListController::class, 'changeSalesStatus'])->whereNumber('id');
+        Route::post('/admin/invoice-list/sales/{id}/duplicate', [\App\Http\Controllers\Api\Admin\AdminInvoiceListController::class, 'duplicateSales'])->whereNumber('id');
+        Route::post('/admin/invoice-list/orders/{id}/duplicate', [\App\Http\Controllers\Api\Admin\AdminInvoiceListController::class, 'duplicateOrder'])->whereNumber('id');
+        Route::delete('/admin/invoice-list/sales/{id}', [\App\Http\Controllers\Api\Admin\AdminInvoiceListController::class, 'destroySales'])->whereNumber('id');
+        Route::get('/admin/invoice-list/sales/{id}/transactions', [\App\Http\Controllers\Api\Admin\AdminInvoiceListController::class, 'salesTransactions'])->whereNumber('id');
+        Route::get('/admin/invoice-list/sales/{id}/activity', [\App\Http\Controllers\Api\Admin\AdminInvoiceListController::class, 'salesActivity'])->whereNumber('id');
+        Route::get('/admin/invoice-list/orders/{id}/transactions', [\App\Http\Controllers\Api\Admin\AdminInvoiceListController::class, 'orderTransactions'])->whereNumber('id');
+        Route::get('/admin/invoice-list/orders/{id}/activity', [\App\Http\Controllers\Api\Admin\AdminInvoiceListController::class, 'orderActivity'])->whereNumber('id');
+
         // Order Proofs
         Route::get('/admin/order-proofs/stats', [\App\Http\Controllers\Api\Admin\OrderProofController::class, 'stats']);
         Route::get('/admin/order-proofs', [\App\Http\Controllers\Api\Admin\OrderProofController::class, 'index']);
         Route::post('/admin/order-proofs', [\App\Http\Controllers\Api\Admin\OrderProofController::class, 'store']);
         Route::get('/admin/order-proofs/builder-options', [\App\Http\Controllers\Api\Admin\OrderProofController::class, 'builderOptions']);
+        Route::get('/admin/order-proofs/builder-customers', [\App\Http\Controllers\Api\Admin\OrderProofController::class, 'builderCustomers']);
         Route::post('/admin/order-proofs/builder', [\App\Http\Controllers\Api\Admin\OrderProofController::class, 'storeBuilder']);
         Route::get('/admin/order-proofs/{id}', [\App\Http\Controllers\Api\Admin\OrderProofController::class, 'show']);
         Route::put('/admin/order-proofs/{id}', [\App\Http\Controllers\Api\Admin\OrderProofController::class, 'update']);
@@ -1475,6 +1525,29 @@ Route::prefix('v1')->group(function () {
             ->name('api.v1.gift-card-page.update');
         Route::patch('/gift-card-page/{id}', [GiftCardPageController::class, 'update'])
             ->name('api.v1.gift-card-page.update.patch');
+        Route::post('/affiliate-page', [AffiliatePageController::class, 'store'])
+            ->name('api.v1.affiliate-page.store');
+        Route::put('/affiliate-page/{id}', [AffiliatePageController::class, 'update'])
+            ->name('api.v1.affiliate-page.update');
+        Route::patch('/affiliate-page/{id}', [AffiliatePageController::class, 'update'])
+            ->name('api.v1.affiliate-page.update.patch');
+        Route::post('/cms-pages/upload', [\App\Http\Controllers\Api\Admin\CmsPageController::class, 'upload'])
+            ->name('api.v1.cms-pages.upload');
+        Route::put('/cms-pages/{pageKey}', [\App\Http\Controllers\Api\Admin\CmsPageController::class, 'update'])
+            ->where('pageKey', '[a-z-]+')
+            ->name('api.v1.cms-pages.update');
+        Route::delete('/cms-pages/{pageKey}', [\App\Http\Controllers\Api\Admin\CmsPageController::class, 'destroy'])
+            ->where('pageKey', '[a-z-]+')
+            ->name('api.v1.cms-pages.destroy');
+        Route::get('/cms-pages/{pageKey}/inquiries', [\App\Http\Controllers\Api\Admin\CmsPageController::class, 'inquiries'])
+            ->where('pageKey', '[a-z-]+')
+            ->name('api.v1.cms-pages.inquiries.index');
+        Route::patch('/cms-pages/{pageKey}/inquiries/{id}', [\App\Http\Controllers\Api\Admin\CmsPageController::class, 'updateInquiry'])
+            ->where(['pageKey' => '[a-z-]+', 'id' => '[0-9]+'])
+            ->name('api.v1.cms-pages.inquiries.update');
+        Route::delete('/cms-pages/{pageKey}/inquiries/{id}', [\App\Http\Controllers\Api\Admin\CmsPageController::class, 'destroyInquiry'])
+            ->where(['pageKey' => '[a-z-]+', 'id' => '[0-9]+'])
+            ->name('api.v1.cms-pages.inquiries.destroy');
 
         // Create or Update Service Page Content (Admin Only)
         // POST /api/v1/service-page

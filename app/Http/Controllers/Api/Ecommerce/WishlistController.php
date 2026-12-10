@@ -132,7 +132,7 @@ class WishlistController extends Controller
         $allItems = $wishlist->items()->with('product')->get();
 
         $estimatedTotal = round($allItems->sum(function (EcommerceWishlistItem $item) {
-            $price = (float) ($item->product->sale_price ?? $item->product->price ?? $item->saved_price ?? 0);
+            $price = $this->effectivePrice($item->product, $item->saved_price);
             return $price * (int) ($item->quantity ?? 1);
         }), 2);
 
@@ -189,7 +189,7 @@ class WishlistController extends Controller
             [
                 'ecommerce_wishlist_collection_id' => $collectionId,
                 'quantity' => $data['quantity'] ?? 1,
-                'saved_price' => (float) ($product->sale_price ?? $product->price ?? 0),
+                'saved_price' => $this->effectivePrice($product),
                 'options' => $data['options'] ?? [],
                 'product_snapshot' => $this->productSnapshot($product),
             ]
@@ -346,7 +346,7 @@ class WishlistController extends Controller
         foreach ($items as $item) {
             $product = $item->product;
             $quantity = max(1, (int) $item->quantity);
-            $unitPrice = (float) ($product->sale_price ?? $product->price ?? $item->saved_price ?? 0);
+            $unitPrice = $this->effectivePrice($product, $item->saved_price);
             $options = $item->options ?? [];
             $normalizedOptions = is_array($options) ? $options : [];
             ksort($normalizedOptions);
@@ -407,5 +407,20 @@ class WishlistController extends Controller
             ->firstOrFail();
 
         return response()->json($this->wishlistPayload($wishlist, new Request()));
+    }
+
+    /**
+     * What the product sells for now: the sale price only when it is a real discount (above 0 and below the
+     * regular price; seeded products carry sale_price 0.00), otherwise the regular price.
+     */
+    private function effectivePrice($product, $fallback = null): float
+    {
+        $price = (float) ($product?->price ?? 0);
+        $sale = (float) ($product?->sale_price ?? 0);
+        if ($sale > 0 && ($price <= 0 || $sale < $price)) {
+            return $sale;
+        }
+
+        return $price > 0 ? $price : (float) ($fallback ?? 0);
     }
 }

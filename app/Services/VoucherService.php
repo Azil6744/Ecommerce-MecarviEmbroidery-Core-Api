@@ -155,6 +155,9 @@ class VoucherService
                 'action' => 'Redeemed',
                 'details' => sprintf('$%s applied to Order #%s', number_format($deduct, 2), $order->order_number)
                     . ($voucher->usage_type === 'multi' && $voucher->max_uses ? sprintf(' (use %d of %d)', $useCount, (int) $voucher->max_uses) : ''),
+                'order_number' => $order->order_number,
+                'amount_used' => $deduct,
+                'remaining_balance' => $newBalance,
                 'performed_by' => 'System',
                 'performed_by_id' => $userId,
             ]);

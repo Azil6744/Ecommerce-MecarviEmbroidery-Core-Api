@@ -118,6 +118,7 @@ class SiteSettingController extends Controller
                 'loader_color' => ['nullable', 'string', 'max:50'],
                 'maintenance_mode' => ['sometimes', 'boolean'],
                 'maintenance_message' => ['nullable', 'string'],
+                'show_affiliates_page' => ['sometimes', 'boolean'],
                 'contact_us_email' => ['nullable', 'email', 'max:255'],
                 'contact_us_phone' => ['nullable', 'string', 'max:50'],
                 'contact_us_address' => ['nullable', 'string'],
@@ -218,6 +219,9 @@ class SiteSettingController extends Controller
             }
             if ($request->has('maintenance_mode')) {
                 $settings->maintenance_mode = filter_var($request->input('maintenance_mode'), FILTER_VALIDATE_BOOLEAN);
+            }
+            if ($request->has('show_affiliates_page')) {
+                $settings->show_affiliates_page = filter_var($request->input('show_affiliates_page'), FILTER_VALIDATE_BOOLEAN);
             }
             if ($request->has('tax_enabled')) {
                 $settings->tax_enabled = filter_var($request->input('tax_enabled'), FILTER_VALIDATE_BOOLEAN);
@@ -328,6 +332,7 @@ class SiteSettingController extends Controller
                 'loader_color' => ['sometimes', 'nullable', 'string', 'max:50'],
                 'maintenance_mode' => ['sometimes', 'boolean'],
                 'maintenance_message' => ['sometimes', 'nullable', 'string'],
+                'show_affiliates_page' => ['sometimes', 'boolean'],
                 'contact_us_email' => ['sometimes', 'nullable', 'email', 'max:255'],
                 'contact_us_phone' => ['sometimes', 'nullable', 'string', 'max:50'],
                 'contact_us_address' => ['sometimes', 'nullable', 'string'],
@@ -399,6 +404,9 @@ class SiteSettingController extends Controller
             }
             if ($request->has('maintenance_mode')) {
                 $settings->maintenance_mode = filter_var($request->input('maintenance_mode'), FILTER_VALIDATE_BOOLEAN);
+            }
+            if ($request->has('show_affiliates_page')) {
+                $settings->show_affiliates_page = filter_var($request->input('show_affiliates_page'), FILTER_VALIDATE_BOOLEAN);
             }
             if ($request->has('tax_enabled')) {
                 $settings->tax_enabled = filter_var($request->input('tax_enabled'), FILTER_VALIDATE_BOOLEAN);
@@ -935,6 +943,7 @@ class SiteSettingController extends Controller
             'loader_color' => $settings->loader_color,
             'maintenance_mode' => (bool)$settings->maintenance_mode,
             'maintenance_message' => $settings->maintenance_message,
+            'show_affiliates_page' => (bool)($settings->show_affiliates_page ?? true),
             'contact_us_email' => $settings->contact_us_email,
             'contact_us_phone' => $settings->contact_us_phone,
             'contact_us_address' => $settings->contact_us_address,
@@ -991,6 +1000,7 @@ class SiteSettingController extends Controller
             'loader_color' => null,
             'maintenance_mode' => false,
             'maintenance_message' => null,
+            'show_affiliates_page' => true,
             'contact_us_email' => null,
             'contact_us_phone' => null,
             'contact_us_address' => null,

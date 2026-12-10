@@ -48,6 +48,7 @@ class SiteSetting extends Model
         'shipping_config_settings',
         'replacement_settings',
         'return_settings',
+        'show_affiliates_page',
     ];
 
     protected $casts = [
@@ -63,6 +64,7 @@ class SiteSetting extends Model
         'affiliate_settings' => 'array',
         'replacement_settings' => 'array',
         'return_settings' => 'array',
+        'show_affiliates_page' => 'boolean',
     ];
 
     /**
