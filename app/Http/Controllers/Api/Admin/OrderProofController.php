@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\EcommerceOrder;
 use App\Models\EcommerceOrderProof;
 use App\Models\EcommerceOrderProofComment;
+use App\Services\OrderProofRevisionService as Revisions;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
@@ -29,8 +30,8 @@ class OrderProofController extends Controller
 
         $query = EcommerceOrderProof::query()
             ->with([
-                'order:id,order_number,user_id,customer_name,customer_email,customer_phone,total_amount,status,created_at',
-                'order.user:id,name,email,avatar',
+                'order:id,order_number,user_id,customer_name,customer_email,customer_phone,total_amount,status,created_at,metadata,order_type,is_replacement,shipping_address,billing_address',
+                'order.user:id,name,email,avatar,customer_account_number,address,role,business_name,created_at',
                 'order.items:id,order_id,product_name,quantity,unit_price,product_options',
                 'comments.user:id,name,email',
             ])
@@ -266,6 +267,8 @@ class OrderProofController extends Controller
             }
         }
 
+        $version = Revisions::normalizeVersion($request->version) ?? 'V1';
+
         // Merge incoming metadata
         $existingMeta = $request->metadata ?? [];
         if (! empty($uploadedFilesMeta)) {
@@ -276,8 +279,8 @@ class OrderProofController extends Controller
         }
 
         if ($request->filled('version')) {
-            $existingMeta['version'] = $request->version;
-            $existingMeta['proof_version'] = $request->version;
+            $existingMeta['version'] = $version;
+            $existingMeta['proof_version'] = $version;
         }
         if ($request->filled('view_mode')) {
             $existingMeta['view_mode'] = $request->view_mode;
@@ -298,18 +301,18 @@ class OrderProofController extends Controller
             $existingMeta['preview_images'] = $request->preview_images;
         }
         if ($request->filled('files') && ! isset($existingMeta['files'])) {
-            $existingMeta['files'] = $request->files;
+            $existingMeta['files'] = $request->input('files');
         }
 
         $status = $request->status ?: 'awaiting_approval';
-        $dueDate = $request->response_due_date ?: $request->expires_at;
+        $dueDate = Revisions::parseDeadline($request->response_due_date ?: $request->expires_at, null);
 
-        // Fallback default file path if none was uploaded
+        // Use the first listed file when no main file was uploaded; never a made-up path.
         if (! $filePath) {
             if (! empty($existingMeta['files']) && ! empty($existingMeta['files'][0]['path'])) {
                 $filePath = $existingMeta['files'][0]['path'];
             } else {
-                $filePath = 'proofs/sample-proof-' . $request->order_id . '-a.pdf';
+                $filePath = '';
             }
         }
         if (! $previewFilePath) {
@@ -320,16 +323,21 @@ class OrderProofController extends Controller
             }
         }
 
-        $proof = EcommerceOrderProof::create([
+        $proof = new EcommerceOrderProof([
             'order_id' => $request->order_id,
             'proof_type' => $request->proof_type ?: 'Digital Proof',
-            'title' => $request->title ?: 'Proof Version ' . ($request->version ?: 'v1'),
+            'title' => $request->title ?: 'Proof ' . $version,
+            'version' => $version,
             'file_path' => $filePath,
             'preview_file_path' => $previewFilePath,
             'status' => $status,
             'expires_at' => $dueDate,
             'metadata' => $existingMeta,
         ]);
+        if ($this->normalizeStatus($status) === 'awaiting_approval') {
+            Revisions::assertSendable($proof);
+        }
+        $proof->save();
 
         // If message to customer was supplied and status is awaiting_approval, create initial customer note/comment
         if (! empty($request->message_to_customer)) {
@@ -337,18 +345,12 @@ class OrderProofController extends Controller
                 'user_id' => $request->user()?->id,
                 'author_type' => 'admin',
                 'comment' => $request->message_to_customer,
-                'metadata' => ['type' => 'proof_initial_message', 'source' => 'admin_panel'],
+                'metadata' => ['type' => 'proof_initial_message', 'source' => 'admin_panel', 'version' => $version],
             ]);
         }
 
-        if (($request->boolean('notify_customer') || $status === 'awaiting_approval') && $proof->order) {
-            try {
-                app(\App\Services\EmailNotificationService::class)->sendProofEvent('order_proof_ready', $proof, [
-                    'comment_text' => $request->message_to_customer ?: 'Your order design proof is ready for review.',
-                ]);
-            } catch (\Throwable $e) {
-                \Illuminate\Support\Facades\Log::error('Failed to send order proof email: ' . $e->getMessage());
-            }
+        if ($this->normalizeStatus($status) === 'awaiting_approval' && $proof->order) {
+            Revisions::notifyProofSent($proof, $request->message_to_customer);
 
             $proof->order->recordProofEvent($proof, 
                 'proof_ready',
@@ -400,16 +402,19 @@ class OrderProofController extends Controller
 
         $order = EcommerceOrder::findOrFail((int) $request->order_id);
         $proof = $builder->create($request, $order);
+        $previous = app(Revisions::class)->previousVersion($proof);
         $proof->load([
-            'order:id,order_number,user_id,customer_name,customer_email,customer_phone,total_amount,status,created_at',
-            'order.user:id,name,email,avatar',
+            'order:id,order_number,user_id,customer_name,customer_email,customer_phone,total_amount,status,created_at,metadata,order_type,is_replacement,shipping_address,billing_address',
+            'order.user:id,name,email,avatar,customer_account_number,address,role,business_name,created_at',
             'order.items:id,order_id,product_name,quantity,unit_price,product_options',
             'comments.user:id,name,email',
         ])->loadCount('comments');
 
         return response()->json([
             'success' => true,
-            'message' => 'Proof ' . $proof->reference_code . ' added as a draft.',
+            'message' => 'Proof ' . $proof->reference_code . ' added as a draft.' . ($previous
+                ? ' When you send it, it becomes ' . $proof->version . ' of ' . ($previous->reference_code ?: 'proof #' . $previous->id) . '.'
+                : ''),
             'data' => $this->proofPayload($proof, true),
         ], 201);
     }
@@ -421,8 +426,8 @@ class OrderProofController extends Controller
     {
         $proof = EcommerceOrderProof::query()
             ->with([
-                'order:id,order_number,user_id,customer_name,customer_email,customer_phone,total_amount,status,created_at',
-                'order.user:id,name,email,avatar',
+                'order:id,order_number,user_id,customer_name,customer_email,customer_phone,total_amount,status,created_at,metadata,order_type,is_replacement,shipping_address,billing_address',
+                'order.user:id,name,email,avatar,customer_account_number,address,role,business_name,created_at',
                 'order.items:id,order_id,product_name,quantity,unit_price,product_options',
                 'comments.user:id,name,email',
             ])
@@ -459,6 +464,11 @@ class OrderProofController extends Controller
             'files' => 'nullable|array',
             'preview_images' => 'nullable|array',
             'metadata' => 'nullable|array',
+            'uploaded_files' => 'nullable|array',
+            'uploaded_files.*' => 'file|max:51200',
+            'uploaded_preview_images' => 'nullable|array',
+            'uploaded_preview_images.*' => 'file|max:51200',
+            'kept_files' => 'nullable|string',
         ]);
 
         $attributes = [];
@@ -473,28 +483,13 @@ class OrderProofController extends Controller
             $attributes['status'] = $this->normalizeStatus($request->status);
         }
         if ($request->filled('response_due_date') || $request->filled('expires_at')) {
-            $attributes['expires_at'] = $request->response_due_date ?: $request->expires_at;
-        }
-
-        if ($request->hasFile('file')) {
-            $attributes['file_path'] = $request->file('file')->store('order-proofs', 'public');
-        } elseif ($request->filled('file_path')) {
-            $attributes['file_path'] = $request->file_path;
-        }
-
-        if ($request->hasFile('preview_file')) {
-            $attributes['preview_file_path'] = $request->file('preview_file')->store('order-proofs/previews', 'public');
-        } elseif ($request->filled('preview_file_path')) {
-            $attributes['preview_file_path'] = $request->preview_file_path;
+            $attributes['expires_at'] = Revisions::editedDeadline($proof, $request->response_due_date ?: $request->expires_at);
         }
 
         $meta = $proof->metadata ?? [];
         if ($request->filled('metadata')) {
-            $meta = array_merge($meta, $request->metadata);
-        }
-        if ($request->filled('version')) {
-            $meta['version'] = $request->version;
-            $meta['proof_version'] = $request->version;
+            // The version and the files are set by the revision service below.
+            $meta = array_merge($meta, \Illuminate\Support\Arr::except($request->metadata, ['version', 'proof_version', 'files', 'preview_images']));
         }
         if ($request->filled('view_mode')) {
             $meta['view_mode'] = $request->view_mode;
@@ -511,55 +506,27 @@ class OrderProofController extends Controller
         if ($request->has('allow_customer_reply')) {
             $meta['allow_customer_reply'] = (bool) $request->allow_customer_reply;
         }
-        if ($request->filled('preview_images')) {
-            $meta['preview_images'] = $request->preview_images;
-        }
-        if ($request->filled('files')) {
-            $meta['files'] = $request->files;
-        }
-
-        // Process multiple uploaded files if any
-        if ($request->hasFile('uploaded_files')) {
-            $uploadedFilesMeta = [];
-            foreach ($request->file('uploaded_files') as $uploadedFile) {
-                $path = $uploadedFile->store('order-proofs', 'public');
-                $uploadedFilesMeta[] = [
-                    'name' => $uploadedFile->getClientOriginalName(),
-                    'size' => $this->formatFileSize($uploadedFile->getSize()),
-                    'path' => $path,
-                    'url' => EcommerceOrderProof::normalizeStorageUrl($path),
-                    'uploaded_at' => now()->toIso8601String(),
-                ];
-            }
-            $meta['files'] = array_merge($meta['files'] ?? [], $uploadedFilesMeta);
-            if (! isset($attributes['file_path']) && ! empty($uploadedFilesMeta[0]['path'])) {
-                $attributes['file_path'] = $uploadedFilesMeta[0]['path'];
-            }
-            if (! isset($attributes['preview_file_path']) && ! empty($uploadedFilesMeta[0]['path'])) {
-                $attributes['preview_file_path'] = $uploadedFilesMeta[0]['path'];
-            }
-        }
-
-        if ($request->hasFile('uploaded_preview_images')) {
-            $uploadedPreviewsMeta = [];
-            foreach ($request->file('uploaded_preview_images') as $idx => $previewImg) {
-                $path = $previewImg->store('order-proofs/previews', 'public');
-                $uploadedPreviewsMeta[] = [
-                    'id' => 'preview-' . time() . '-' . $idx,
-                    'label' => pathinfo($previewImg->getClientOriginalName(), PATHINFO_FILENAME) ?: 'Preview ' . ($idx + 1),
-                    'path' => $path,
-                    'url' => EcommerceOrderProof::normalizeStorageUrl($path),
-                ];
-            }
-            $meta['preview_images'] = array_merge($meta['preview_images'] ?? [], $uploadedPreviewsMeta);
-            if (! isset($attributes['preview_file_path']) && ! empty($uploadedPreviewsMeta[0]['path'])) {
-                $attributes['preview_file_path'] = $uploadedPreviewsMeta[0]['path'];
-            }
-        }
-
         $attributes['metadata'] = $meta;
+        $proof->fill($attributes);
 
-        $proof->update($attributes);
+        // Files still listed in the form: `files` (JSON save) or `kept_files` (save with uploads).
+        $keptFiles = is_array($request->input('files'))
+            ? $request->input('files')
+            : ($request->filled('kept_files') ? json_decode($request->kept_files, true) : null);
+        $newFiles = array_values(array_filter(array_merge(
+            [$request->file('file')],
+            (array) $request->file('uploaded_files', [])
+        )));
+        $newPreviews = array_values(array_filter(array_merge(
+            [$request->file('preview_file')],
+            (array) $request->file('uploaded_preview_images', [])
+        )));
+        app(Revisions::class)->applyEdit($proof, $request->version, is_array($keptFiles) ? $keptFiles : null, $newFiles, $newPreviews);
+
+        if ($request->filled('status') && $proof->status === 'awaiting_approval') {
+            Revisions::assertSendable($proof);
+        }
+        $proof->save();
 
         $fresh = $proof->fresh(['order.user', 'order.items', 'comments.user'])->loadCount('comments');
 
@@ -585,11 +552,14 @@ class OrderProofController extends Controller
             $meta['internal_notes'] = $request->internal_notes;
         }
         if ($request->filled('response_due_date')) {
-            $proof->expires_at = $request->response_due_date;
+            $proof->expires_at = Revisions::editedDeadline($proof, $request->response_due_date);
         }
+        Revisions::assertSendable($proof);
+        $proof = app(Revisions::class)->mergeIntoPrevious($proof);
 
+        $meta = array_merge($proof->metadata ?? [], $meta);
         $meta['sent_at'] = now()->toIso8601String();
-        $meta['notified_email'] = true;
+        $meta['notified_email'] = (bool) ($meta['notify_customer'] ?? true);
 
         $proof->status = 'awaiting_approval';
         $proof->metadata = $meta;
@@ -600,17 +570,11 @@ class OrderProofController extends Controller
                 'user_id' => $request->user()?->id,
                 'author_type' => 'admin',
                 'comment' => $request->message_to_customer,
-                'metadata' => ['type' => 'proof_sent_notice', 'source' => 'admin_panel'],
+                'metadata' => ['type' => 'proof_sent_notice', 'source' => 'admin_panel', 'version' => Revisions::versionOf($proof)],
             ]);
         }
 
-        try {
-            app(\App\Services\EmailNotificationService::class)->sendProofEvent('order_proof_ready', $proof, [
-                'comment_text' => $request->message_to_customer ?: 'Your order design proof is ready for review.',
-            ]);
-        } catch (\Throwable $e) {
-            \Illuminate\Support\Facades\Log::error('Failed to notify customer of order proof: ' . $e->getMessage());
-        }
+        Revisions::notifyProofSent($proof, $request->message_to_customer);
 
         if ($proof->order) {
             $proof->order->recordProofEvent($proof, 
@@ -644,6 +608,11 @@ class OrderProofController extends Controller
         ]);
 
         $status = $this->normalizeStatus($request->status);
+        if ($status === 'awaiting_approval') {
+            Revisions::assertSendable($proof);
+            $proof = app(Revisions::class)->mergeIntoPrevious($proof);
+            $proof->metadata = array_merge($proof->metadata ?? [], ['sent_at' => now()->toIso8601String()]);
+        }
         $attributes = [
             'status' => $status,
         ];
@@ -657,11 +626,7 @@ class OrderProofController extends Controller
         $proof->update($attributes);
 
         if ($status === 'awaiting_approval') {
-            try {
-                app(\App\Services\EmailNotificationService::class)->sendProofEvent('order_proof_ready', $proof);
-            } catch (\Throwable $e) {
-                \Illuminate\Support\Facades\Log::error("Failed to notify proof ready: " . $e->getMessage());
-            }
+            Revisions::notifyProofSent($proof);
 
             if ($proof->order) {
                 $proof->order->recordProofEvent($proof, 
@@ -708,9 +673,9 @@ class OrderProofController extends Controller
     {
         $proof = EcommerceOrderProof::findOrFail($id);
 
-        $validated = $request->validate([
+        $validated = $request->validate(array_merge([
             'comment' => ['required', 'string', 'max:5000'],
-        ]);
+        ], Revisions::attachmentRules()));
 
         $comment = $proof->comments()->create([
             'user_id' => $request->user()?->id,
@@ -718,6 +683,8 @@ class OrderProofController extends Controller
             'comment' => $validated['comment'],
             'metadata' => [
                 'source' => 'admin_panel',
+                'version' => Revisions::versionOf($proof),
+                'attachments' => Revisions::storeAttachments($request, $proof),
             ],
         ]);
 
@@ -769,15 +736,15 @@ class OrderProofController extends Controller
         $productName = $metadata['product_name'] ?? $firstItem?->product_name ?? 'Premium Business Cards';
         $productSpecs = $metadata['product_specs'] ?? 'Matte Finish • 350gsm';
         $itemCount = $metadata['item_count'] ?? ($order?->items?->count() ?: 2);
-        $version = $proof->version ?: ($metadata['version'] ?? $metadata['proof_version'] ?? 'v3 (3 of 3)');
+        $version = Revisions::versionOf($proof);
 
-        // Ensure files list exists and normalize URLs
+        // The proof's real files only, with normalized URLs
         $files = $metadata['files'] ?? [];
         if (empty($files)) {
-            $files = [
+            $files = ! $proof->file_url ? [] : [
                 [
                     'name' => basename((string) $proof->file_path) ?: 'Proof_File',
-                    'size' => '2.4 MB',
+                    'size' => '',
                     'url' => $proof->file_url,
                     'path' => $proof->file_path,
                     'uploaded_at' => optional($proof->created_at)->toIso8601String(),
@@ -831,7 +798,11 @@ class OrderProofController extends Controller
                 'email' => $order?->customer_email ?: ($customerUser?->email ?: 'john@email.com'),
                 'phone' => $order?->customer_phone ?: '+1 (555) 123-4587',
                 'avatar' => $customerUser?->avatar,
+                'account_number' => $this->accountNumber($customerUser),
+                'address_lines' => $this->addressLines($order?->billing_address ?: ($order?->shipping_address ?: $customerUser?->address)),
             ],
+            'order_type' => $this->orderTypeLabel($order),
+            'updated_label' => optional($proof->updated_at ?? $proof->created_at)->format('M j, Y • h:i A'),
             'product' => [
                 'name' => $productName,
                 'specs' => $productSpecs,
@@ -852,7 +823,7 @@ class OrderProofController extends Controller
             'internal_notes' => $metadata['internal_notes'] ?? '',
             'notify_customer' => (bool) ($metadata['notify_customer'] ?? true),
             'allow_customer_reply' => (bool) ($metadata['allow_customer_reply'] ?? true),
-            'response_due_date' => optional($proof->expires_at)->format('Y-m-d'),
+            'response_due_date' => Revisions::deadlineDate($proof),
             'expires_at' => optional($proof->expires_at)->toIso8601String(),
             'approved_at' => optional($proof->approved_at)->toIso8601String(),
             'rejected_at' => optional($proof->rejected_at)->toIso8601String(),
@@ -874,6 +845,64 @@ class OrderProofController extends Controller
         }
 
         return $payload;
+    }
+
+    /** Order speed shown on the proof card: Standard, Rush, Priority (from the checkout turnaround) or Replacement. */
+    private function orderTypeLabel($order): string
+    {
+        if (! $order) {
+            return 'Standard';
+        }
+        if ($order->is_replacement || ($order->order_type ?? '') === 'replacement') {
+            return 'Replacement';
+        }
+        $meta = is_array($order->metadata) ? $order->metadata : (json_decode((string) $order->metadata, true) ?: []);
+        $turnaround = strtolower((string) ($meta['turnaround_time'] ?? ''));
+        if (str_contains($turnaround, 'rush')) {
+            return 'Rush';
+        }
+        if (str_contains($turnaround, 'priority') || str_contains($turnaround, 'express')) {
+            return 'Priority';
+        }
+
+        return 'Standard';
+    }
+
+    /** Same account number the Customer/Business pages show (stored, else ME/MEB + year + id). */
+    private function accountNumber($user): ?string
+    {
+        if (! $user) {
+            return null;
+        }
+        $isBusiness = strtolower((string) ($user->role ?? '')) === 'business' || ! empty($user->business_name);
+        $acct = (string) ($user->customer_account_number ?? '');
+        if ($acct !== '') {
+            return $isBusiness && str_starts_with($acct, 'ME') && ! str_starts_with($acct, 'MEB') ? 'MEB' . substr($acct, 2) : $acct;
+        }
+        $year = $user->created_at ? $user->created_at->format('Y') : now()->format('Y');
+
+        return ($isBusiness ? 'MEB' : 'ME') . $year . str_pad((string) $user->id, 6, '0', STR_PAD_LEFT);
+    }
+
+    /** Address as "street, suite" / "city, ST zip" lines. */
+    private function addressLines($raw): array
+    {
+        if (is_string($raw) && str_starts_with(trim($raw), '{')) {
+            $raw = json_decode($raw, true);
+        }
+        if (is_array($raw)) {
+            $line1 = trim(implode(', ', array_filter([$raw['street'] ?? $raw['address_line1'] ?? $raw['address'] ?? $raw['line1'] ?? null, $raw['suite'] ?? $raw['address_line2'] ?? $raw['line2'] ?? null])));
+            $state = trim(($raw['state'] ?? '') . ' ' . ($raw['zip'] ?? $raw['postal_code'] ?? $raw['zip_code'] ?? ''));
+            $line2 = trim(implode(', ', array_filter([$raw['city'] ?? null, $state ?: null])));
+
+            return array_values(array_filter([$line1, $line2]));
+        }
+        $parts = array_values(array_filter(array_map('trim', preg_split('/[,\n]/', (string) $raw))));
+        if (count($parts) <= 2) {
+            return $parts;
+        }
+
+        return [implode(', ', array_slice($parts, 0, -2)), implode(', ', array_slice($parts, -2))];
     }
 
     /** Builder sections with public URLs added to every stored file. */
@@ -904,10 +933,13 @@ class OrderProofController extends Controller
             'proof_id' => $comment->proof_id,
             'user_id' => $comment->user_id,
             'author_type' => $comment->author_type,
-            'author_name' => $comment->user?->name ?? ($comment->author_type === 'admin' ? 'Alex Morgan (Super Admin)' : 'Customer'),
+            'author_name' => $comment->user?->name ?? ($comment->author_type === 'admin' ? 'Design Team' : 'Customer'),
             'author_email' => $comment->user?->email,
             'comment' => $comment->comment,
             'metadata' => $comment->metadata ?? [],
+            'kind' => $comment->metadata['kind'] ?? null,
+            'version' => $comment->metadata['version'] ?? null,
+            'attachments' => Revisions::attachmentPayload($comment->metadata),
             'created_at' => optional($comment->created_at)->toIso8601String(),
             'formatted_created_at' => optional($comment->created_at)->format('M d, Y • h:i A'),
         ];

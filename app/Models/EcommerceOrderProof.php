@@ -51,12 +51,22 @@ class EcommerceOrderProof extends Model
 
     public function getFileUrlAttribute(): ?string
     {
-        return self::normalizeStorageUrl($this->file_path);
+        return self::isPlaceholderPath($this->file_path) ? null : self::normalizeStorageUrl($this->file_path);
     }
 
     public function getPreviewUrlAttribute(): ?string
     {
-        return self::normalizeStorageUrl($this->preview_file_path ?: $this->file_path);
+        $path = $this->preview_file_path ?: $this->file_path;
+
+        return self::isPlaceholderPath($path) ? null : self::normalizeStorageUrl($path);
+    }
+
+    /** Older proofs saved without a file got a "proofs/sample-proof-…" path to a file that was never stored. */
+    private static function isPlaceholderPath(?string $path): bool
+    {
+        $pos = strpos((string) $path, 'proofs/sample-proof-');
+
+        return $pos !== false && ! \Illuminate\Support\Facades\Storage::disk('public')->exists(substr((string) $path, $pos));
     }
 
     public static function normalizeStorageUrl(?string $path): ?string

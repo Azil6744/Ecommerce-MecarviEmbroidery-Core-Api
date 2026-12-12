@@ -276,8 +276,11 @@ class OrderStatusFlowTest extends TestCase
         $this->assertSame(0, count($this->actAs($customer)->getJson('/api/ecommerce/proofs')->json('data') ?? []));
         $this->assertSame('order_proof_required', $order->fresh()->status);
 
+        // A proof cannot be sent without a file.
+        $this->actAs($admin)->postJson('/api/v1/admin/order-proofs', ['order_id' => $order->id, 'title' => 'No file', 'status' => 'awaiting_approval'])->assertStatus(422);
+
         // Sent from the New Proof page: created as awaiting approval.
-        $this->actAs($admin)->postJson('/api/v1/admin/order-proofs', ['order_id' => $order->id, 'title' => 'Logo v1', 'status' => 'awaiting_approval', 'message_to_customer' => 'Please review', 'notify_customer' => true])->assertCreated();
+        $this->actAs($admin)->postJson('/api/v1/admin/order-proofs', ['order_id' => $order->id, 'title' => 'Logo v1', 'status' => 'awaiting_approval', 'message_to_customer' => 'Please review', 'notify_customer' => true, 'file_path' => 'order-proofs/logo-v1.png'])->assertCreated();
         $this->assertSame(['Logo v1'], collect($this->actAs($customer)->getJson('/api/ecommerce/proofs')->json('data'))->pluck('title')->all());
         $this->assertSame('order_proof_sent', $order->fresh()->status);
         $this->assertTrue(\App\Models\EmailNotificationLog::where('event_key', 'order_proof_ready')->where('recipient_email', $customer->email)->exists());

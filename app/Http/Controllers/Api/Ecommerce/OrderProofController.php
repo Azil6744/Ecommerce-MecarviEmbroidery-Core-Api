@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\Ecommerce;
 use App\Http\Controllers\Controller;
 use App\Models\EcommerceOrderProof;
 use App\Models\EcommerceOrderProofComment;
+use App\Services\OrderProofRevisionService as Revisions;
 use Illuminate\Http\Request;
 use Illuminate\Support\Str;
 
@@ -159,9 +160,13 @@ class OrderProofController extends Controller
     {
         $proof = $this->ownedProofQuery($request)->findOrFail($id);
 
-        $validated = $request->validate([
+        if (! Revisions::repliesAllowed($proof)) {
+            return response()->json(['success' => false, 'message' => 'Replies are turned off for this proof.'], 422);
+        }
+
+        $validated = $request->validate(array_merge([
             'comment' => ['required', 'string', 'max:5000'],
-        ]);
+        ], Revisions::attachmentRules()));
 
         $comment = $proof->comments()->create([
             'user_id' => $request->user()->id,
@@ -169,8 +174,16 @@ class OrderProofController extends Controller
             'comment' => $validated['comment'],
             'metadata' => [
                 'source' => 'user_panel',
+                'version' => Revisions::versionOf($proof),
+                'attachments' => Revisions::storeAttachments($request, $proof),
             ],
         ]);
+
+        try {
+            app(\App\Services\EmailNotificationService::class)->sendProofReplyToTeam($proof, $comment);
+        } catch (\Throwable $e) {
+            \Illuminate\Support\Facades\Log::error('Failed to notify the team of a proof reply: ' . $e->getMessage());
+        }
 
         return response()->json([
             'success' => true,
@@ -183,7 +196,42 @@ class OrderProofController extends Controller
     {
         $proof = $this->ownedProofQuery($request)->findOrFail($id);
 
+        if ($blocked = $this->decisionBlockedMessage($proof)) {
+            return response()->json(['success' => false, 'message' => $blocked], 422);
+        }
+
+        // Proofs with a review checklist need every item ticked plus the final confirmation.
+        $checklist = array_values(array_filter((array) (($proof->details ?? [])['checklist'] ?? []), fn ($c) => is_array($c) && trim((string) ($c['text'] ?? '')) !== ''));
+        $metadata = $proof->metadata ?? [];
+        if ($checklist) {
+            $validated = $request->validate([
+                'checklist' => ['required', 'array'],
+                'checklist.*' => ['string', 'max:100'],
+                'confirmed' => ['required', 'accepted'],
+            ], [
+                'checklist.required' => 'Please tick every checklist item before approving.',
+                'confirmed.required' => 'Please confirm that you reviewed all checklist items.',
+                'confirmed.accepted' => 'Please confirm that you reviewed all checklist items.',
+            ]);
+            $ids = array_map(fn ($c, $i) => (string) ($c['id'] ?? $i), $checklist, array_keys($checklist));
+            $requiredIds = array_values(array_map(
+                fn ($c, $i) => (string) ($c['id'] ?? $i),
+                array_filter($checklist, fn ($c) => ($c['required'] ?? true) !== false),
+                array_keys(array_filter($checklist, fn ($c) => ($c['required'] ?? true) !== false))
+            ));
+            $ids = array_values(array_intersect($ids, $validated['checklist']));
+            if (array_diff($requiredIds, $validated['checklist'])) {
+                return response()->json(['success' => false, 'message' => 'Please tick every checklist item before approving.'], 422);
+            }
+            $metadata['checklist_confirmation'] = [
+                'items' => $ids,
+                'confirmed_at' => now()->toIso8601String(),
+                'user_id' => $request->user()->id,
+            ];
+        }
+
         $proof->update([
+            'metadata' => $metadata,
             'status' => 'approved',
             'approved_at' => now(),
             'reviewed_at' => now(),
@@ -217,6 +265,10 @@ class OrderProofController extends Controller
 
         $proof = $this->ownedProofQuery($request)->findOrFail($id);
 
+        if ($blocked = $this->decisionBlockedMessage($proof)) {
+            return response()->json(['success' => false, 'message' => $blocked], 422);
+        }
+
         $proof->update([
             'status' => 'rejected',
             'rejected_at' => now(),
@@ -247,11 +299,23 @@ class OrderProofController extends Controller
 
     public function requestRevision(Request $request, $id)
     {
-        $validated = $request->validate([
+        $validated = $request->validate(array_merge([
             'reason' => ['required', 'string', 'max:500'],
-        ]);
+        ], Revisions::attachmentRules()));
 
         $proof = $this->ownedProofQuery($request)->findOrFail($id);
+
+        if ($blocked = $this->decisionBlockedMessage($proof)) {
+            return response()->json(['success' => false, 'message' => $blocked], 422);
+        }
+
+        $revisions = $this->revisionSummary($proof);
+        if ($revisions['remaining'] !== null && $revisions['remaining'] <= 0) {
+            return response()->json([
+                'success' => false,
+                'message' => "You have used all {$revisions['limit']} revisions for this proof. Please approve it or contact our team.",
+            ], 422);
+        }
 
         $proof->update([
             'status' => 'revision_requested',
@@ -265,7 +329,12 @@ class OrderProofController extends Controller
             'user_id' => $request->user()->id,
             'author_type' => 'customer',
             'comment' => $validated['reason'],
-            'metadata' => ['kind' => 'revision_request', 'source' => 'user_panel'],
+            'metadata' => [
+                'kind' => 'revision_request',
+                'source' => 'user_panel',
+                'version' => Revisions::versionOf($proof),
+                'attachments' => Revisions::storeAttachments($request, $proof),
+            ],
         ]);
 
         try {
@@ -286,6 +355,34 @@ class OrderProofController extends Controller
             'message' => 'Revision request sent successfully.',
             'data' => $this->proofPayload($proof->fresh(['order', 'comments.user'])->loadCount('comments'), true),
         ]);
+    }
+
+    /** Why the customer can no longer approve, reject or ask for changes (null when they can). */
+    private function decisionBlockedMessage(EcommerceOrderProof $proof): ?string
+    {
+        if ($proof->status === 'approved') {
+            return 'This proof is already approved.';
+        }
+        if ($proof->expires_at && $proof->expires_at->isPast()) {
+            return 'The approval deadline for this proof has passed. Please contact our team for a new proof.';
+        }
+
+        return null;
+    }
+
+    /** Revisions the customer has asked for on this proof, against the admin's revision limit. */
+    private function revisionSummary(EcommerceOrderProof $proof): array
+    {
+        $used = $proof->loadMissing('comments')->comments
+            ->filter(fn ($c) => ($c->metadata['kind'] ?? null) === 'revision_request')
+            ->count();
+        $limit = $proof->revision_limit;
+
+        return [
+            'used' => $used,
+            'limit' => $limit,
+            'remaining' => $limit === null ? null : max(0, $limit - $used),
+        ];
     }
 
     private function ownedProofQuery(Request $request)
@@ -355,11 +452,26 @@ class OrderProofController extends Controller
             ];
         }, (array) ($details['deliverables'] ?? [])));
 
+        $revisions = $this->revisionSummary($proof);
+        $firstFile = collect((array) ($details['deliverables'] ?? []))->first();
+        $blocked = $this->decisionBlockedMessage($proof);
+
         $payload = [
             'id' => $proof->id,
             'reference_code' => $proof->reference_code,
-            'version' => $proof->version,
+            'version' => Revisions::versionOf($proof),
             'revision_limit' => $proof->revision_limit,
+            'revision_count' => $revisions['used'],
+            'revisions_remaining' => $revisions['remaining'],
+            'can_decide' => $blocked === null,
+            'can_reply' => Revisions::repliesAllowed($proof),
+            'can_request_revision' => $blocked === null && $revisions['remaining'] !== 0,
+            'decision_blocked_reason' => $blocked,
+            'checklist_confirmation' => $metadata['checklist_confirmation'] ?? null,
+            // Badge on the card image, e.g. "DST" from the first deliverable's file name.
+            'file_type' => $firstFile ? strtoupper((string) pathinfo((string) ($firstFile['name'] ?? ''), PATHINFO_EXTENSION)) ?: null : null,
+            'total_deliverable_size' => (int) collect((array) ($details['deliverables'] ?? []))->sum(fn ($d) => (int) ($d['size'] ?? 0)),
+            'sent_at' => $metadata['sent_at'] ?? null,
             'design_description' => $details['design_description'] ?? null,
             'checklist' => $details['checklist'] ?? [],
             'final_confirmation' => $details['final_confirmation'] ?? null,
@@ -424,6 +536,9 @@ class OrderProofController extends Controller
             'author_email' => $comment->user?->email,
             'comment' => $comment->comment,
             'metadata' => $comment->metadata ?? [],
+            'kind' => $comment->metadata['kind'] ?? null,
+            'version' => $comment->metadata['version'] ?? null,
+            'attachments' => Revisions::attachmentPayload($comment->metadata),
             'created_at' => optional($comment->created_at)->toIso8601String(),
             'updated_at' => optional($comment->updated_at)->toIso8601String(),
         ];

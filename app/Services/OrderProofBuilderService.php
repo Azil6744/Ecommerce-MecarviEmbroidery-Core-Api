@@ -101,6 +101,11 @@ class OrderProofBuilderService
         $order->loadMissing(['items.product', 'user', 'proofs']);
         $proofs = $order->proofs;
         $usedRevisions = $proofs->whereIn('status', ['revision_requested', 'rejected'])->count();
+        // One proof waiting for changes: the next proof is its next version.
+        $waiting = $proofs->whereIn('status', ['revision_requested', 'rejected'])->values();
+        $nextVersion = $waiting->count() === 1
+            ? (int) substr(OrderProofRevisionService::versionOf($waiting[0]), 1) + 1
+            : $proofs->count() + 1;
 
         return [
             'id' => $order->id,
@@ -115,7 +120,7 @@ class OrderProofBuilderService
                 'quantity' => (int) $item->quantity,
                 'image' => $this->itemImage($item),
             ])->values(),
-            'next_version' => 'V' . ($proofs->count() + 1),
+            'next_version' => 'V' . $nextVersion,
             'used_revisions' => $usedRevisions,
             'existing_files' => $this->existingFiles($order),
         ];

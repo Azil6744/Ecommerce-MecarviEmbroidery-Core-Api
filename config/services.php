@@ -66,6 +66,11 @@ return [
         'secret' => env('INTERNAL_NOTIFICATION_SECRET', 'mccarvy_default_secret_key_12345'),
     ],
 
+    // Website that also hosts the admin panel (links in team emails).
+    'website' => [
+        'url' => env('FRONTEND_URL') ?: (env('APP_ENV') === 'production' ? 'https://mecarviembroidery.com' : 'http://localhost:3000'),
+    ],
+
     'user_panel' => [
         'url' => env(
             'USER_PANEL_URL',

@@ -324,7 +324,9 @@ class EcommerceDownloadController extends Controller
                 if (in_array(strtolower((string) $proof->status), ['draft', 'pending'], true)) {
                     continue;
                 }
-                $entries->push($this->proofEntry($order, $proof));
+                if ($proof->file_url) {
+                    $entries->push($this->proofEntry($order, $proof));
+                }
                 foreach ((array) (($proof->details ?? [])['deliverables'] ?? []) as $deliverable) {
                     if (is_array($deliverable) && ! empty($deliverable['path'])) {
                         $entries->push($this->deliverableEntry($order, $proof, $deliverable));

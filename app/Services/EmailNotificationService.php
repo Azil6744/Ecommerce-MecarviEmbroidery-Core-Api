@@ -1103,6 +1103,17 @@ Your {{membership_plan}} membership is active again. Your next billing date is {
             'button_url' => '{{proof_url}}',
             'variables' => ['customer_name', 'customer_email', 'order_number', 'proof_title', 'rejection_reason', 'proof_url', 'site_name'],
         ],
+        'order_proof_customer_reply' => [
+            'label' => 'Customer Replied to Order Proof (Team)',
+            'category' => 'orders',
+            'audience' => 'admin',
+            'subject' => 'Customer Reply on Proof {{proof_code}} – Order #{{order_number}}',
+            'heading' => 'New Customer Reply',
+            'body_text' => "{{customer_name}} replied to proof {{proof_code}} ({{proof_title}}, {{proof_version}}) for order {{order_number}}:\n\n\"{{comment_text}}\"\n\nAttachments: {{attachment_count}}",
+            'button_text' => 'Open Order Proofs',
+            'button_url' => '{{admin_proof_url}}',
+            'variables' => ['customer_name', 'customer_email', 'order_number', 'proof_code', 'proof_title', 'proof_version', 'comment_text', 'attachment_count', 'admin_proof_url', 'site_name'],
+        ],
         'order_proof_comment_added' => [
             'label' => 'New Comment on Order Proof',
             'category' => 'orders',
@@ -1308,8 +1319,8 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
                     'footer_text' => 'Mecarvi Embroidery',
                     'status' => 'published',
                     'variables' => $definition['variables'],
-                    'send_to_customer' => true,
-                    'send_to_admin' => false,
+                    'send_to_customer' => ($definition['audience'] ?? 'customer') !== 'admin',
+                    'send_to_admin' => ($definition['audience'] ?? 'customer') === 'admin',
                     'admin_recipients' => [],
                 ]
             );
@@ -1480,6 +1491,26 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
         $payload = array_merge($this->orderData($order), $extra);
 
         return $this->sendEvent($eventKey, $payload, $order->customer_email, $channels, $toAdmin);
+    }
+
+    /** Emails the team (never the customer) when a customer replies on a proof. */
+    public function sendProofReplyToTeam(EcommerceOrderProof $proof, \App\Models\EcommerceOrderProofComment $comment): array
+    {
+        $proof->loadMissing('order.user');
+        $order = $proof->order;
+
+        return $this->sendEvent('order_proof_customer_reply', [
+            'customer_name' => $order?->customer_name ?: ($order?->user?->name ?: 'Customer'),
+            'customer_email' => $order?->customer_email ?: $order?->user?->email,
+            'order_number' => $order?->order_number ?: ('ORD-' . $proof->order_id),
+            'proof_code' => $proof->reference_code ?: '#' . $proof->id,
+            'proof_title' => $proof->title ?: 'Design Proof',
+            'proof_version' => OrderProofRevisionService::versionOf($proof),
+            'comment_text' => $comment->comment,
+            'attachment_count' => (string) count((array) ($comment->metadata['attachments'] ?? [])),
+            'admin_proof_url' => rtrim((string) config('services.website.url'), '/') . '/admin/order-proofs',
+            'site_name' => config('app.name', 'Mecarvi Embroidery'),
+        ], null, ['email']);
     }
 
     public function sendProofEvent(string $eventKey, EcommerceOrderProof $proof, array $extra = []): array
