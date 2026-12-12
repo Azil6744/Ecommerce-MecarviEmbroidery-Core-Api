@@ -7,6 +7,7 @@ use App\Models\EcommerceOrder;
 use App\Models\EcommerceReturn;
 use App\Models\SalesDocument;
 use App\Services\OrderStatusService;
+use App\Support\CentralAccountNumber;
 use App\Support\OrderStatus;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
@@ -74,7 +75,7 @@ class AdminInvoiceListController extends Controller
             'years' => $years,
             'year' => $year,
             'order_payment_statuses' => collect(OrderStatus::PAYMENT_LABELS)->map(fn ($label, $value) => ['value' => $value, 'label' => $label])->values(),
-            'sales_payment_methods' => SalesDocumentController::PAYMENT_METHODS,
+            'sales_payment_methods' => \App\Services\AdminFormOptions::names('payment_methods'),
         ]);
     }
 
@@ -87,7 +88,7 @@ class AdminInvoiceListController extends Controller
         $data = $request->validate([
             'status' => 'required|in:paid,unpaid,cancelled',
             'paid_date' => 'required_if:status,paid|nullable|date|before_or_equal:today',
-            'payment_method' => 'required_if:status,paid|nullable|in:' . implode(',', SalesDocumentController::PAYMENT_METHODS),
+            'payment_method' => ['required_if:status,paid', 'nullable', \Illuminate\Validation\Rule::in(\App\Services\AdminFormOptions::names('payment_methods'))],
             'payment_reference' => 'nullable|string|max:120',
             'note' => 'nullable|string|max:2000',
         ], [
@@ -215,7 +216,7 @@ class AdminInvoiceListController extends Controller
         $customer['business_name'] = $customer['business_name'] ?: $customer['customer_name']; // required by the Invoice Builder
         $customer['email'] = $order->customer_email ?: $customer['email'];
         $customer['phone'] = $order->customer_phone ?: $customer['phone'];
-        $customer['address'] = $customer['address'] ?: implode(', ', $this->addressLines($order->billing_address ?: $order->shipping_address));
+        $customer['address'] = $customer['address'] ?: implode(', ', \App\Support\AddressLines::from($order->billing_address ?: $order->shipping_address));
         unset($customer['type'], $customer['payment_terms']);
 
         $today = Carbon::today();
@@ -351,7 +352,7 @@ class AdminInvoiceListController extends Controller
             $due = $det['valid_until'] ?? null;
             $status = in_array($d->status, ['paid', 'cancelled'], true) ? $d->status : 'unpaid';
             [$status, $days] = $this->dueState($status, $due, $today);
-            $address = $this->splitAddress((string) ($c['address'] ?? ''));
+            $address = \App\Support\AddressLines::from((string) ($c['address'] ?? ''));
             $total = (float) $d->total;
 
             return [
@@ -439,8 +440,12 @@ class AdminInvoiceListController extends Controller
                     'name' => $business ?: $name,
                     'is_business' => (bool) $business,
                     'contact' => $business ? $name : null,
-                    'account_number' => $o->user?->customer_account_number ?: null,
-                    'address' => $this->addressLines($o->billing_address ?: $o->shipping_address),
+                    'account_number' => CentralAccountNumber::resolve(
+                        CentralAccountNumber::forEmail($o->customer_email ?: $o->user?->email),
+                        $o->user,
+                        (bool) $business
+                    ),
+                    'address' => \App\Support\AddressLines::from($o->billing_address ?: $o->shipping_address),
                     'email' => $o->customer_email ?: $o->user?->email,
                 ],
                 'invoice_date' => $date,
@@ -504,33 +509,6 @@ class AdminInvoiceListController extends Controller
         return ['total_invoiced' => $invoiced, 'total_unpaid' => $unpaid, 'total_paid' => $paid, 'total_refunded' => $refunded];
     }
 
-    private function addressLines($raw): array
-    {
-        if (is_string($raw) && str_starts_with(trim($raw), '{')) {
-            $raw = json_decode($raw, true);
-        }
-        if (is_array($raw)) {
-            $line1 = trim(implode(', ', array_filter([$raw['street'] ?? $raw['address_line1'] ?? $raw['address'] ?? $raw['line1'] ?? null, $raw['suite'] ?? $raw['address_line2'] ?? $raw['line2'] ?? null])));
-            $state = trim(($raw['state'] ?? '') . ' ' . ($raw['zip'] ?? $raw['postal_code'] ?? $raw['zip_code'] ?? ''));
-            $line2 = trim(implode(', ', array_filter([$raw['city'] ?? null, $state ?: null])));
-
-            return array_values(array_filter([$line1, $line2]));
-        }
-
-        return $this->splitAddress((string) $raw);
-    }
-
-    /** "123 Market St, Suite 500, New York, NY 10001" -> street part / city part. */
-    private function splitAddress(string $address): array
-    {
-        $parts = array_values(array_filter(array_map('trim', preg_split('/[,\n]/', $address))));
-        if (count($parts) <= 2) {
-            return $parts;
-        }
-
-        return [implode(', ', array_slice($parts, 0, -2)), implode(', ', array_slice($parts, -2))];
-    }
-
     private function methodLabel(?string $m): ?string
     {
         $k = strtolower(trim((string) $m));
@@ -542,7 +520,7 @@ class AdminInvoiceListController extends Controller
 
     private function termDays(string $terms): int
     {
-        return preg_match('/(\d+)/', $terms, $m) ? (int) $m[1] : 0;
+        return \App\Services\AdminFormOptions::termDays($terms);
     }
 
     private function salesInvoice($id): SalesDocument

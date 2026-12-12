@@ -15,7 +15,8 @@ class EcommerceQuotationController extends Controller
     {
         $quotations = $this->visibleQuery($request)
             ->orderByDesc('created_at')
-            ->get();
+            ->get()
+            ->each(fn (EcommerceQuotation $item) => $this->withoutInternalNotes($request, $item));
 
         return response()->json(['success' => true, 'data' => $quotations]);
     }
@@ -43,6 +44,9 @@ class EcommerceQuotationController extends Controller
         }
         if (empty($data['customer_email']) && ! empty($data['contact_email'])) {
             $data['customer_email'] = $data['contact_email'];
+        }
+        if (! $this->isAdminRequest($request) && isset($data['metadata'])) {
+            unset($data['metadata']['builder_data'], $data['metadata']['internal_notes']);
         }
         if (empty($data['contact_email']) && empty($data['customer_email'])) {
             $data['contact_email'] = 'customer@example.com';
@@ -106,22 +110,21 @@ class EcommerceQuotationController extends Controller
             \Illuminate\Support\Facades\Log::warning('Failed sending customer_qoute_request email: ' . $e->getMessage());
         }
 
-        return response()->json(['success' => true, 'data' => $item], 201);
+        return response()->json(['success' => true, 'data' => $this->withoutInternalNotes($request, $item)], 201);
     }
 
     public function show(Request $request, $id)
     {
         $item = $this->resolveQuotation($request, $id);
 
-        return response()->json(['success' => true, 'data' => $item]);
+        return response()->json(['success' => true, 'data' => $this->withoutInternalNotes($request, $item)]);
     }
 
     public function update(Request $request, $id)
     {
         $item = $this->resolveQuotation($request, $id);
         $previousStatus = strtolower((string) $item->status);
-        $user = $request->user();
-        $isAdmin = $user && method_exists($user, 'isSuperAdmin') && $user->isSuperAdmin();
+        $isAdmin = $this->isAdminRequest($request);
 
         $rules = [
             'company_name' => ['sometimes', 'nullable', 'string', 'max:255'],
@@ -151,6 +154,10 @@ class EcommerceQuotationController extends Controller
 
         $meta = $item->metadata ?? [];
         if (isset($validated['metadata']) && is_array($validated['metadata'])) {
+            if (! $isAdmin) {
+                // Prices and internal notes from the Quote Builder are the admin's; customers cannot replace them.
+                unset($validated['metadata']['builder_data'], $validated['metadata']['internal_notes']);
+            }
             $meta = array_merge($meta, $validated['metadata']);
         }
         $timeline = $meta['timeline'] ?? [];
@@ -262,7 +269,7 @@ class EcommerceQuotationController extends Controller
             }
         }
 
-        return response()->json(['success' => true, 'data' => $item]);
+        return response()->json(['success' => true, 'data' => $this->withoutInternalNotes($request, $item)]);
     }
 
     public function requestRevision(Request $request, $id)
@@ -287,6 +294,25 @@ class EcommerceQuotationController extends Controller
         $item->delete();
 
         return response()->json(['success' => true, 'message' => 'Deleted successfully']);
+    }
+
+    private function isAdminRequest(Request $request): bool
+    {
+        $user = $request->user();
+
+        return $user && method_exists($user, 'isSuperAdmin') && $user->isSuperAdmin();
+    }
+
+    /** The admin's internal notes are saved with the quote but must never reach the customer. */
+    private function withoutInternalNotes(Request $request, EcommerceQuotation $item): EcommerceQuotation
+    {
+        $meta = $item->metadata;
+        if (! $this->isAdminRequest($request) && is_array($meta)) {
+            unset($meta['internal_notes'], $meta['builder_data']['internalNotes']);
+            $item->metadata = $meta;
+        }
+
+        return $item;
     }
 
     private function visibleQuery(Request $request): Builder

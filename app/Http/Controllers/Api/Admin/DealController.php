@@ -379,6 +379,8 @@ class DealController extends Controller
             'stackable_with_deals' => (bool) ($m['stackable_with_deals'] ?? false),
 
             'banner_image' => $m['image_url'] ?? null,
+            'card_color' => $m['card_color'] ?? null,
+            'card_bg_color' => $m['card_bg_color'] ?? null,
             'auto_expire' => (bool) ($m['auto_expire'] ?? true),
 
             'full_description' => $m['full_description'] ?? '',
@@ -533,6 +535,8 @@ class DealController extends Controller
             'stackable_with_deals' => 'boolean',
 
             'banner_image' => 'nullable|string|max:2000',
+            'card_color' => ['nullable', 'string', 'regex:/^#[0-9A-Fa-f]{6}$/'],
+            'card_bg_color' => ['nullable', 'string', 'regex:/^#[0-9A-Fa-f]{6}$/'],
             'status' => 'required|in:draft,active,paused',
             'auto_expire' => 'boolean',
 
@@ -690,6 +694,8 @@ class DealController extends Controller
             'stackable_with_deals' => (bool) ($data['stackable_with_deals'] ?? false),
 
             'image_url' => $data['banner_image'] ?? null,
+            'card_color' => !empty($data['card_color']) ? strtoupper($data['card_color']) : null,
+            'card_bg_color' => !empty($data['card_bg_color']) ? strtoupper($data['card_bg_color']) : null,
             'deal_status' => $data['status'],
             'auto_expire' => (bool) ($data['auto_expire'] ?? true),
 

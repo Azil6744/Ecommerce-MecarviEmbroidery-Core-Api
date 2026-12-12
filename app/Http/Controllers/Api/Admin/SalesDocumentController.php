@@ -4,13 +4,20 @@ namespace App\Http\Controllers\Api\Admin;
 
 use App\Http\Controllers\Controller;
 use App\Models\EcommerceOrder;
+use App\Models\EcommerceOrderItem;
+use App\Models\EcommerceOrderProof;
 use App\Models\Product;
 use App\Models\SalesDocument;
 use App\Models\User;
+use App\Services\AdminCustomerDirectoryService;
+use App\Services\AdminFormOptions;
+use App\Services\CreditMemoEligibilityService;
+use App\Support\CentralAccountNumber;
 use App\Support\OrderStatus;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 
 /**
@@ -20,18 +27,10 @@ use Illuminate\Validation\ValidationException;
  */
 class SalesDocumentController extends Controller
 {
-    public const TAX_TYPES = [
-        ['value' => 'none', 'label' => 'No Tax (0%)', 'short' => 'No Tax', 'rate' => 0],
-        ['value' => 'vat12', 'label' => 'VAT (12%)', 'short' => 'VAT 12%', 'rate' => 12],
-        ['value' => 'sales8', 'label' => 'Sales Tax (8%)', 'short' => 'Sales Tax 8%', 'rate' => 8],
-        ['value' => 'gst5', 'label' => 'GST (5%)', 'short' => 'GST 5%', 'rate' => 5],
-    ];
+    /** Tax types already on the document being edited; they stay valid after their rate was changed or removed. */
+    private array $docTaxes = [];
 
-    public const PAYMENT_TERMS = ['Due on Receipt', 'Net 7', 'Net 15', 'Net 30', 'Net 45', 'Net 60'];
-
-    public const FULFILLMENT_METHODS = ['Shipping', 'Local Pickup', 'Local Delivery', 'Digital Delivery'];
-
-    public const CREDIT_REASONS = ['Product Return', 'Damaged Item', 'Wrong Item Sent', 'Pricing Adjustment', 'Service Issue', 'Goodwill Credit', 'Other'];
+    private ?array $taxTypes = null;
 
     public const MAX_KB = 10240;
 
@@ -71,8 +70,16 @@ class SalesDocumentController extends Controller
         $doc = SalesDocument::query()->findOrFail((int) $id);
         $data = $doc->toArray();
         $data['attachments'] = collect($doc->attachments ?? [])->map(fn ($a) => $a + ['url' => Storage::disk('public')->url($a['path'])])->values()->all();
-        $data['tax_types'] = self::TAX_TYPES;
-        $data['payment_methods'] = self::PAYMENT_METHODS;
+        if (empty($data['customer']['type'])) {
+            // Saved before the builder asked "Customer or Business".
+            $linked = $doc->user_id ? User::query()->find($doc->user_id) : null;
+            $business = trim((string) ($data['customer']['business_name'] ?? ''));
+            $data['customer']['type'] = $linked
+                ? $this->accountType($linked)
+                : ($business !== '' && $business !== trim((string) ($data['customer']['customer_name'] ?? '')) ? 'business' : 'customer');
+        }
+        $data['tax_types'] = $this->uniqueTaxes([...$this->documentTaxes($doc), ...AdminFormOptions::taxTypes(), ...AdminFormOptions::LEGACY_TAXES]);
+        $data['payment_methods'] = AdminFormOptions::names('payment_methods');
         if ($doc->type === 'credit_memo' && $doc->order) {
             // Live order status; the stored one is what it was when the memo was issued.
             $data['details']['order_status'] = OrderStatus::label($doc->order->status);
@@ -80,8 +87,6 @@ class SalesDocumentController extends Controller
 
         return response()->json(['success' => true, 'data' => $data]);
     }
-
-    public const PAYMENT_METHODS = ['Cash', 'Check', 'Bank Transfer', 'Credit Card', 'Debit Card', 'PayPal', 'Other'];
 
     /** Invoice Details "Mark as Paid" / "Mark as Unpaid". Only invoices have a payment status. */
     public function updatePaymentStatus(Request $request, $id)
@@ -94,7 +99,7 @@ class SalesDocumentController extends Controller
         $data = $request->validate([
             'status' => 'required|in:paid,unpaid',
             'paid_date' => 'required_if:status,paid|nullable|date|before_or_equal:today',
-            'payment_method' => 'required_if:status,paid|nullable|in:' . implode(',', self::PAYMENT_METHODS),
+            'payment_method' => ['required_if:status,paid', 'nullable', Rule::in(AdminFormOptions::names('payment_methods'))],
             'payment_reference' => 'nullable|string|max:120',
         ], [
             'paid_date.required_if' => 'Enter the date the payment was received.',
@@ -145,11 +150,12 @@ class SalesDocumentController extends Controller
             'success' => true,
             'data' => [
                 'next_number' => $this->nextNumber($type),
-                'tax_types' => self::TAX_TYPES,
-                'payment_terms' => self::PAYMENT_TERMS,
-                'fulfillment_methods' => self::FULFILLMENT_METHODS,
-                'credit_reasons' => self::CREDIT_REASONS,
-                'payment_methods' => self::PAYMENT_METHODS,
+                'tax_types' => AdminFormOptions::taxTypes(),
+                'payment_terms' => AdminFormOptions::names('payment_terms'),
+                'fulfillment_methods' => AdminFormOptions::names('fulfillment_methods'),
+                'credit_reasons' => AdminFormOptions::names('credit_reasons'),
+                'payment_methods' => AdminFormOptions::names('payment_methods'),
+                'templates' => AdminFormOptions::templates($type),
                 'sales_reps' => $reps,
                 'max_file_kb' => self::MAX_KB,
                 'file_types' => self::FILE_EXT,
@@ -157,14 +163,28 @@ class SalesDocumentController extends Controller
         ]);
     }
 
+    /** Payment terms (Variables) and taxes (Tax Configuration) for the other admin forms. */
+    public function formOptions()
+    {
+        return response()->json(['success' => true, 'data' => [
+            'payment_terms' => AdminFormOptions::names('payment_terms'),
+            'tax_types' => AdminFormOptions::taxTypes(),
+        ]]);
+    }
+
+    /** `type=customer|business` limits the search to that kind of account (same split as the Customer / Business Management pages). */
     public function customers(Request $request)
     {
+        $type = $request->query('type');
         $search = trim((string) $request->query('search', ''));
         $like = DB::getDriverName() === 'pgsql' ? 'ILIKE' : 'LIKE';
         $term = '%' . str_replace(['%', '_'], ['\%', '\_'], $search) . '%';
 
-        $users = User::query()
-            ->whereIn('role', ['customer', 'business'])
+        $base = in_array($type, ['customer', 'business'], true)
+            ? app(AdminCustomerDirectoryService::class)->audienceQuery($type)
+            : User::query()->whereIn('role', ['customer', 'business']);
+
+        $users = $base
             ->when($search !== '', fn ($q) => $q->where(fn ($w) => $w
                 ->where('name', $like, $term)
                 ->orWhere('email', $like, $term)
@@ -207,6 +227,7 @@ class SalesDocumentController extends Controller
     public function customerOrders($userId)
     {
         $orders = EcommerceOrder::query()
+            ->with('items.product')
             ->where('user_id', (int) $userId)
             ->orderByDesc('created_at')
             ->limit(100)
@@ -219,6 +240,8 @@ class SalesDocumentController extends Controller
                 'order_number' => $o->order_number,
                 'order_date' => optional($o->order_date ?: $o->created_at)->toDateString(),
                 'status' => OrderStatus::label($o->status),
+                'products' => $o->items->pluck('product_name')->filter()->values(),
+                'image' => $o->items->map(fn ($i) => self::itemImage($i))->filter()->first(),
             ]),
         ]);
     }
@@ -248,7 +271,7 @@ class SalesDocumentController extends Controller
             throw ValidationException::withMessages(['type' => 'Unknown document type.']);
         }
 
-        $built = $type === 'credit_memo' ? $this->buildCreditMemo($p) : $this->buildInvoiceOrEstimate($type, $p);
+        $built = $type === 'credit_memo' ? [] : $this->buildInvoiceOrEstimate($type, $p);
 
         $attachments = [];
         foreach ((array) $request->file('files', []) as $file) {
@@ -259,9 +282,12 @@ class SalesDocumentController extends Controller
             ];
         }
 
-        $built['details'] = SalesDocument::withActivity($built['details'] ?? [], 'created', ['invoice' => 'Invoice', 'estimate' => 'Estimate', 'credit_memo' => 'Credit memo'][$type] . ' created', null, $request->user());
+        $doc = DB::transaction(function () use ($type, $p, $built, $attachments, $request) {
+            if ($type === 'credit_memo') {
+                $built = $this->buildCreditMemo($p); // locks the order, so two memos cannot use the same eligible credit
+            }
+            $built['details'] = SalesDocument::withActivity($built['details'] ?? [], 'created', ['invoice' => 'Invoice', 'estimate' => 'Estimate', 'credit_memo' => 'Credit memo'][$type] . ' created', null, $request->user());
 
-        $doc = DB::transaction(function () use ($type, $built, $attachments, $request) {
             return SalesDocument::create($built + [
                 'type' => $type,
                 'number' => $this->nextNumber($type, true),
@@ -308,7 +334,8 @@ class SalesDocumentController extends Controller
         if (! is_array($p)) {
             throw ValidationException::withMessages(['payload' => 'The form data could not be read.']);
         }
-        $built = $this->buildInvoiceOrEstimate($doc->type, $p);
+        $this->docTaxes = [...$this->documentTaxes($doc), ...AdminFormOptions::LEGACY_TAXES];
+        $built = $this->buildInvoiceOrEstimate($doc->type, $p, $doc->details ?? []);
         $noun = $doc->type === 'invoice' ? 'Invoice' : 'Estimate';
         unset($built['status']);
 
@@ -329,21 +356,29 @@ class SalesDocumentController extends Controller
 
     /* ------------------------------------------------------------------ builders */
 
-    private function buildInvoiceOrEstimate(string $type, array $p): array
+    private function buildInvoiceOrEstimate(string $type, array $p, array $saved = []): array
     {
         $errors = [];
         $c = (array) ($p['customer'] ?? []);
         $d = (array) ($p['details'] ?? []);
 
+        if (! in_array($c['type'] ?? null, ['customer', 'business'], true)) {
+            $errors['customer.type'] = 'Select Customer or Business.';
+        }
+
         // A customer linked from the dropdown already has an account: only the name and email must be on the
-        // invoice. Business name falls back to the customer's name. Manually entered customers need everything.
+        // invoice. Business name falls back to the customer's name. Manually entered accounts need
+        // everything, except that a Customer (not a Business) may have no business name.
         $linked = ! empty($c['user_id']) && User::query()->whereKey((int) $c['user_id'])->exists();
-        if ($linked && trim((string) ($c['business_name'] ?? '')) === '') {
+        if (($linked || ($c['type'] ?? null) === 'customer') && trim((string) ($c['business_name'] ?? '')) === '') {
             $c['business_name'] = trim((string) ($c['customer_name'] ?? ''));
         }
         $requiredCustomer = $linked
             ? ['customer_name' => 'Customer name', 'email' => 'Email']
             : ['business_name' => 'Business name', 'customer_name' => 'Customer name', 'address' => 'Address', 'email' => 'Email', 'phone' => 'Phone'];
+        if (($c['type'] ?? null) === 'customer') {
+            unset($requiredCustomer['business_name']);
+        }
         foreach ($requiredCustomer as $k => $label) {
             if (trim((string) ($c[$k] ?? '')) === '') {
                 $errors["customer.$k"] = "$label is required.";
@@ -366,10 +401,10 @@ class SalesDocumentController extends Controller
         if (empty($errors["details.$start"]) && empty($errors["details.$end"]) && strtotime($d[$end]) < strtotime($d[$start])) {
             $errors["details.$end"] = 'Must be on or after the ' . ($type === 'invoice' ? 'invoice' : 'estimate') . ' date.';
         }
-        if (! in_array($d['payment_terms'] ?? '', self::PAYMENT_TERMS, true)) {
+        if (! in_array($d['payment_terms'] ?? '', AdminFormOptions::names('payment_terms', $saved['payment_terms'] ?? null), true)) {
             $errors['details.payment_terms'] = 'Choose the payment terms.';
         }
-        if ($type === 'invoice' && ! in_array($d['fulfillment_method'] ?? '', self::FULFILLMENT_METHODS, true)) {
+        if ($type === 'invoice' && ! in_array($d['fulfillment_method'] ?? '', AdminFormOptions::names('fulfillment_methods', $saved['fulfillment_method'] ?? null), true)) {
             $errors['details.fulfillment_method'] = 'Choose the fulfillment method.';
         }
 
@@ -408,10 +443,10 @@ class SalesDocumentController extends Controller
         return [
             'status' => $type === 'invoice' ? 'unpaid' : 'pending',
             'user_id' => ! empty($c['user_id']) ? (int) $c['user_id'] : null,
-            'customer' => array_intersect_key($c, array_flip(['user_id', 'business_name', 'customer_name', 'account_number', 'address', 'email', 'phone', 'fax'])),
+            'customer' => array_intersect_key($c, array_flip(['user_id', 'type', 'business_name', 'customer_name', 'account_number', 'address', 'email', 'phone', 'fax'])),
             'details' => $details,
             'items' => $items,
-            'charges' => ['shipping' => $shipping, 'extra_charges' => $extras, 'discount_type' => $discountType, 'discount_value' => $discountValue, 'tax_type' => $taxMode],
+            'charges' => ['shipping' => $shipping, 'extra_charges' => $extras, 'discount_type' => $discountType, 'discount_value' => $discountValue, 'tax_type' => $taxMode] + ($taxMode === 'items' ? [] : $this->taxSnapshot($taxMode)),
             'totals' => $totals,
             'message' => mb_substr((string) ($p['message'] ?? ''), 0, 5000),
             'terms' => $this->cleanHtml(mb_substr((string) ($p['terms'] ?? ''), 0, 20000)),
@@ -429,14 +464,19 @@ class SalesDocumentController extends Controller
         if (! $user) {
             $errors['customer.user_id'] = 'Select a customer.';
         }
-        $order = ! empty($d['order_id']) ? EcommerceOrder::find((int) $d['order_id']) : null;
+        $order = ! empty($d['order_id']) ? EcommerceOrder::query()->lockForUpdate()->find((int) $d['order_id']) : null;
         if (! $order) {
             $errors['details.order_id'] = 'Select the related order.';
         } elseif ($user && (int) $order->user_id !== (int) $user->id) {
             $errors['details.order_id'] = 'This order does not belong to the selected customer.';
         }
-        if (trim((string) ($d['invoice_number'] ?? '')) === '') {
-            $errors['details.invoice_number'] = 'Enter the invoice number.';
+        $credit = $order ? app(CreditMemoEligibilityService::class)->forOrder($order) : null;
+        $invoiceNumber = trim((string) ($d['invoice_number'] ?? ''));
+        $invoice = $credit ? collect($credit['invoices'])->firstWhere('number', $invoiceNumber) : null;
+        if ($invoiceNumber === '') {
+            $errors['details.invoice_number'] = 'Select the invoice.';
+        } elseif ($credit && ! $invoice) {
+            $errors['details.invoice_number'] = 'This invoice does not belong to the selected order or customer.';
         }
         foreach (['credit_date' => 'Credit date', 'expiration_date' => 'Credit expiration date'] as $k => $label) {
             if (empty($d[$k]) || strtotime((string) $d[$k]) === false) {
@@ -446,26 +486,35 @@ class SalesDocumentController extends Controller
         if (empty($errors['details.credit_date']) && empty($errors['details.expiration_date']) && strtotime($d['expiration_date']) < strtotime($d['credit_date'])) {
             $errors['details.expiration_date'] = 'Must be on or after the credit date.';
         }
-        if (! in_array($d['reason'] ?? '', self::CREDIT_REASONS, true)) {
+        if (! in_array($d['reason'] ?? '', AdminFormOptions::names('credit_reasons'), true)) {
             $errors['details.reason'] = 'Choose a credit reason.';
         }
         if (trim((string) ($d['description'] ?? '')) === '') {
             $errors['details.description'] = 'Describe why this credit is issued.';
         }
 
-        $items = $this->cleanItems((array) ($p['items'] ?? []), $errors);
+        $items = $credit ? $this->cleanCreditItems((array) ($p['items'] ?? []), $credit, $errors) : [];
 
         $s = (array) ($p['summary'] ?? []);
         $includeShipping = ! empty($s['include_shipping']);
         $includeOther = ! empty($s['include_other']);
-        $shipping = $includeShipping && $order ? round((float) $order->shipping_amount, 2) : 0.0;
+        $shipping = $includeShipping && $credit ? $credit['shipping'] : 0.0;
         $other = $includeOther ? max(0, round((float) ($s['other_amount'] ?? 0), 2)) : 0.0;
+        if ($credit && $other > $credit['other_charges']) {
+            $errors['summary.other_amount'] = 'Other charges left to credit on this order: $' . number_format($credit['other_charges'], 2) . '.';
+        }
 
+        // The customer paid the item prices less the order discount, so that is what can be credited.
         $itemSubtotal = round(array_sum(array_column($items, 'line_total')), 2);
-        $tax = round(array_sum(array_map(fn ($i) => $i['line_total'] * $this->taxRate($i['tax_type']) / 100, $items)), 2);
-        $eligible = round($itemSubtotal + $tax + $shipping + $other, 2);
+        $discountRate = $credit['discount_rate'] ?? 0;
+        $discount = round($itemSubtotal * $discountRate, 2);
+        $tax = round(array_sum(array_map(fn ($i) => $i['line_total'] * (1 - $discountRate) * ($i['tax_rate'] ?? 0) / 100, $items)), 2);
+        $limit = min($credit['remaining'] ?? 0, $invoice['remaining'] ?? 0);
+        $eligible = round(min($itemSubtotal - $discount + $tax + $shipping + $other, $limit), 2);
         $amount = round((float) ($d['credit_amount'] ?? 0), 2);
-        if ($amount <= 0) {
+        if ($credit && $invoice && $limit <= 0) {
+            $errors['details.credit_amount'] = 'Nothing is left to credit on this invoice.';
+        } elseif ($amount <= 0) {
             $errors['details.credit_amount'] = 'Credit amount must be above 0.';
         } elseif ($amount > $eligible) {
             $errors['details.credit_amount'] = 'Credit amount cannot be more than the total eligible credit ($' . number_format($eligible, 2) . ').';
@@ -484,7 +533,8 @@ class SalesDocumentController extends Controller
                 'order_number' => $order->order_number,
                 'order_date' => optional($order->order_date ?: $order->created_at)->toDateString(),
                 'order_status' => OrderStatus::label($order->status),
-                'invoice_number' => trim((string) $d['invoice_number']),
+                'invoice_number' => $invoice['number'],
+                'invoice_total' => $invoice['total'],
                 'credit_date' => $d['credit_date'],
                 'expiration_date' => $d['expiration_date'],
                 'reason' => $d['reason'],
@@ -492,7 +542,7 @@ class SalesDocumentController extends Controller
             ],
             'items' => $items,
             'charges' => ['include_shipping' => $includeShipping, 'shipping' => $shipping, 'include_other' => $includeOther, 'other' => $other],
-            'totals' => ['item_subtotal' => $itemSubtotal, 'tax' => $tax, 'eligible' => $eligible, 'total' => $amount],
+            'totals' => ['item_subtotal' => $itemSubtotal, 'discount' => $discount, 'tax' => $tax, 'eligible' => $eligible, 'total' => $amount],
             'total' => $amount,
         ];
     }
@@ -527,10 +577,66 @@ class SalesDocumentController extends Controller
                 'qty' => $qty,
                 'unit_price' => $price,
                 'tax_type' => $tax,
+            ] + $this->taxSnapshot($tax) + [
                 'line_total' => round($qty * $price, 2),
             ];
         }
         if (! $items) {
+            $errors['items'] = 'Add at least one item.';
+        }
+
+        return $items;
+    }
+
+    /** Credited items must be products of the order: name, product and image come from it, quantity and price cannot go above it. */
+    private function cleanCreditItems(array $rows, array $credit, array &$errors): array
+    {
+        $orderItems = collect($credit['items'])->keyBy('id');
+        $taxes = collect($credit['tax_types'])->keyBy('value');
+        $seen = [];
+        $items = [];
+        foreach (array_values($rows) as $i => $row) {
+            $source = $orderItems->get((int) ($row['order_item_id'] ?? 0));
+            if (! $source) {
+                $errors["items.$i.name"] = 'Choose a product from the order.';
+                continue;
+            }
+            $qty = (float) ($row['qty'] ?? 0);
+            $price = round((float) ($row['unit_price'] ?? 0), 2);
+            $line = round($qty * $price, 2);
+            if (isset($seen[$source['id']])) {
+                $errors["items.$i.name"] = 'This product is already in the list.';
+            } elseif ($source['remaining_amount'] <= 0) {
+                $errors["items.$i.name"] = 'This product has nothing left to credit.';
+            } elseif ($qty <= 0 || floor($qty) !== $qty) {
+                $errors["items.$i.qty"] = 'Quantity must be a whole number above 0.';
+            } elseif ($qty > $source['remaining_qty']) {
+                $errors["items.$i.qty"] = "Only {$source['remaining_qty']} can be credited.";
+            } elseif ($price <= 0) {
+                $errors["items.$i.unit_price"] = 'Unit price must be above 0.';
+            } elseif ($price > $source['unit_price']) {
+                $errors["items.$i.unit_price"] = 'Unit price cannot be more than the order price ($' . number_format($source['unit_price'], 2) . ').';
+            } elseif ($line > $source['remaining_amount']) {
+                $errors["items.$i.unit_price"] = 'Only $' . number_format($source['remaining_amount'], 2) . ' is left to credit on this product.';
+            }
+            $seen[$source['id']] = true;
+            $tax = $taxes->get((string) ($row['tax_type'] ?? ''));
+            if (! $tax) {
+                $errors["items.$i.tax_type"] = 'Choose a tax type.';
+            }
+            $items[] = [
+                'order_item_id' => $source['id'],
+                'product_id' => $source['product_id'],
+                'name' => mb_substr($source['name'], 0, 200),
+                'description' => mb_substr((string) ($row['description'] ?? ''), 0, 2000),
+                'image' => $source['image'],
+                'qty' => $qty,
+                'unit_price' => $price,
+                'tax_type' => $tax['value'] ?? null,
+                'line_total' => $line,
+            ] + ($tax ? ['tax_label' => $tax['label'], 'tax_short' => $tax['short'], 'tax_rate' => (float) $tax['rate']] : []);
+        }
+        if (! $rows) {
             $errors['items'] = 'Add at least one item.';
         }
 
@@ -573,13 +679,38 @@ class SalesDocumentController extends Controller
     /** Rate in percent; with $exists returns whether the tax type is known (true even for 0%). */
     private function taxRate(string $type, bool $exists = false)
     {
-        foreach (self::TAX_TYPES as $t) {
-            if ($t['value'] === $type) {
-                return $exists ? true : (float) $t['rate'];
-            }
-        }
+        $tax = $this->findTax($type);
 
-        return $exists ? false : 0.0;
+        return $exists ? $tax !== null : (float) ($tax['rate'] ?? 0);
+    }
+
+    private function findTax(string $type): ?array
+    {
+        $this->taxTypes ??= AdminFormOptions::taxTypes();
+
+        return collect([...$this->taxTypes, ...$this->docTaxes])->firstWhere('value', $type);
+    }
+
+    /** Name and rate are saved with the document, so later changes in Tax Configuration don't rewrite it. */
+    private function taxSnapshot(string $type): array
+    {
+        $tax = $this->findTax($type);
+
+        return $tax ? ['tax_label' => $tax['label'], 'tax_short' => $tax['short'], 'tax_rate' => (float) $tax['rate']] : [];
+    }
+
+    /** Tax types as they were saved on a document. */
+    private function documentTaxes(SalesDocument $doc): array
+    {
+        return $this->uniqueTaxes(collect([...($doc->items ?? []), $doc->charges ?? []])
+            ->filter(fn ($r) => ! empty($r['tax_type']) && isset($r['tax_label']))
+            ->map(fn ($r) => ['value' => $r['tax_type'], 'label' => $r['tax_label'], 'short' => $r['tax_short'] ?? $r['tax_label'], 'rate' => (float) ($r['tax_rate'] ?? 0)])
+            ->values()->all());
+    }
+
+    private function uniqueTaxes(array $taxes): array
+    {
+        return collect($taxes)->unique('value')->values()->all();
     }
 
     public function nextNumber(string $type, bool $lock = false): string
@@ -616,18 +747,78 @@ class SalesDocumentController extends Controller
             ]))) : '';
         }
 
+        $isBusiness = $this->accountType($u) === 'business';
+
         return [
             'user_id' => $u->id,
-            'type' => $u->role === 'business' ? 'business' : 'customer',
+            'type' => $isBusiness ? 'business' : 'personal',
             'business_name' => (string) ($u->business_name ?? ''),
             'customer_name' => (string) $u->name,
-            'account_number' => (string) ($u->customer_account_number ?? ''),
+            'account_number' => (string) (CentralAccountNumber::resolve(null, $u, $isBusiness) ?? ''),
             'address' => is_string($address) ? $address : '',
             'email' => (string) $u->email,
-            'phone' => (string) ($u->phone ?? ''),
-            'fax' => (string) ($u->fax_number ?? ''),
+            'phone' => $this->contactNumber($u, 'phone'),
+            'fax' => $this->contactNumber($u, 'fax'),
             'payment_terms' => (string) ($u->payment_terms ?? ''),
         ];
+    }
+
+    private function accountType(User $u): string
+    {
+        return in_array($u->role, AdminCustomerDirectoryService::BUSINESS_ROLES, true)
+            || trim((string) $u->business_name) !== ''
+            || $u->hasRole(AdminCustomerDirectoryService::BUSINESS_ROLES) ? 'business' : 'customer';
+    }
+
+    /**
+     * Phone / fax of an account. Many accounts have none on the users row, so fall back to the other places
+     * the customer gave it: central login account, address book, earlier invoices/estimates, orders, quotes.
+     */
+    private function contactNumber(User $u, string $kind): string
+    {
+        $sources = $kind === 'fax'
+            ? [fn () => $u->fax_number, fn () => $this->lastDocumentValue($u, 'fax')]
+            : [
+                fn () => $u->phone,
+                fn () => $this->centralPhone((string) $u->email),
+                fn () => $u->addresses()->whereNotNull('phone')->where('phone', '!=', '')->orderByDesc('is_default')->latest('id')->value('phone'),
+                fn () => $this->lastDocumentValue($u, 'phone'),
+                fn () => $u->orders()->whereNotNull('customer_phone')->where('customer_phone', '!=', '')->latest('id')->value('customer_phone'),
+                fn () => $u->quotations()->whereNotNull('customer_phone')->where('customer_phone', '!=', '')->latest('id')->value('customer_phone'),
+            ];
+        foreach ($sources as $source) {
+            $value = trim((string) $source());
+            if (preg_match('/\d/', $value)) { // skips blanks and placeholders such as "N/A"
+                return $value;
+            }
+        }
+
+        return '';
+    }
+
+    private function lastDocumentValue(User $u, string $key): string
+    {
+        return (string) SalesDocument::query()->where('user_id', $u->id)->latest('id')->limit(20)->get(['id', 'customer'])
+            ->map(fn (SalesDocument $d) => trim((string) ($d->customer[$key] ?? '')))
+            ->first(fn ($v) => $v !== '');
+    }
+
+    private bool $centralDown = false;
+
+    private function centralPhone(string $email): string
+    {
+        if ($this->centralDown || $email === '') {
+            return '';
+        }
+        try {
+            return (string) DB::connection('central_auth')->table('users')
+                ->whereRaw('LOWER(email) = ?', [strtolower(trim($email))])
+                ->value('phone');
+        } catch (\Throwable) {
+            $this->centralDown = true; // one failed try per request is enough
+
+            return '';
+        }
     }
 
     private function orderPayload(EcommerceOrder $order): array
@@ -637,15 +828,21 @@ class SalesDocumentController extends Controller
             'order_number' => $order->order_number,
             'order_date' => optional($order->order_date ?: $order->created_at)->toDateString(),
             'status' => OrderStatus::label($order->status),
-            'shipping_amount' => (float) $order->shipping_amount,
-            'items' => $order->items->map(fn ($i) => [
-                'product_id' => $i->product_id,
-                'name' => $i->product_name,
-                'description' => trim(strip_tags((string) ($i->product?->short_description ?? ''))),
-                'image' => $i->product?->image_url,
-                'qty' => (int) $i->quantity,
-                'unit_price' => (float) $i->unit_price,
-            ])->values(),
+            'credit' => app(CreditMemoEligibilityService::class)->forOrder($order),
         ];
+    }
+
+    /** Product picture of an order line: the one saved with the order, else the product's first image. */
+    public static function itemImage(EcommerceOrderItem $item): ?string
+    {
+        $opts = is_array($item->product_options) ? $item->product_options : [];
+        foreach ([$opts['image_url'] ?? null, $opts['product_image'] ?? null, $opts['image'] ?? null, ...array_values((array) ($item->product?->images ?? []))] as $image) {
+            $image = is_array($image) ? ($image['url'] ?? $image['path'] ?? null) : $image;
+            if (is_string($image) && trim($image) !== '') {
+                return EcommerceOrderProof::normalizeStorageUrl($image);
+            }
+        }
+
+        return null;
     }
 }

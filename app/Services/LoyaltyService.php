@@ -2397,7 +2397,7 @@ class LoyaltyService
         return '/images/loyalty/product_polo.png';
     }
 
-    /** Three-stage tier journey (current / next / goal) for the user panel. */
+    /** Tier journey for the user panel: every active tier with its state (completed / current / next / goal). */
     protected static function tierJourney(int $lifetime, bool $business): array
     {
         $s = self::getSettings();
@@ -2411,10 +2411,8 @@ class LoyaltyService
                 $curIdx = $i;
             }
         }
-        $count = count($tiers);
-        $start = $curIdx >= 2 ? max(0, min($curIdx - 1, $count - 3)) : 0;
         $nodes = [];
-        foreach (array_slice($tiers, $start, 3, true) as $i => $t) {
+        foreach ($tiers as $i => $t) {
             $nodes[] = [
                 'id' => $t['id'],
                 'name' => $t['name'],

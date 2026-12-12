@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\User;
+use App\Support\CentralAccountNumber;
 use Carbon\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -213,6 +214,7 @@ class AdminCustomerDirectoryService
 
         $now = now();
         $warnUntil = $now->copy()->addDays(self::CARD_EXPIRY_WARNING_DAYS);
+        CentralAccountNumber::mapByEmails($users->pluck('email'));
 
         return $users->map(function (User $user) use (
             $audience, $spent, $addresses, $walletAccounts, $giftCards, $vouchers, $cards, $logins,
@@ -368,17 +370,7 @@ class AdminCustomerDirectoryService
 
     public function accountNumber(User $user, bool $isBusiness = false): string
     {
-        if ($user->customer_account_number) {
-            if ($isBusiness && str_starts_with($user->customer_account_number, 'ME') && !str_starts_with($user->customer_account_number, 'MEB')) {
-                return 'MEB' . substr($user->customer_account_number, 2);
-            }
-
-            return $user->customer_account_number;
-        }
-        $year = $user->created_at ? $user->created_at->format('Y') : now()->format('Y');
-        $prefix = $isBusiness ? 'MEB' : 'ME';
-
-        return $prefix . $year . str_pad((string) $user->id, 6, '0', STR_PAD_LEFT);
+        return (string) CentralAccountNumber::resolve(null, $user, $isBusiness);
     }
 
     private function formatAddress($address, User $user): array

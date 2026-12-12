@@ -9,6 +9,7 @@ use App\Models\EcommercePaymentMethod;
 use App\Models\EmailNotificationSetting;
 use App\Models\SiteSetting;
 use App\Models\User;
+use App\Support\CentralAccountNumber;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
@@ -262,13 +263,14 @@ class AdminMembershipTransactionController extends Controller
         $users = empty($emails)
             ? collect()
             : User::whereIn(DB::raw('LOWER(email)'), $emails)->get()->keyBy(fn ($u) => strtolower($u->email));
+        $centralAccounts = CentralAccountNumber::mapByEmails($emails);
 
         $userIds = $users->pluck('id')->all();
         $orderCounts = empty($userIds) ? collect() : EcommerceOrder::whereIn('user_id', $userIds)->selectRaw('user_id, COUNT(*) as c')->groupBy('user_id')->pluck('c', 'user_id');
         $cards = empty($userIds) ? collect() : EcommercePaymentMethod::whereIn('user_id', $userIds)->orderByDesc('is_default')->orderByDesc('updated_at')->get()->groupBy('user_id')->map->first();
         $addresses = (empty($userIds) || ! Schema::hasTable('ecommerce_addresses')) ? collect() : DB::table('ecommerce_addresses')->whereIn('user_id', $userIds)->orderByDesc('is_default')->orderByDesc('updated_at')->get()->groupBy('user_id')->map->first();
 
-        return collect($rows)->map(function (array $t) use ($users, $orderCounts, $cards, $addresses) {
+        return collect($rows)->map(function (array $t) use ($users, $centralAccounts, $orderCounts, $cards, $addresses) {
             $centralUser = is_array($t['user'] ?? null) ? $t['user'] : [];
             $membership = is_array($t['membership'] ?? null) ? $t['membership'] : [];
             $details = is_array($t['details'] ?? null) ? $t['details'] : (is_string($t['details'] ?? null) ? (json_decode($t['details'], true) ?: []) : []);
@@ -338,7 +340,11 @@ class AdminMembershipTransactionController extends Controller
                     'business_name' => $local?->business_name ?: ($isBusiness ? ($membership['business_name'] ?? null) : null),
                     'business_type' => $local?->business_type,
                     'tax_id' => $local?->tax_id,
-                    'account_number' => $centralUser['account_number'] ?? $local?->customer_account_number,
+                    'account_number' => CentralAccountNumber::resolve(
+                        $centralUser['account_number'] ?? ($centralAccounts[strtolower((string) ($centralUser['email'] ?? $local?->email ?? ''))] ?? null),
+                        $local,
+                        $isBusiness
+                    ),
                     'member_since' => $centralUser['created_at'] ?? $local?->created_at?->toIso8601String(),
                     'total_orders' => $local ? (int) ($orderCounts[$local->id] ?? 0) : null,
                     'loyalty_points' => $loyalty,

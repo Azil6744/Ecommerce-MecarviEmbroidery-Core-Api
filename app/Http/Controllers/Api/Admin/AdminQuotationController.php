@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\Admin;
 use App\Http\Controllers\Controller;
 use App\Models\EcommerceQuotation;
 use Illuminate\Http\Request;
+use Illuminate\Support\Str;
 
 class AdminQuotationController extends Controller
 {
@@ -109,6 +110,44 @@ class AdminQuotationController extends Controller
         }
 
         return response()->json($loaded);
+    }
+
+    /**
+     * Store one file attached in the Quote Builder. The builder saves the returned
+     * details with the quote when it is sent.
+     */
+    public function uploadAttachment(Request $request, EcommerceQuotation $quotation)
+    {
+        // Checked by extension because embroidery files (dst, emb, pes...) have no known mime type.
+        // Web pages and SVG are left out: they can carry scripts and would run on the site itself.
+        $request->validate([
+            'file' => 'required|file|max:20480|extensions:jpg,jpeg,png,webp,gif,pdf,ai,eps,psd,tif,tiff,doc,docx,xls,xlsx,csv,txt,zip,dst,emb,pes,exp,jef,vp3,hus,xxx',
+        ], [
+            'file.max' => 'The file is too large. The limit is 20 MB.',
+            'file.uploaded' => 'The file could not be uploaded. The limit is 20 MB.',
+            'file.extensions' => 'This file type cannot be attached. Use an image, PDF, Office, zip, design or embroidery file.',
+        ]);
+
+        $file = $request->file('file');
+        $path = $file->storeAs(
+            'quote-attachments/' . $quotation->id,
+            Str::uuid() . '.' . strtolower($file->getClientOriginalExtension()),
+            'public'
+        );
+        if (! $path) {
+            return response()->json(['success' => false, 'message' => 'The file could not be saved. Please try again.'], 500);
+        }
+
+        return response()->json([
+            'success' => true,
+            'data' => [
+                'id' => 'att-' . Str::random(12),
+                'name' => $file->getClientOriginalName(),
+                // Relative on purpose: the admin site and both panels serve /storage themselves.
+                'url' => '/storage/' . $path,
+                'uploadedAt' => now()->format('M j, Y'),
+            ],
+        ], 201);
     }
 
     /**

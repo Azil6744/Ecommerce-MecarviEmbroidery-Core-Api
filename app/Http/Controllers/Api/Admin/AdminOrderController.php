@@ -9,6 +9,7 @@ use App\Services\EmailNotificationService;
 use App\Services\OrderStatusChangeService;
 use App\Services\OrderStatusService;
 use App\Services\ReplacementOrderService;
+use App\Support\CentralAccountNumber;
 use App\Support\OrderStatus;
 use Illuminate\Http\Request;
 
@@ -508,10 +509,14 @@ class AdminOrderController extends Controller
             ?? ($firstTxn && is_array($firstTxn->meta) ? ($firstTxn->meta['transaction_id'] ?? null) : null)
             ?? ($firstTxn ? 'TXN-' . str_pad((string) $firstTxn->id, 9, '0', STR_PAD_LEFT) : null);
 
-        $accountNumber = $order->user?->account_number
-            ?? ($order->user_id ? 'CUS-' . str_pad((string) $order->user_id, 5, '0', STR_PAD_LEFT) : 'GUEST');
         $accountType = $order->user?->account_type
             ?? ($order->user?->role ? ucwords(str_replace('_', ' ', (string) $order->user->role)) : 'Customer');
+        $isBusiness = stripos((string) $accountType, 'business') !== false || !empty($order->company_name);
+        $accountNumber = CentralAccountNumber::resolve(
+            $order->user?->account_number ?? CentralAccountNumber::forEmail($order->customer_email),
+            $order->user,
+            $isBusiness
+        ) ?? 'GUEST';
 
         return [
             'id' => $order->id,

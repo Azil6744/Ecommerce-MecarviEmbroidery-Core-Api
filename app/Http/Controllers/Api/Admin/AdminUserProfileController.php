@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\Admin;
 
 use App\Http\Controllers\Controller;
 use App\Models\User;
+use App\Support\CentralAccountNumber;
 use App\Models\EcommerceOrder;
 use App\Models\EcommerceOrderItem;
 use App\Models\EcommerceDispute;
@@ -125,16 +126,7 @@ class AdminUserProfileController extends Controller
             $isBusiness = strtolower((string) ($user->role ?? '')) === 'business'
                 || strtolower((string) $request->query('type', '')) === 'business'
                 || !empty($user->business_name);
-            $accountNumber = $user->customer_account_number;
-            if ($accountNumber) {
-                if ($isBusiness && str_starts_with($accountNumber, 'ME') && !str_starts_with($accountNumber, 'MEB')) {
-                    $accountNumber = 'MEB' . substr($accountNumber, 2);
-                }
-            } else {
-                $year = $user->created_at ? $user->created_at->format('Y') : now()->format('Y');
-                $prefix = $isBusiness ? 'MEB' : 'ME';
-                $accountNumber = $prefix . $year . str_pad((string) $user->id, 6, '0', STR_PAD_LEFT);
-            }
+            $accountNumber = (string) CentralAccountNumber::resolve(null, $user, $isBusiness);
 
             $lastLogin = null;
             try {

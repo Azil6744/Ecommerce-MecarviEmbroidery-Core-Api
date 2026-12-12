@@ -7,11 +7,13 @@ use App\Models\EcommerceReturn;
 use App\Models\User;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 
 /**
  * The Return Inspection popup: what it shows about a received return, and saving the full report
  * (per-product findings + checklist + evidence, then the overall result and recommendation).
+ * Conditions, locations, dispositions and actions are lists of Settings > Variables > Returns (AdminFormOptions).
  */
 class ReturnInspectionService
 {
@@ -29,10 +31,6 @@ class ReturnInspectionService
         'accessories_included' => 'All accessories and components included',
     ];
 
-    public const CONDITIONS = ['New / Unused', 'Like New', 'Good', 'Used', 'Damaged', 'Defective', 'Wrong Item', 'Missing Parts'];
-
-    public const LOCATIONS = ['Main Warehouse – Returns Dept', 'South Warehouse – Returns Dept', 'North Warehouse – Returns Dept', 'Production Facility – QC'];
-
     public const ISSUE_VERIFIED = [
         'confirmed' => 'Confirmed',
         'partially_confirmed' => 'Partially Confirmed',
@@ -47,11 +45,23 @@ class ReturnInspectionService
         'further_review' => 'Further Review Required',
     ];
 
-    public const DISPOSITIONS = ['Return to Inventory', 'Restock as Open Box', 'Send for Repair / Rework', 'Return to Vendor', 'Donate', 'Dispose / Scrap', 'Hold for Review'];
-
-    public const ACTIONS = ['Issue Full Refund', 'Issue Partial Refund', 'Send Replacement', 'Issue Store Credit', 'Decline Refund', 'Escalate for Review'];
-
     public const MAX_FILES = 10;
+
+    /** The popup's dropdown lists from Variables, read once per request (the returns list builds a payload per row). */
+    protected static function lists(): array
+    {
+        $cache = request()->attributes;
+        if (! $cache->has('return_inspection_lists')) {
+            $cache->set('return_inspection_lists', [
+                'conditions' => AdminFormOptions::names('return_conditions'),
+                'locations' => AdminFormOptions::names('return_inspection_locations'),
+                'dispositions' => AdminFormOptions::names('return_dispositions'),
+                'actions' => AdminFormOptions::names('return_recommended_actions'),
+            ]);
+        }
+
+        return $cache->get('return_inspection_lists');
+    }
 
     /** Everything the popup needs. Staff also get the option lists' inspector names. */
     public static function payload(EcommerceReturn $return, bool $forStaff, ?User $actor = null): array
@@ -112,6 +122,7 @@ class ReturnInspectionService
         }
         $customerImages = array_map(fn ($u) => self::absolute($u), $customerImages);
 
+        $lists = self::lists();
         $data = [
             'returnId' => (string) $return->id,
             'orderNumber' => $return->order_number ?: $order?->order_number,
@@ -128,12 +139,12 @@ class ReturnInspectionService
             'canInspect' => $forStaff && $return->received_at && empty($return->inspection_report) && ! ReturnRefundService::isClosed($return) && ! ReturnRefundService::isDirect($return),
             'options' => [
                 'checklist' => collect(self::CHECKLIST)->map(fn ($label, $key) => ['value' => $key, 'label' => $label])->values(),
-                'conditions' => self::CONDITIONS,
-                'locations' => self::LOCATIONS,
+                'conditions' => $lists['conditions'],
+                'locations' => $lists['locations'],
                 'issueVerified' => collect(self::ISSUE_VERIFIED)->map(fn ($label, $key) => ['value' => $key, 'label' => $label])->values(),
                 'results' => collect(self::RESULTS)->map(fn ($label, $key) => ['value' => $key, 'label' => $label])->values(),
-                'dispositions' => self::DISPOSITIONS,
-                'actions' => self::ACTIONS,
+                'dispositions' => $lists['dispositions'],
+                'actions' => $lists['actions'],
             ],
         ];
 
@@ -197,14 +208,15 @@ class ReturnInspectionService
             throw new ReturnRefundException('This return has no items to inspect.', 'no_items');
         }
 
+        $lists = self::lists();
         $v = Validator::make($report, [
             'issue_verified' => 'required|in:' . implode(',', array_keys(self::ISSUE_VERIFIED)),
             'inspected_by' => 'required|string|max:120',
             'inspection_date' => 'required|date_format:Y-m-d|before_or_equal:today',
             'inspection_time' => 'required|date_format:H:i',
             'result' => 'required|in:' . implode(',', array_keys(self::RESULTS)),
-            'disposition' => 'required|string|in:' . implode(',', self::DISPOSITIONS),
-            'recommended_action' => 'required|string|in:' . implode(',', self::ACTIONS),
+            'disposition' => ['required', 'string', Rule::in($lists['dispositions'])],
+            'recommended_action' => ['required', 'string', Rule::in($lists['actions'])],
             'details' => 'required|string|max:2000',
             'products' => 'required|array',
         ], [], [
@@ -233,8 +245,8 @@ class ReturnInspectionService
 
             Validator::make($p, [
                 'received_qty' => 'required|integer|min:0|max:' . $approved,
-                'condition' => 'required|string|in:' . implode(',', self::CONDITIONS),
-                'location' => 'required|string|in:' . implode(',', self::LOCATIONS),
+                'condition' => ['required', 'string', Rule::in($lists['conditions'])],
+                'location' => ['required', 'string', Rule::in($lists['locations'])],
                 'description' => 'required|string|max:2000',
                 'notes' => 'nullable|string|max:2000',
                 'checklist' => 'required|array',

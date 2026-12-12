@@ -869,7 +869,7 @@ class AdminReturnController extends Controller
                 'return_items' => $items,
                 'status' => 'inspection',
                 'return_status' => 'Inspection',
-                'return_status_detail' => "Merchandise inspected: {$resultLabel}. Recommended: {$report['recommended_action']}.",
+                'return_status_detail' => mb_substr("Merchandise inspected: {$resultLabel}. Recommended: {$report['recommended_action']}.", 0, 255),
                 'inspection_condition' => $resultLabel,
                 'inspection_notes' => $report['details'],
                 'inspection_evidence' => $evidence,

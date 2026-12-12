@@ -1163,6 +1163,7 @@ Route::prefix('v1')->group(function () {
         Route::put('/admin/orders/{id}/after-sales-status', [\App\Http\Controllers\Api\Admin\AdminOrderController::class, 'updateAfterSalesStatus']);
 
         // Sales & CRM builders (admin only): invoices, estimates, credit memos
+        Route::get('/admin/form-options', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'formOptions']);
         Route::get('/admin/sales-documents', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'index']);
         Route::get('/admin/sales-documents/options', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'options']);
         Route::get('/admin/sales-documents/customers', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'customers']);
@@ -1246,6 +1247,7 @@ Route::prefix('v1')->group(function () {
         Route::get('/admin/quotations/{quotation}', [AdminQuotationController::class, 'show']);
         Route::match(['patch', 'put'], '/admin/quotations/{quotation}/status', [AdminQuotationController::class, 'updateStatus']);
         Route::post('/admin/quotations/{quotation}/send-quote', [AdminQuotationController::class, 'sendQuote']);
+        Route::post('/admin/quotations/{quotation}/attachments', [AdminQuotationController::class, 'uploadAttachment']);
         Route::delete('/admin/quotations/{quotation}', [AdminQuotationController::class, 'destroy']);
         Route::post('ecommerce/quotations/{id}/request-revision', [\App\Http\Controllers\Api\Ecommerce\EcommerceQuotationController::class, 'requestRevision']);
         Route::apiResource('ecommerce/quotations', \App\Http\Controllers\Api\Ecommerce\EcommerceQuotationController::class)

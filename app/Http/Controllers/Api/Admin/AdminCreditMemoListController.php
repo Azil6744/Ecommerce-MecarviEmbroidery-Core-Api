@@ -257,7 +257,7 @@ class AdminCreditMemoListController extends Controller
                 'is_business' => $business !== '',
                 'contact' => $business !== '' ? ($c['customer_name'] ?? null) : null,
                 'account_number' => ($c['account_number'] ?? '') ?: null,
-                'address' => $this->splitAddress((string) ($c['address'] ?? '')),
+                'address' => \App\Support\AddressLines::from((string) ($c['address'] ?? '')),
                 'email' => $c['email'] ?? null,
             ],
             'credit_date' => $d['credit_date'] ?? optional($m->created_at)->toDateString(),
@@ -290,16 +290,6 @@ class AdminCreditMemoListController extends Controller
     private function used(SalesDocument $m): float
     {
         return round((float) collect($m->details['usage'] ?? [])->sum('amount'), 2);
-    }
-
-    private function splitAddress(string $address): array
-    {
-        $parts = array_values(array_filter(array_map('trim', preg_split('/[,\n]/', $address))));
-        if (count($parts) <= 2) {
-            return $parts;
-        }
-
-        return [implode(', ', array_slice($parts, 0, -2)), implode(', ', array_slice($parts, -2))];
     }
 
     private function memo($id): SalesDocument

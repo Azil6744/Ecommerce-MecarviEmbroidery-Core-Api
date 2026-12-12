@@ -202,7 +202,7 @@ class AdminEstimateListController extends Controller
                 'name' => ($c['business_name'] ?? '') ?: ($c['customer_name'] ?? 'Customer'),
                 'contact' => ($c['business_name'] ?? '') ? ($c['customer_name'] ?? null) : null,
                 'account_number' => ($c['account_number'] ?? '') ?: null,
-                'address' => $this->splitAddress((string) ($c['address'] ?? '')),
+                'address' => \App\Support\AddressLines::from((string) ($c['address'] ?? '')),
                 'email' => $c['email'] ?? null,
             ],
             'estimate_date' => $det['estimate_date'] ?? optional($d->created_at)->toDateString(),
@@ -219,19 +219,9 @@ class AdminEstimateListController extends Controller
         ];
     }
 
-    private function splitAddress(string $address): array
-    {
-        $parts = array_values(array_filter(array_map('trim', preg_split('/[,\n]/', $address))));
-        if (count($parts) <= 2) {
-            return $parts;
-        }
-
-        return [implode(', ', array_slice($parts, 0, -2)), implode(', ', array_slice($parts, -2))];
-    }
-
     private function termDays(string $terms): int
     {
-        return preg_match('/(\d+)/', $terms, $m) ? (int) $m[1] : 0;
+        return \App\Services\AdminFormOptions::termDays($terms);
     }
 
     private function estimate($id): SalesDocument
