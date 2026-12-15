@@ -27,6 +27,7 @@ class EcommerceProductQuestionReply extends Model
         'name',
         'role',
         'content',
+        'images',
         'helpful_count',
         'moderation_status',
         'edited_by',
@@ -35,6 +36,7 @@ class EcommerceProductQuestionReply extends Model
 
     protected $casts = [
         'edited_at' => 'datetime',
+        'images' => 'array',
     ];
 
     /**

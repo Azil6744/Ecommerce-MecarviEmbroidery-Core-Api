@@ -84,7 +84,7 @@ class UserProfileTabsSeeder extends Seeder
         }
     }
 
-    private function seedCustomerTabsData(User $user, ?int $adminId): void
+    public function seedCustomerTabsData(User $user, ?int $adminId): void
     {
         $now = Carbon::now();
 
@@ -346,6 +346,7 @@ class UserProfileTabsSeeder extends Seeder
             EcommerceCustomerVerification::create([
                 'user_id' => $user->id,
                 'document_type' => 'Passport',
+                'document_path' => 'verifications/demo-passport.pdf',
                 'status' => 'verified',
                 'notes' => 'Identity verified by Administrator.',
                 'created_at' => $now->copy()->subDays(10),
@@ -354,6 +355,7 @@ class UserProfileTabsSeeder extends Seeder
             EcommerceCustomerVerification::create([
                 'user_id' => $user->id,
                 'document_type' => 'Utility Bill',
+                'document_path' => 'verifications/demo-utility-bill.pdf',
                 'status' => 'verified',
                 'notes' => 'Address verified successfully.',
                 'created_at' => $now->copy()->subDays(9),

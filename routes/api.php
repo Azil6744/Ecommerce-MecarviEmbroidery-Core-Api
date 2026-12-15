@@ -1191,6 +1191,36 @@ Route::prefix('v1')->group(function () {
         Route::delete('/admin/estimate-list/{id}', [\App\Http\Controllers\Api\Admin\AdminEstimateListController::class, 'destroy'])->whereNumber('id');
         Route::get('/admin/estimate-list/{id}/activity', [\App\Http\Controllers\Api\Admin\AdminEstimateListController::class, 'activity'])->whereNumber('id');
 
+        // Contracts (admin only; user's mockups 2026-12-14)
+        Route::get('/admin/contracts', [\App\Http\Controllers\Api\Admin\AdminContractController::class, 'index']);
+        Route::get('/admin/contracts/options', [\App\Http\Controllers\Api\Admin\AdminContractController::class, 'options']);
+        Route::post('/admin/contracts', [\App\Http\Controllers\Api\Admin\AdminContractController::class, 'store']);
+        Route::get('/admin/contracts/{id}', [\App\Http\Controllers\Api\Admin\AdminContractController::class, 'show'])->whereNumber('id');
+        Route::put('/admin/contracts/{id}', [\App\Http\Controllers\Api\Admin\AdminContractController::class, 'update'])->whereNumber('id');
+        Route::delete('/admin/contracts/{id}', [\App\Http\Controllers\Api\Admin\AdminContractController::class, 'destroy'])->whereNumber('id');
+        Route::put('/admin/contracts/{id}/status', [\App\Http\Controllers\Api\Admin\AdminContractController::class, 'changeStatus'])->whereNumber('id');
+        Route::post('/admin/contracts/{id}/duplicate', [\App\Http\Controllers\Api\Admin\AdminContractController::class, 'duplicate'])->whereNumber('id');
+        Route::put('/admin/contracts/{id}/billing', [\App\Http\Controllers\Api\Admin\AdminContractController::class, 'updateBilling'])->whereNumber('id');
+        Route::post('/admin/contracts/{id}/payments', [\App\Http\Controllers\Api\Admin\AdminContractController::class, 'storePayment'])->whereNumber('id');
+        Route::put('/admin/contracts/{id}/payments/{paymentId}', [\App\Http\Controllers\Api\Admin\AdminContractController::class, 'updatePayment'])->whereNumber(['id', 'paymentId']);
+        Route::put('/admin/contracts/{id}/payments/{paymentId}/record', [\App\Http\Controllers\Api\Admin\AdminContractController::class, 'recordPayment'])->whereNumber(['id', 'paymentId']);
+        Route::delete('/admin/contracts/{id}/payments/{paymentId}', [\App\Http\Controllers\Api\Admin\AdminContractController::class, 'destroyPayment'])->whereNumber(['id', 'paymentId']);
+        Route::post('/admin/contracts/{id}/contacts', [\App\Http\Controllers\Api\Admin\AdminContractController::class, 'storeContact'])->whereNumber('id');
+        Route::delete('/admin/contracts/{id}/contacts/{contactId}', [\App\Http\Controllers\Api\Admin\AdminContractController::class, 'destroyContact'])->whereNumber(['id', 'contactId']);
+        Route::post('/admin/contracts/{id}/milestones', [\App\Http\Controllers\Api\Admin\AdminContractController::class, 'storeMilestone'])->whereNumber('id');
+        Route::put('/admin/contracts/{id}/milestones/{milestoneId}', [\App\Http\Controllers\Api\Admin\AdminContractController::class, 'updateMilestone'])->whereNumber(['id', 'milestoneId']);
+        Route::delete('/admin/contracts/{id}/milestones/{milestoneId}', [\App\Http\Controllers\Api\Admin\AdminContractController::class, 'destroyMilestone'])->whereNumber(['id', 'milestoneId']);
+        Route::post('/admin/contracts/{id}/amendments', [\App\Http\Controllers\Api\Admin\AdminContractController::class, 'storeAmendment'])->whereNumber('id');
+        Route::post('/admin/contracts/{id}/amendments/{amendmentId}', [\App\Http\Controllers\Api\Admin\AdminContractController::class, 'updateAmendment'])->whereNumber(['id', 'amendmentId']);
+        Route::put('/admin/contracts/{id}/amendments/{amendmentId}/status', [\App\Http\Controllers\Api\Admin\AdminContractController::class, 'amendmentStatus'])->whereNumber(['id', 'amendmentId']);
+        Route::delete('/admin/contracts/{id}/amendments/{amendmentId}', [\App\Http\Controllers\Api\Admin\AdminContractController::class, 'destroyAmendment'])->whereNumber(['id', 'amendmentId']);
+        Route::post('/admin/contracts/{id}/documents', [\App\Http\Controllers\Api\Admin\AdminContractController::class, 'storeDocument'])->whereNumber('id');
+        Route::delete('/admin/contracts/{id}/documents/{documentId}', [\App\Http\Controllers\Api\Admin\AdminContractController::class, 'destroyDocument'])->whereNumber(['id', 'documentId']);
+        Route::post('/admin/contracts/{id}/notes', [\App\Http\Controllers\Api\Admin\AdminContractController::class, 'storeNote'])->whereNumber('id');
+        Route::put('/admin/contracts/{id}/notes/{noteId}', [\App\Http\Controllers\Api\Admin\AdminContractController::class, 'updateNote'])->whereNumber(['id', 'noteId']);
+        Route::delete('/admin/contracts/{id}/notes/{noteId}', [\App\Http\Controllers\Api\Admin\AdminContractController::class, 'destroyNote'])->whereNumber(['id', 'noteId']);
+        Route::get('/admin/contracts/{id}/activity', [\App\Http\Controllers\Api\Admin\AdminContractController::class, 'activity'])->whereNumber('id');
+
         Route::get('/admin/invoice-list', [\App\Http\Controllers\Api\Admin\AdminInvoiceListController::class, 'index']);
         Route::put('/admin/invoice-list/sales/{id}/status', [\App\Http\Controllers\Api\Admin\AdminInvoiceListController::class, 'changeSalesStatus'])->whereNumber('id');
         Route::post('/admin/invoice-list/sales/{id}/duplicate', [\App\Http\Controllers\Api\Admin\AdminInvoiceListController::class, 'duplicateSales'])->whereNumber('id');

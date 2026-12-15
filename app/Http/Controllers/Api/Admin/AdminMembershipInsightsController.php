@@ -214,6 +214,9 @@ class AdminMembershipInsightsController extends Controller
             'source' => 'nullable|string|in:central,local',
             'email' => 'nullable|email',
             'banned' => 'required|boolean',
+            // Ban Membership popup (reason + details are required there; the old Unban action sends neither)
+            'reason' => 'nullable|required_if:banned,true|string|max:255',
+            'details' => 'nullable|required_if:banned,true|string|max:1000',
         ]);
 
         $user = $this->memberUser($id, $validated['source'] ?? 'central', $validated['email'] ?? null);
@@ -247,7 +250,13 @@ class AdminMembershipInsightsController extends Controller
             'user_id' => $user->id,
             'source' => $validated['source'] ?? 'central',
             'action' => $banned ? 'banned' : 'unbanned',
-            'details' => ['central_membership_id' => ($validated['source'] ?? 'central') === 'central' ? (int) $id : null],
+            'details' => array_filter([
+                'central_membership_id' => ($validated['source'] ?? 'central') === 'central' ? (int) $id : null,
+                'reason' => $validated['reason'] ?? null,
+                'details' => $validated['details'] ?? null,
+                'issued_by' => AdminMembershipStatusController::issuedBy($admin),
+                'user_agent' => mb_substr((string) $request->userAgent(), 0, 500),
+            ], fn ($v) => $v !== null && $v !== ''),
             'performed_by' => 'admin',
             'actor_name' => $admin?->name,
             'ip_address' => $request->ip(),

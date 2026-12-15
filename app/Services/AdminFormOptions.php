@@ -23,6 +23,14 @@ class AdminFormOptions
         'return_inspection_locations' => ['returns', ['Main Warehouse – Returns Dept', 'South Warehouse – Returns Dept', 'North Warehouse – Returns Dept', 'Production Facility – QC']],
         'return_dispositions' => ['returns', ['Return to Inventory', 'Restock as Open Box', 'Send for Repair / Rework', 'Return to Vendor', 'Donate', 'Dispose / Scrap', 'Hold for Review']],
         'return_recommended_actions' => ['returns', ['Issue Full Refund', 'Issue Partial Refund', 'Send Replacement', 'Issue Store Credit', 'Decline Refund', 'Escalate for Review']],
+        'membership_ban_reasons' => ['memberships', ['Policy Violation', 'Fraudulent Activity', 'Unauthorized Use of Benefits', 'Payment Abuse / Chargebacks', 'Abusive Behavior', 'Spam or Misuse', 'Other']],
+        'membership_inactive_reasons' => ['memberships', ['Temporary Restriction', 'Policy Review', 'Payment Issue', 'Account Verification Pending', 'Customer Request', 'Other']],
+        'membership_reactivation_reasons' => ['memberships', ['Issue Resolved', 'Review Completed', 'Payment Received', 'Appeal Approved', 'Customer Request', 'Other']],
+        'contract_types' => ['contracts', ['Service Contract', 'Sales Agreement', 'Service Agreement', 'Supply Agreement', 'Master Services Agreement']],
+        'contract_billing_frequencies' => ['contracts', ['One-Time', 'Monthly', 'Quarterly', 'Milestone-Based', 'Annual']],
+        'contract_document_types' => ['contracts', ['Contract', 'Scope of Work', 'Terms & Conditions', 'Pricing Schedule', 'Addendum', 'Amendment', 'Other']],
+        'contract_note_types' => ['contracts', ['General', 'Follow Up', 'Payment Discussion', 'Internal Review', 'Client Request']],
+        'contract_contact_methods' => ['contracts', ['Email', 'Phone', 'Meeting', 'Text Message', 'Letter']],
     ];
 
     /** document type => [group, template kind => variable type]. The text is in extra_data.body. */

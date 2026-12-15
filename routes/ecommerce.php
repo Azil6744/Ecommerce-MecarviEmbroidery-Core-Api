@@ -612,6 +612,9 @@ Route::prefix('ecommerce')->group(function () {
         Route::get('/admin/membership-transactions/{id}/receipt', [\App\Http\Controllers\Api\Ecommerce\EcommerceMembershipController::class, 'adminReceipt']);
         Route::get('/admin/membership-audit-logs', [\App\Http\Controllers\Api\Ecommerce\EcommerceMembershipController::class, 'adminAuditLogs']);
         Route::get('/admin/memberships/stats', [\App\Http\Controllers\Api\Admin\AdminMembershipInsightsController::class, 'stats']);
+        Route::get('/admin/memberships/status-reasons', [\App\Http\Controllers\Api\Admin\AdminMembershipStatusController::class, 'reasons']);
+        Route::get('/admin/memberships/{id}/status-record', [\App\Http\Controllers\Api\Admin\AdminMembershipStatusController::class, 'record'])->whereNumber('id');
+        Route::post('/admin/memberships/{id}/reactivate', [\App\Http\Controllers\Api\Admin\AdminMembershipStatusController::class, 'reactivate'])->whereNumber('id');
         Route::get('/admin/memberships/{id}/activity', [\App\Http\Controllers\Api\Admin\AdminMembershipInsightsController::class, 'activity']);
         Route::post('/admin/memberships/{id}/ban', [\App\Http\Controllers\Api\Admin\AdminMembershipInsightsController::class, 'ban']);
         Route::get('/admin/memberships/{id}/contact',[\App\Http\Controllers\Api\Admin\AdminMembershipMessageController::class, 'contact']);

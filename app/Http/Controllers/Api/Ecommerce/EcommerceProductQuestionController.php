@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\Ecommerce;
 
 use App\Http\Controllers\Controller;
+use App\Models\EcommerceOrder;
 use App\Models\EcommerceProductQuestion;
 use App\Models\EcommerceProductQuestionReply;
 use App\Models\EcommerceQaReport;
@@ -15,6 +16,8 @@ use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 
 /**
  * Product questions & answers.
@@ -181,7 +184,7 @@ class EcommerceProductQuestionController extends Controller
         // Answered / unanswered
         if ($request->filled('status') && $request->input('status') !== 'All Statuses' && strtolower((string) $request->input('status')) !== 'all') {
             $status = strtolower((string) $request->input('status'));
-            if (in_array($status, ['answered', 'unanswered'], true)) {
+            if (in_array($status, ['answered', 'unanswered', 'closed'], true)) {
                 $query->where('status', $status);
             } elseif ($admin && in_array($status, EcommerceProductQuestion::MODERATION_STATUSES, true)) {
                 $query->where('moderation_status', $status);
@@ -284,6 +287,10 @@ class EcommerceProductQuestionController extends Controller
             $paginated = $query->paginate($perPage);
             $items = $paginated->items();
 
+            if ($admin) {
+                $this->attachVerifiedBuyers(collect($items));
+            }
+
             return response()->json([
                 'success' => true,
                 'data' => $admin ? $items : $this->publicView($items),
@@ -298,6 +305,9 @@ class EcommerceProductQuestionController extends Controller
         }
 
         $questions = $query->get();
+        if ($admin) {
+            $this->attachVerifiedBuyers($questions);
+        }
 
         return response()->json([
             'success' => true,
@@ -320,11 +330,100 @@ class EcommerceProductQuestionController extends Controller
         ]);
     }
 
+    /** Statuses of orders that count as a purchase (same rule as reviews / product reports). */
+    private const PURCHASED_ORDER_STATUSES = ['completed', 'complete'];
+
+    /**
+     * Admin listing: flag each question whose asker bought the product (a completed order with
+     * that product, by account or account email). One orders query for the whole page.
+     */
+    private function attachVerifiedBuyers($questions): void
+    {
+        $questions = collect($questions);
+        if ($questions->isEmpty()) {
+            return;
+        }
+
+        $userIds = $questions->pluck('user_id')->filter()->unique()->values()->all();
+        $emails = $questions->map(function ($q) {
+            return strtolower(trim((string) ($q->customer_email ?: optional($q->user)->email)));
+        })->filter()->unique()->values()->all();
+
+        $keys = [];
+        if ($userIds || $emails) {
+            $statuses = implode(',', array_fill(0, count(self::PURCHASED_ORDER_STATUSES), '?'));
+            $orders = EcommerceOrder::query()
+                ->whereRaw("LOWER(status) IN ({$statuses})", self::PURCHASED_ORDER_STATUSES)
+                ->where(function ($q) use ($userIds, $emails) {
+                    if ($userIds) {
+                        $q->whereIn('user_id', $userIds);
+                    }
+                    if ($emails) {
+                        $placeholders = implode(',', array_fill(0, count($emails), '?'));
+                        $q->orWhereRaw("LOWER(customer_email) IN ({$placeholders})", $emails);
+                    }
+                })
+                ->with('items:id,order_id,product_id,product_sku')
+                ->get(['id', 'user_id', 'customer_email']);
+
+            foreach ($orders as $order) {
+                $owners = array_filter([
+                    $order->user_id ? 'u:' . $order->user_id : null,
+                    $order->customer_email ? 'e:' . strtolower(trim((string) $order->customer_email)) : null,
+                ]);
+                foreach ($order->items as $item) {
+                    foreach ($owners as $owner) {
+                        if ($item->product_id) {
+                            $keys[$owner . '|p:' . $item->product_id] = true;
+                        }
+                        if ($item->product_sku) {
+                            $keys[$owner . '|s:' . strtolower((string) $item->product_sku)] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        foreach ($questions as $question) {
+            $owners = array_filter([
+                $question->user_id ? 'u:' . $question->user_id : null,
+                ($email = strtolower(trim((string) ($question->customer_email ?: optional($question->user)->email)))) !== '' ? 'e:' . $email : null,
+            ]);
+            $sku = strtolower((string) optional($question->product)->sku);
+            $verified = false;
+            foreach ($owners as $owner) {
+                if (isset($keys[$owner . '|p:' . $question->product_id]) || ($sku !== '' && isset($keys[$owner . '|s:' . $sku]))) {
+                    $verified = true;
+                    break;
+                }
+            }
+            $question->setAttribute('is_verified_buyer', $verified);
+        }
+
+        // Average approved review rating per product (shown in the Edit Admin Response popup).
+        $productIds = $questions->pluck('product_id')->filter()->unique()->map(fn ($id) => (string) $id)->values()->all();
+        $ratings = $productIds
+            ? \App\Models\EcommerceReview::query()
+                ->whereIn('product_id', $productIds)
+                ->whereRaw('LOWER(status) = ?', ['approved'])
+                ->groupBy('product_id')
+                ->selectRaw('product_id, AVG(rating) as avg_rating, COUNT(*) as review_count')
+                ->get()
+                ->keyBy(fn ($row) => (string) $row->product_id)
+            : collect();
+        foreach ($questions as $question) {
+            $row = $ratings->get((string) $question->product_id);
+            $question->setAttribute('product_rating', $row ? round((float) $row->avg_rating, 1) : null);
+            $question->setAttribute('product_review_count', $row ? (int) $row->review_count : 0);
+        }
+    }
+
     protected function computeStats(): array
     {
         $totalQuestions = EcommerceProductQuestion::count();
         $answeredQuestions = EcommerceProductQuestion::where('status', 'answered')->count();
         $unansweredQuestions = EcommerceProductQuestion::where('status', 'unanswered')->count();
+        $closedQuestions = EcommerceProductQuestion::where('status', 'closed')->count();
         $totalProductsWithQuestions = EcommerceProductQuestion::distinct('product_id')->count('product_id');
         $responseRate = $totalQuestions > 0 ? round(($answeredQuestions / $totalQuestions) * 100) : 0;
 
@@ -332,6 +431,7 @@ class EcommerceProductQuestionController extends Controller
             'total_questions' => $totalQuestions,
             'answered_questions' => $answeredQuestions,
             'unanswered_questions' => $unansweredQuestions,
+            'closed_questions' => $closedQuestions,
             'pending_questions' => EcommerceProductQuestion::where('moderation_status', EcommerceProductQuestion::MODERATION_PENDING)->count(),
             'hidden_questions' => EcommerceProductQuestion::where('moderation_status', EcommerceProductQuestion::MODERATION_HIDDEN)->count(),
             'pending_answers' => EcommerceProductQuestionReply::where('moderation_status', EcommerceProductQuestion::MODERATION_PENDING)->count(),
@@ -698,6 +798,9 @@ class EcommerceProductQuestionController extends Controller
             'content' => ['required', 'string', 'max:3000'],
             'name' => ['nullable', 'string', 'max:255'],
             'role' => ['nullable', 'string', 'in:admin,customer'],
+            // Staff answers only: up to 3 JPG / PNG images, 5 MB each.
+            'images' => ['nullable', 'array', 'max:3'],
+            'images.*' => ['file', 'mimes:jpeg,jpg,png', 'max:5120'],
         ]);
 
         $question = EcommerceProductQuestion::findOrFail($id);
@@ -719,6 +822,9 @@ class EcommerceProductQuestionController extends Controller
             if ($question->moderation_status !== EcommerceProductQuestion::MODERATION_APPROVED && ! $this->ownsQuestion($user, $question)) {
                 abort(404);
             }
+            if ($question->status === 'closed') {
+                return response()->json(['success' => false, 'reason' => 'question_closed', 'message' => 'This question is closed and no longer accepts replies.'], 422);
+            }
             if (mb_strlen(trim($validated['content'])) > self::CUSTOMER_TEXT_MAX) {
                 return response()->json(['success' => false, 'message' => 'Replies can be at most 500 characters.'], 422);
             }
@@ -730,12 +836,24 @@ class EcommerceProductQuestionController extends Controller
             $replyName = ! empty($validated['name']) ? $validated['name'] : (! empty($user->name) ? $user->name : 'Admin Support');
         }
 
+        $images = [];
+        if ($role === 'admin') {
+            foreach ((array) $request->file('images', []) as $file) {
+                if ($file && $file->isValid()) {
+                    $name = 'question-replies/' . Str::random(40) . '.' . ($file->extension() === 'png' ? 'png' : 'jpg');
+                    Storage::disk('public')->put($name, file_get_contents($file->getRealPath()));
+                    $images[] = '/storage/' . $name;
+                }
+            }
+        }
+
         $reply = EcommerceProductQuestionReply::create([
             'product_question_id' => $question->id,
             'user_id' => $user->id,
             'name' => $replyName,
             'role' => $role,
             'content' => trim($validated['content']),
+            'images' => $images ?: null,
             'helpful_count' => 0,
             'moderation_status' => $role === 'admin'
                 ? EcommerceProductQuestion::MODERATION_APPROVED
@@ -743,16 +861,20 @@ class EcommerceProductQuestionController extends Controller
         ]);
 
         if ($role === 'admin') {
-            $updates = ['status' => 'answered'];
+            // A closed question stays closed when staff add an answer.
+            $updates = $question->status === 'closed' ? [] : ['status' => 'answered'];
             if ($question->moderation_status === EcommerceProductQuestion::MODERATION_PENDING) {
                 // Answering a question publishes it.
                 $updates['moderation_status'] = EcommerceProductQuestion::MODERATION_APPROVED;
                 $this->log($request, 'question', (int) $question->id, 'approved', ['via' => 'answered'], (int) $question->product_id);
             }
-            $question->update($updates);
+            if ($updates) {
+                $question->update($updates);
+            }
             $this->log($request, 'reply', (int) $reply->id, 'answer_posted', [
                 'question_id' => $question->id,
                 'content' => $reply->content,
+                'images' => count($images),
             ], (int) $question->product_id);
         }
 
@@ -789,17 +911,25 @@ class EcommerceProductQuestionController extends Controller
     }
 
     /**
-     * Update question status (answered / unanswered).
+     * Update question status (answered / unanswered / closed). Closed questions take no more
+     * customer replies; reopening sets answered or unanswered from the staff answers.
      */
     public function updateStatus(Request $request, $id)
     {
         $validated = $request->validate([
-            'status' => ['required', 'in:answered,unanswered'],
+            'status' => ['required', 'in:answered,unanswered,closed,open'],
         ]);
 
         $question = EcommerceProductQuestion::findOrFail($id);
         $from = $question->status;
-        $question->update(['status' => $validated['status']]);
+        if ($validated['status'] === 'open') {
+            // Reopen: back to answered / unanswered depending on visible staff answers.
+            $question->update(['status' => 'unanswered']);
+            $this->syncAnsweredStatus($question);
+            $validated['status'] = $question->fresh()->status;
+        } else {
+            $question->update(['status' => $validated['status']]);
+        }
 
         if ($from !== $validated['status']) {
             $this->log($request, 'question', (int) $question->id, 'marked_' . $validated['status'], ['from' => $from], (int) $question->product_id);
@@ -807,7 +937,7 @@ class EcommerceProductQuestionController extends Controller
 
         return response()->json([
             'success' => true,
-            'data' => $question,
+            'data' => $question->fresh(),
             'message' => 'Status updated successfully.',
         ]);
     }
@@ -926,6 +1056,9 @@ class EcommerceProductQuestionController extends Controller
     /** A question counts as answered while it has a visible staff answer. */
     private function syncAnsweredStatus(EcommerceProductQuestion $question): void
     {
+        if ($question->status === 'closed') {
+            return;
+        }
         $hasStaffAnswer = EcommerceProductQuestionReply::where('product_question_id', $question->id)
             ->where('role', 'admin')
             ->where('moderation_status', EcommerceProductQuestion::MODERATION_APPROVED)

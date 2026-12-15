@@ -41,7 +41,7 @@ class AdminMembershipDeactivationController extends Controller
             'email' => 'nullable|email',
             'timing' => 'required|string|in:end_of_period,immediate',
             'reason' => 'required|string|max:255',
-            'details' => 'nullable|string|max:300',
+            'details' => 'nullable|string|max:1000',
             'refund' => 'nullable|boolean',
             'client_date' => 'nullable|date_format:Y-m-d',
         ]);
@@ -147,6 +147,10 @@ class AdminMembershipDeactivationController extends Controller
             'refund_amount' => $refundAmount,
             'refund_method' => $refundAmount > 0 ? 'wallet_credit' : null,
             'refund_reference' => $refundReference,
+            // For the "Inactive Membership – Details" popup.
+            'issued_by' => AdminMembershipStatusController::issuedBy($admin),
+            'ip_address' => $request->ip(),
+            'user_agent' => mb_substr((string) $request->userAgent(), 0, 500),
         ]);
 
         // 4. Central membership (writes a staff audit log entry).
@@ -220,7 +224,7 @@ class AdminMembershipDeactivationController extends Controller
         if (! $central && $local) {
             \App\Services\MembershipActivityLog::admin($request, 'local', (int) $local->id, $local->user_id, $immediate ? 'deactivated' : 'deactivation_scheduled', [
                 'amount' => $refundAmount > 0 ? $refundAmount : null,
-                'details' => ['reason' => $validated['reason'], 'effective' => $effective->toDateString()],
+                'details' => array_merge($deactivation, ['effective' => $effective->toDateString()]),
             ]);
         }
 

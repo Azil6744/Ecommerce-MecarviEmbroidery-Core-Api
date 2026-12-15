@@ -683,6 +683,8 @@ class EcommerceAffiliateController extends Controller
             $userOrders = $ref->referred_id ? $ordersByUserId->get($ref->referred_id, collect()) : collect();
             $ref->setAttribute('order_amount', round((float) $userOrders->sum('total_amount'), 2));
             $ref->setAttribute('orders_count', $userOrders->count());
+            $firstOrder = $userOrders->sortBy('created_at')->first();
+            $ref->setAttribute('first_order_number', $firstOrder ? ($firstOrder->order_number ?: ('ORD-' . $firstOrder->id)) : null);
             if (!$ref->first_purchase_at && $userOrders->isNotEmpty()) {
                 $earliest = $userOrders->sortBy('created_at')->first();
                 if ($earliest && $earliest->created_at) {
