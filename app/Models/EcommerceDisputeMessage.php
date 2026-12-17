@@ -19,10 +19,14 @@ class EcommerceDisputeMessage extends Model
         'sender_name',
         'body',
         'is_internal',
+        'body_html',
+        'attachments',
+        'sender_department',
     ];
 
     protected $casts = [
         'is_internal' => 'boolean',
+        'attachments' => 'array',
     ];
 
     public function dispute()

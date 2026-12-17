@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\Admin;
 
 use App\Http\Controllers\Controller;
 use App\Models\OrderIntake;
+use App\Services\AdminFormOptions;
 use Illuminate\Http\Request;
 
 class AdminOrderIntakeController extends Controller
@@ -63,6 +64,17 @@ class AdminOrderIntakeController extends Controller
         ]);
     }
 
+    /** Dropdown lists of the Add / Edit Order Intake form. Order types: Settings > Variables > Order Intake. */
+    public function options(Request $request)
+    {
+        return response()->json([
+            'success' => true,
+            'data' => [
+                'order_types' => AdminFormOptions::names('order_intake_types', $request->input('keep')),
+            ],
+        ]);
+    }
+
     public function show(string $id)
     {
         $intake = $this->findIntake($id);
@@ -81,6 +93,10 @@ class AdminOrderIntakeController extends Controller
         $validated = $request->validate([
             'order_number' => ['nullable', 'string', 'max:100'],
             'orderNumber' => ['nullable', 'string', 'max:100'],
+            'order_type' => ['nullable', 'string', 'max:120'],
+            'orderType' => ['nullable', 'string', 'max:120'],
+            'order_date' => ['nullable', 'string', 'max:64'],
+            'orderDate' => ['nullable', 'string', 'max:64'],
             'drop_off_date' => ['nullable', 'string', 'max:64'],
             'dropOffDate' => ['nullable', 'string', 'max:64'],
             'pick_up_date' => ['nullable', 'string', 'max:64'],
@@ -119,6 +135,8 @@ class AdminOrderIntakeController extends Controller
 
         $intake = OrderIntake::create([
             'order_number' => $orderNumber,
+            'order_type' => $validated['order_type'] ?? $validated['orderType'] ?? null,
+            'order_date' => $validated['order_date'] ?? $validated['orderDate'] ?? null,
             'drop_off_date' => $validated['drop_off_date'] ?? $validated['dropOffDate'] ?? now()->format('M d, Y'),
             'pick_up_date' => $validated['pick_up_date'] ?? $validated['pickUpDate'] ?? '—',
             'status' => $status,
@@ -152,6 +170,8 @@ class AdminOrderIntakeController extends Controller
 
         $intake->update([
             'order_number' => $request->input('order_number', $request->input('orderNumber', $intake->order_number)),
+            'order_type' => $request->input('order_type', $request->input('orderType', $intake->order_type)),
+            'order_date' => $request->input('order_date', $request->input('orderDate', $intake->order_date)),
             'drop_off_date' => $request->input('drop_off_date', $request->input('dropOffDate', $intake->drop_off_date)),
             'pick_up_date' => $request->input('pick_up_date', $request->input('pickUpDate', $intake->pick_up_date)),
             'status' => $status,
@@ -254,6 +274,8 @@ class AdminOrderIntakeController extends Controller
         return [
             'id' => (string) $intake->id,
             'orderNumber' => $intake->order_number,
+            'orderType' => $intake->order_type ?? '',
+            'orderDate' => $intake->order_date ?? '',
             'createdAt' => $intake->created_at
                 ? $intake->created_at->format('M d, Y h:i A')
                 : now()->format('M d, Y h:i A'),

@@ -317,10 +317,13 @@ Route::prefix('ecommerce')->group(function () {
         Route::post('tickets/{ticket}/reply', [\App\Http\Controllers\Api\Ecommerce\EcommerceTicketController::class, 'addReply']);
         Route::post('tickets/{ticket}/attachments', [\App\Http\Controllers\Api\Ecommerce\EcommerceTicketController::class, 'uploadAttachment']);
         Route::get('conversations', [\App\Http\Controllers\Api\Ecommerce\EcommerceConversationController::class, 'index']);
+        Route::get('conversations/sync', [\App\Http\Controllers\Api\Ecommerce\EcommerceConversationController::class, 'sync']);
+        Route::get('conversations/options', [\App\Http\Controllers\Api\Ecommerce\EcommerceConversationController::class, 'options']);
         Route::post('conversations', [\App\Http\Controllers\Api\Ecommerce\EcommerceConversationController::class, 'store']);
         Route::get('conversations/{conversation}', [\App\Http\Controllers\Api\Ecommerce\EcommerceConversationController::class, 'show']);
         Route::post('conversations/{conversation}/messages', [\App\Http\Controllers\Api\Ecommerce\EcommerceConversationController::class, 'addMessage']);
         Route::post('conversations/{conversation}/close', [\App\Http\Controllers\Api\Ecommerce\EcommerceConversationController::class, 'close']);
+        Route::put('conversations/{conversation}/priority', [\App\Http\Controllers\Api\Ecommerce\EcommerceConversationController::class, 'updatePriority']);
         Route::get('returns/stats', [\App\Http\Controllers\Api\Ecommerce\EcommerceReturnController::class, 'stats']);
         Route::post('returns/{id}/cancel', [\App\Http\Controllers\Api\Ecommerce\EcommerceReturnController::class, 'cancel']);
         Route::post('returns/{id}/respond-details', [\App\Http\Controllers\Api\Ecommerce\EcommerceReturnController::class, 'respondMoreDetails']);
@@ -493,6 +496,7 @@ Route::prefix('ecommerce')->group(function () {
         // Order Intakes Management
         Route::get('/admin/order-intakes', [\App\Http\Controllers\Api\Admin\AdminOrderIntakeController::class, 'index']);
         Route::post('/admin/order-intakes', [\App\Http\Controllers\Api\Admin\AdminOrderIntakeController::class, 'store']);
+        Route::get('/admin/order-intakes/options', [\App\Http\Controllers\Api\Admin\AdminOrderIntakeController::class, 'options']);
         Route::get('/admin/order-intakes/{id}', [\App\Http\Controllers\Api\Admin\AdminOrderIntakeController::class, 'show']);
         Route::put('/admin/order-intakes/{id}', [\App\Http\Controllers\Api\Admin\AdminOrderIntakeController::class, 'update']);
         Route::delete('/admin/order-intakes/{id}', [\App\Http\Controllers\Api\Admin\AdminOrderIntakeController::class, 'destroy']);
@@ -561,11 +565,17 @@ Route::prefix('ecommerce')->group(function () {
 
         // Messages Management
         Route::get('/admin/conversations', [\App\Http\Controllers\Api\Admin\AdminConversationController::class, 'index']);
+        Route::get('/admin/conversations/sync', [\App\Http\Controllers\Api\Admin\AdminConversationController::class, 'sync']);
+        Route::get('/admin/conversations/options', [\App\Http\Controllers\Api\Admin\AdminConversationController::class, 'options']);
+        Route::get('/admin/conversations/recipients', [\App\Http\Controllers\Api\Admin\AdminConversationController::class, 'recipients']);
         Route::post('/admin/conversations', [\App\Http\Controllers\Api\Admin\AdminConversationController::class, 'store']);
         Route::get('/admin/conversations/{conversation}', [\App\Http\Controllers\Api\Admin\AdminConversationController::class, 'show']);
         Route::post('/admin/conversations/{conversation}/messages', [\App\Http\Controllers\Api\Admin\AdminConversationController::class, 'addMessage']);
         Route::put('/admin/conversations/{conversation}/status', [\App\Http\Controllers\Api\Admin\AdminConversationController::class, 'updateStatus']);
         Route::put('/admin/conversations/{conversation}/category', [\App\Http\Controllers\Api\Admin\AdminConversationController::class, 'updateCategory']);
+        Route::put('/admin/conversations/{conversation}/priority', [\App\Http\Controllers\Api\Admin\AdminConversationController::class, 'updatePriority']);
+        Route::put('/admin/conversations/{conversation}/assignment', [\App\Http\Controllers\Api\Admin\AdminConversationController::class, 'assign']);
+        Route::post('/admin/conversations/{conversation}/notes', [\App\Http\Controllers\Api\Admin\AdminConversationController::class, 'addNote']);
         Route::delete('/admin/conversations/{conversation}', [\App\Http\Controllers\Api\Admin\AdminConversationController::class, 'destroy']);
 
         // Wallet Management
@@ -590,6 +600,14 @@ Route::prefix('ecommerce')->group(function () {
             ->names('ecommerce.admin.store-pickup-locations');
 
         // Disputes Management
+        // Disputes Management page + Dispute Details popup (2026-12-16 mockups)
+        Route::get('/admin/dispute-cases', [\App\Http\Controllers\Api\Admin\AdminDisputeController::class, 'index']);
+        Route::get('/admin/dispute-cases/options', [\App\Http\Controllers\Api\Admin\AdminDisputeController::class, 'options']);
+        Route::get('/admin/dispute-cases/{id}', [\App\Http\Controllers\Api\Admin\AdminDisputeController::class, 'show']);
+        Route::patch('/admin/dispute-cases/{id}/status', [\App\Http\Controllers\Api\Admin\AdminDisputeController::class, 'updateStatus']);
+        Route::post('/admin/dispute-cases/{id}/messages', [\App\Http\Controllers\Api\Admin\AdminDisputeController::class, 'storeMessage']);
+        Route::post('/admin/dispute-cases/{id}/resolution', [\App\Http\Controllers\Api\Admin\AdminDisputeController::class, 'saveResolution']);
+        Route::delete('/admin/dispute-cases/{id}', [\App\Http\Controllers\Api\Admin\AdminDisputeController::class, 'destroy']);
         Route::get('/admin/disputes', [\App\Http\Controllers\Api\Ecommerce\EcommerceDisputeController::class, 'index']);
         Route::get('/admin/disputes/{id}', [\App\Http\Controllers\Api\Ecommerce\EcommerceDisputeController::class, 'show']);
         Route::put('/admin/disputes/{id}', [\App\Http\Controllers\Api\Ecommerce\EcommerceDisputeController::class, 'update']);

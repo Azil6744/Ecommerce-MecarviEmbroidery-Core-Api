@@ -50,7 +50,7 @@ class EcommerceDisputeMessageController extends Controller
             return response()->json(['success' => false, 'message' => 'Unauthorized'], 403);
         }
 
-        if (!$staff && $dispute->status === 'Closed') {
+        if (!$staff && in_array($dispute->status, EcommerceDispute::FINAL_STATUSES, true)) {
             return response()->json([
                 'success' => false,
                 'message' => 'This dispute is closed. Please open a new dispute if you still need help.',
@@ -77,9 +77,15 @@ class EcommerceDisputeMessageController extends Controller
             'is_internal' => $isInternal,
         ]);
 
-        // A customer answering an "Awaiting Response" case moves it back into review.
-        if (!$staff && $dispute->status === 'Awaiting Response') {
-            $dispute->update(['status' => 'Under Review']);
+        $cases = app(\App\Services\DisputeCaseService::class);
+        if (!$staff) {
+            $cases->logCustomerResponse($dispute, $message->body);
+            // A customer answering an "Awaiting Customer Response" case moves it back into review.
+            if ($dispute->status === 'Awaiting Customer Response') {
+                $cases->changeStatus($dispute, 'Under Review', null, null, 'Customer responded; dispute is back in review.');
+            }
+        } else {
+            $cases->log($dispute, $isInternal ? 'note' : 'admin_message', $isInternal ? 'Internal Note Added' : 'Message Sent', mb_strimwidth($message->body, 0, 140, '…'), 'admin', $message->sender_name, $cases->department($user));
         }
 
         return response()->json([

@@ -10,6 +10,8 @@ class OrderIntake extends Model
 
     protected $fillable = [
         'order_number',
+        'order_type',
+        'order_date',
         'drop_off_date',
         'pick_up_date',
         'status',

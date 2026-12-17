@@ -3,7 +3,6 @@
 namespace App\Http\Controllers\Api\Admin;
 
 use App\Http\Controllers\Controller;
-use App\Models\EcommerceOrder;
 use App\Models\EcommerceOrderItem;
 use App\Models\EcommerceOrderProof;
 use App\Models\Product;
@@ -223,34 +222,40 @@ class SalesDocumentController extends Controller
         ]);
     }
 
-    /** A customer's orders for the credit memo "Related Order Number" select. */
-    public function customerOrders($userId)
+    /** A customer's completed (paid) invoices for the credit memo "Invoice Number" select. Unpaid / partly paid ones are left out. */
+    public function customerInvoices($userId)
     {
-        $orders = EcommerceOrder::query()
-            ->with('items.product')
+        $invoices = SalesDocument::query()
+            ->where('type', 'invoice')
             ->where('user_id', (int) $userId)
-            ->orderByDesc('created_at')
+            ->whereIn('status', CreditMemoEligibilityService::COMPLETED)
+            ->orderByDesc('id')
             ->limit(100)
-            ->get(['id', 'order_number', 'order_date', 'created_at', 'status']);
+            ->get();
 
         return response()->json([
             'success' => true,
-            'data' => $orders->map(fn ($o) => [
-                'id' => $o->id,
-                'order_number' => $o->order_number,
-                'order_date' => optional($o->order_date ?: $o->created_at)->toDateString(),
-                'status' => OrderStatus::label($o->status),
-                'products' => $o->items->pluck('product_name')->filter()->values(),
-                'image' => $o->items->map(fn ($i) => self::itemImage($i))->filter()->first(),
+            'data' => $invoices->map(fn (SalesDocument $d) => [
+                'id' => $d->id,
+                'number' => $d->number,
+                'date' => $d->details['invoice_date'] ?? optional($d->created_at)->toDateString(),
+                'status' => 'Paid',
+                'total' => round((float) $d->total, 2),
+                'products' => collect($d->items ?? [])->pluck('name')->filter()->values(),
+                'image' => collect($d->items ?? [])->pluck('image')->filter()->first(),
             ]),
         ]);
     }
 
-    public function order($id)
+    /** One completed invoice and what can still be credited on it. */
+    public function invoice($id)
     {
-        $order = EcommerceOrder::query()->with('items.product')->findOrFail((int) $id);
+        $doc = SalesDocument::query()->where('type', 'invoice')->findOrFail((int) $id);
+        if (! CreditMemoEligibilityService::isCompleted($doc)) {
+            return response()->json(['success' => false, 'message' => 'Only completed (paid) invoices can be credited.'], 422);
+        }
 
-        return response()->json(['success' => true, 'data' => $this->orderPayload($order)]);
+        return response()->json(['success' => true, 'data' => $this->invoicePayload($doc)]);
     }
 
     public function store(Request $request)
@@ -284,7 +289,7 @@ class SalesDocumentController extends Controller
 
         $doc = DB::transaction(function () use ($type, $p, $built, $attachments, $request) {
             if ($type === 'credit_memo') {
-                $built = $this->buildCreditMemo($p); // locks the order, so two memos cannot use the same eligible credit
+                $built = $this->buildCreditMemo($p); // locks the invoice, so two memos cannot use the same credit
             }
             $built['details'] = SalesDocument::withActivity($built['details'] ?? [], 'created', ['invoice' => 'Invoice', 'estimate' => 'Estimate', 'credit_memo' => 'Credit memo'][$type] . ' created', null, $request->user());
 
@@ -464,20 +469,16 @@ class SalesDocumentController extends Controller
         if (! $user) {
             $errors['customer.user_id'] = 'Select a customer.';
         }
-        $order = ! empty($d['order_id']) ? EcommerceOrder::query()->lockForUpdate()->find((int) $d['order_id']) : null;
-        if (! $order) {
-            $errors['details.order_id'] = 'Select the related order.';
-        } elseif ($user && (int) $order->user_id !== (int) $user->id) {
-            $errors['details.order_id'] = 'This order does not belong to the selected customer.';
+        // Locked, so two memos cannot use the same credit.
+        $invoice = ! empty($d['invoice_id']) ? SalesDocument::query()->where('type', 'invoice')->lockForUpdate()->find((int) $d['invoice_id']) : null;
+        if (! $invoice) {
+            $errors['details.invoice_id'] = 'Select the invoice.';
+        } elseif ($user && (int) $invoice->user_id !== (int) $user->id) {
+            $errors['details.invoice_id'] = 'This invoice does not belong to the selected customer.';
+        } elseif (! CreditMemoEligibilityService::isCompleted($invoice)) {
+            $errors['details.invoice_id'] = 'Only completed (paid) invoices can be credited.';
         }
-        $credit = $order ? app(CreditMemoEligibilityService::class)->forOrder($order) : null;
-        $invoiceNumber = trim((string) ($d['invoice_number'] ?? ''));
-        $invoice = $credit ? collect($credit['invoices'])->firstWhere('number', $invoiceNumber) : null;
-        if ($invoiceNumber === '') {
-            $errors['details.invoice_number'] = 'Select the invoice.';
-        } elseif ($credit && ! $invoice) {
-            $errors['details.invoice_number'] = 'This invoice does not belong to the selected order or customer.';
-        }
+        $credit = $invoice && empty($errors['details.invoice_id']) ? app(CreditMemoEligibilityService::class)->forInvoice($invoice) : null;
         foreach (['credit_date' => 'Credit date', 'expiration_date' => 'Credit expiration date'] as $k => $label) {
             if (empty($d[$k]) || strtotime((string) $d[$k]) === false) {
                 $errors["details.$k"] = "$label is required.";
@@ -493,6 +494,7 @@ class SalesDocumentController extends Controller
             $errors['details.description'] = 'Describe why this credit is issued.';
         }
 
+        // Credited items are optional: a plain amount can be credited on the invoice.
         $items = $credit ? $this->cleanCreditItems((array) ($p['items'] ?? []), $credit, $errors) : [];
 
         $s = (array) ($p['summary'] ?? []);
@@ -501,40 +503,45 @@ class SalesDocumentController extends Controller
         $shipping = $includeShipping && $credit ? $credit['shipping'] : 0.0;
         $other = $includeOther ? max(0, round((float) ($s['other_amount'] ?? 0), 2)) : 0.0;
         if ($credit && $other > $credit['other_charges']) {
-            $errors['summary.other_amount'] = 'Other charges left to credit on this order: $' . number_format($credit['other_charges'], 2) . '.';
+            $errors['summary.other_amount'] = 'Other charges left to credit on this invoice: $' . number_format($credit['other_charges'], 2) . '.';
         }
 
-        // The customer paid the item prices less the order discount, so that is what can be credited.
+        // The customer paid the item prices less the invoice discount, so that is what the items are worth.
         $itemSubtotal = round(array_sum(array_column($items, 'line_total')), 2);
         $discountRate = $credit['discount_rate'] ?? 0;
         $discount = round($itemSubtotal * $discountRate, 2);
         $tax = round(array_sum(array_map(fn ($i) => $i['line_total'] * (1 - $discountRate) * ($i['tax_rate'] ?? 0) / 100, $items)), 2);
-        $limit = min($credit['remaining'] ?? 0, $invoice['remaining'] ?? 0);
-        $eligible = round(min($itemSubtotal - $discount + $tax + $shipping + $other, $limit), 2);
+        $limit = (float) ($credit['remaining'] ?? 0);
+        $requested = round($itemSubtotal - $discount + $tax + $shipping + $other, 2);
+        // Items / charges picked: their value (never above what is left). Nothing picked: what is left on the invoice.
+        $eligible = round($requested > 0 ? min($requested, $limit) : $limit, 2);
         $amount = round((float) ($d['credit_amount'] ?? 0), 2);
-        if ($credit && $invoice && $limit <= 0) {
+        if ($credit && $limit <= 0) {
             $errors['details.credit_amount'] = 'Nothing is left to credit on this invoice.';
         } elseif ($amount <= 0) {
             $errors['details.credit_amount'] = 'Credit amount must be above 0.';
-        } elseif ($amount > $eligible) {
-            $errors['details.credit_amount'] = 'Credit amount cannot be more than the total eligible credit ($' . number_format($eligible, 2) . ').';
+        } elseif ($credit && $amount > $limit) {
+            $errors['details.credit_amount'] = 'Credit amount cannot be more than what is left on the invoice ($' . number_format($limit, 2) . ').';
         }
 
         if ($errors) {
             throw ValidationException::withMessages($errors);
         }
 
+        $id = $invoice->details;
+
         return [
             'status' => 'issued',
             'user_id' => $user->id,
-            'order_id' => $order->id,
+            'order_id' => null,
             'customer' => $this->customerPayload($user),
             'details' => [
-                'order_number' => $order->order_number,
-                'order_date' => optional($order->order_date ?: $order->created_at)->toDateString(),
-                'order_status' => OrderStatus::label($order->status),
-                'invoice_number' => $invoice['number'],
-                'invoice_total' => $invoice['total'],
+                'invoice_id' => $invoice->id,
+                'invoice_number' => $invoice->number,
+                'invoice_total' => round((float) $invoice->total, 2),
+                'invoice_date' => $id['invoice_date'] ?? null,
+                'invoice_status' => 'Paid',
+                'order_number' => $id['source_order_number'] ?? null,
                 'credit_date' => $d['credit_date'],
                 'expiration_date' => $d['expiration_date'],
                 'reason' => $d['reason'],
@@ -542,7 +549,7 @@ class SalesDocumentController extends Controller
             ],
             'items' => $items,
             'charges' => ['include_shipping' => $includeShipping, 'shipping' => $shipping, 'include_other' => $includeOther, 'other' => $other],
-            'totals' => ['item_subtotal' => $itemSubtotal, 'discount' => $discount, 'tax' => $tax, 'eligible' => $eligible, 'total' => $amount],
+            'totals' => ['item_subtotal' => $itemSubtotal, 'discount' => $discount, 'tax' => $tax, 'eligible' => max($eligible, $amount), 'total' => $amount],
             'total' => $amount,
         ];
     }
@@ -588,17 +595,17 @@ class SalesDocumentController extends Controller
         return $items;
     }
 
-    /** Credited items must be products of the order: name, product and image come from it, quantity and price cannot go above it. */
+    /** Credited items must be lines of the invoice: name, product and image come from it, quantity and price cannot go above it. */
     private function cleanCreditItems(array $rows, array $credit, array &$errors): array
     {
-        $orderItems = collect($credit['items'])->keyBy('id');
+        $lines = collect($credit['items'])->keyBy('id');
         $taxes = collect($credit['tax_types'])->keyBy('value');
         $seen = [];
         $items = [];
         foreach (array_values($rows) as $i => $row) {
-            $source = $orderItems->get((int) ($row['order_item_id'] ?? 0));
+            $source = $lines->get((int) ($row['invoice_line'] ?? 0));
             if (! $source) {
-                $errors["items.$i.name"] = 'Choose a product from the order.';
+                $errors["items.$i.name"] = 'Choose a product from the invoice.';
                 continue;
             }
             $qty = (float) ($row['qty'] ?? 0);
@@ -615,7 +622,7 @@ class SalesDocumentController extends Controller
             } elseif ($price <= 0) {
                 $errors["items.$i.unit_price"] = 'Unit price must be above 0.';
             } elseif ($price > $source['unit_price']) {
-                $errors["items.$i.unit_price"] = 'Unit price cannot be more than the order price ($' . number_format($source['unit_price'], 2) . ').';
+                $errors["items.$i.unit_price"] = 'Unit price cannot be more than the invoice price ($' . number_format($source['unit_price'], 2) . ').';
             } elseif ($line > $source['remaining_amount']) {
                 $errors["items.$i.unit_price"] = 'Only $' . number_format($source['remaining_amount'], 2) . ' is left to credit on this product.';
             }
@@ -625,7 +632,7 @@ class SalesDocumentController extends Controller
                 $errors["items.$i.tax_type"] = 'Choose a tax type.';
             }
             $items[] = [
-                'order_item_id' => $source['id'],
+                'invoice_line' => $source['id'],
                 'product_id' => $source['product_id'],
                 'name' => mb_substr($source['name'], 0, 200),
                 'description' => mb_substr((string) ($row['description'] ?? ''), 0, 2000),
@@ -635,9 +642,6 @@ class SalesDocumentController extends Controller
                 'tax_type' => $tax['value'] ?? null,
                 'line_total' => $line,
             ] + ($tax ? ['tax_label' => $tax['label'], 'tax_short' => $tax['short'], 'tax_rate' => (float) $tax['rate']] : []);
-        }
-        if (! $rows) {
-            $errors['items'] = 'Add at least one item.';
         }
 
         return $items;
@@ -821,14 +825,17 @@ class SalesDocumentController extends Controller
         }
     }
 
-    private function orderPayload(EcommerceOrder $order): array
+    private function invoicePayload(SalesDocument $doc): array
     {
+        $d = $doc->details ?? [];
+
         return [
-            'id' => $order->id,
-            'order_number' => $order->order_number,
-            'order_date' => optional($order->order_date ?: $order->created_at)->toDateString(),
-            'status' => OrderStatus::label($order->status),
-            'credit' => app(CreditMemoEligibilityService::class)->forOrder($order),
+            'id' => $doc->id,
+            'number' => $doc->number,
+            'date' => $d['invoice_date'] ?? optional($doc->created_at)->toDateString(),
+            'status' => 'Paid',
+            'related_order' => $d['source_order_number'] ?? null,
+            'credit' => app(CreditMemoEligibilityService::class)->forInvoice($doc),
         ];
     }
 

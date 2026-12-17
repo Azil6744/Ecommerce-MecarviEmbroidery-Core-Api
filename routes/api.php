@@ -708,6 +708,36 @@ Route::prefix('v1')->group(function () {
         Route::post('/customer/reported-products/{id}/reply', [\App\Http\Controllers\Api\Customer\ReportedProductController::class, 'reply']);
     });
 
+    // Live Chat: website widget (public; a browser only reaches its own chat via its visitor token)
+    Route::get('/live-chat/settings', [\App\Http\Controllers\Api\LiveChatVisitorController::class, 'settings']);
+    Route::prefix('live-chat/visitor')->middleware('throttle:240,1')->group(function () {
+        Route::post('/conversations', [\App\Http\Controllers\Api\LiveChatVisitorController::class, 'start']);
+        Route::get('/conversations/{publicId}', [\App\Http\Controllers\Api\LiveChatVisitorController::class, 'show']);
+        Route::patch('/conversations/{publicId}', [\App\Http\Controllers\Api\LiveChatVisitorController::class, 'update']);
+        Route::post('/conversations/{publicId}/messages', [\App\Http\Controllers\Api\LiveChatVisitorController::class, 'send'])->middleware('throttle:30,1');
+    });
+
+    // Live Chat: admin page + popups
+    Route::prefix('admin/live-chat')->middleware(['central.auth', 'admin.only'])->group(function () {
+        $c = \App\Http\Controllers\Api\Admin\AdminLiveChatController::class;
+        Route::get('/options', [$c, 'options']);
+        Route::get('/quick-replies', [$c, 'quickReplies']);
+        Route::put('/quick-replies', [$c, 'saveQuickReplies']);
+        Route::put('/settings', [$c, 'saveSettings']);
+        Route::get('/conversations', [$c, 'index']);
+        Route::get('/conversations/{id}', [$c, 'show']);
+        Route::post('/conversations/{id}/read', [$c, 'read']);
+        Route::post('/conversations/{id}/messages', [$c, 'send']);
+        Route::post('/conversations/{id}/typing', [$c, 'typing']);
+        Route::post('/conversations/{id}/end', [$c, 'end']);
+        Route::post('/conversations/{id}/assign', [$c, 'assign']);
+        Route::put('/conversations/{id}/customer', [$c, 'updateCustomer']);
+        Route::post('/conversations/{id}/notes', [$c, 'storeNote']);
+        Route::post('/conversations/{id}/ban', [$c, 'ban']);
+        Route::post('/conversations/{id}/unban', [$c, 'unban']);
+        Route::post('/conversations/{id}/transcript', [$c, 'transcript']);
+    });
+
     // Admin Reported Products APIs (admins only)
     Route::middleware(['central.auth', 'admin.only'])->group(function () {
         Route::get('/admin/product-reports', [ProductReportController::class, 'index']);
@@ -1168,8 +1198,8 @@ Route::prefix('v1')->group(function () {
         Route::get('/admin/sales-documents/options', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'options']);
         Route::get('/admin/sales-documents/customers', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'customers']);
         Route::get('/admin/sales-documents/products', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'products']);
-        Route::get('/admin/sales-documents/customers/{userId}/orders', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'customerOrders']);
-        Route::get('/admin/sales-documents/orders/{id}', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'order']);
+        Route::get('/admin/sales-documents/customers/{userId}/invoices', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'customerInvoices']);
+        Route::get('/admin/sales-documents/invoices/{id}', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'invoice'])->whereNumber('id');
         Route::post('/admin/sales-documents', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'store']);
         Route::get('/admin/sales-documents/{id}', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'show'])->whereNumber('id');
         Route::put('/admin/sales-documents/{id}/payment-status', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'updatePaymentStatus'])->whereNumber('id');
@@ -3389,6 +3419,7 @@ require base_path('routes/ecommerce.php');
 Route::prefix('admin/order-intakes')->middleware(['central.auth:optional'])->group(function () {
     Route::get('/', [\App\Http\Controllers\Api\Admin\AdminOrderIntakeController::class, 'index']);
     Route::post('/', [\App\Http\Controllers\Api\Admin\AdminOrderIntakeController::class, 'store']);
+    Route::get('/options', [\App\Http\Controllers\Api\Admin\AdminOrderIntakeController::class, 'options']);
     Route::get('/{id}', [\App\Http\Controllers\Api\Admin\AdminOrderIntakeController::class, 'show']);
     Route::put('/{id}', [\App\Http\Controllers\Api\Admin\AdminOrderIntakeController::class, 'update']);
     Route::delete('/{id}', [\App\Http\Controllers\Api\Admin\AdminOrderIntakeController::class, 'destroy']);

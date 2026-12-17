@@ -60,7 +60,7 @@ class ProductReportController extends Controller
 
     public function index(Request $request)
     {
-        $query = ProductReport::query();
+        $query = ProductReport::query()->with('product');
 
         if ($request->filled('status') && ! in_array($request->input('status'), ['All', 'all', 'All Status'], true)) {
             $query->where('status', $request->input('status'));
@@ -77,7 +77,9 @@ class ProductReportController extends Controller
                   ->orWhere('product_name', 'like', "%{$search}%")
                   ->orWhere('customer_name', 'like', "%{$search}%")
                   ->orWhere('customer_email', 'like', "%{$search}%")
-                  ->orWhere('issue', 'like', "%{$search}%");
+                  ->orWhere('issue', 'like', "%{$search}%")
+                  ->orWhere('order_number', 'like', "%{$search}%")
+                  ->orWhere('description', 'like', "%{$search}%");
             });
         }
 
@@ -489,6 +491,22 @@ class ProductReportController extends Controller
         ], 201);
     }
 
+    /** @var array<string, EcommerceOrder|null> orders already looked up in this request */
+    private static array $orderCache = [];
+
+    private static function orderFor(?string $orderNumber): ?EcommerceOrder
+    {
+        $number = trim((string) $orderNumber);
+        if ($number === '' || $number === 'N/A') {
+            return null;
+        }
+        if (! array_key_exists($number, self::$orderCache)) {
+            self::$orderCache[$number] = EcommerceOrder::where('order_number', $number)->first();
+        }
+
+        return self::$orderCache[$number];
+    }
+
     public static function transformReport(ProductReport $report): array
     {
         $images = $report->product_images;
@@ -514,7 +532,10 @@ class ProductReportController extends Controller
             return $clean;
         };
 
-        $resolvedProductImage = $resolveUrl($report->product_image);
+        // The card's main photo is the catalog product image (as in the mockup);
+        // the customer's uploads stay in productImages as the thumbnails.
+        $catalogImage = $report->product_id ? optional($report->product)->image_url : null;
+        $resolvedProductImage = $catalogImage ?: $resolveUrl($report->product_image);
         $resolvedImages = array_map($resolveUrl, $images);
 
         $adminFeedback = $report->admin_feedback;
@@ -551,6 +572,24 @@ class ProductReportController extends Controller
         $customerName = $report->customer_name ?? ($report->user ? $report->user->name : 'Customer');
         $customerEmail = $report->customer_email ?? ($report->user ? $report->user->email : '');
         $customerPhone = $report->customer_phone ?? '';
+
+        // The card shows the customer's address and phone: taken from the reported order
+        // (shipping, else billing), with the account's phone as the last fallback.
+        $order = self::orderFor($report->order_number);
+        $customerAddress = $order
+            ? \App\Support\AddressLines::from($order->shipping_address ?: $order->billing_address)
+            : [];
+        if ($customerPhone === '' || $customerPhone === null) {
+            $customerPhone = (string) ($order->customer_phone ?? optional($report->user)->phone ?? '');
+        }
+        $orderDate = $order && $order->order_date
+            ? $order->order_date->format('M d, Y')
+            : ($report->purchase_date ?? $createdDateFormatted);
+        try {
+            $orderDate = \Illuminate\Support\Carbon::parse($orderDate)->format('M d, Y');
+        } catch (\Throwable $e) {
+            // keep the stored text
+        }
 
         return [
             // Standard snake_case
@@ -593,7 +632,8 @@ class ProductReportController extends Controller
             'productName' => $report->product_name ?? ($report->product ? $report->product->name : 'Product'),
             'productImage' => $resolvedProductImage,
             'orderNumber' => $report->order_number ?? 'N/A',
-            'orderDate' => $report->purchase_date ?? $createdDateFormatted,
+            'orderDate' => $orderDate,
+            'customerAddress' => $customerAddress,
             'categorySub' => $report->category ?? 'Customer Submission',
             'categoryColor' => 'text-amber-700 dark:text-amber-400',
             'categoryBg' => 'bg-amber-100 dark:bg-amber-950/60',

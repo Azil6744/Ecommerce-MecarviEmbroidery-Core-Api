@@ -17,10 +17,15 @@ class EcommerceConversationMessage extends Model
         'attachment_path',
         'attachment_name',
         'read_at',
+        'attachments',
     ];
+
+    /** A new or edited message bumps the conversation's updated_at, which the live "sync" check watches. */
+    protected $touches = ['conversation'];
 
     protected $casts = [
         'read_at' => 'datetime',
+        'attachments' => 'array',
     ];
 
     public function conversation()

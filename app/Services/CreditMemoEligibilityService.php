@@ -2,141 +2,110 @@
 
 namespace App\Services;
 
-use App\Http\Controllers\Api\Admin\SalesDocumentController;
-use App\Models\EcommerceOrder;
 use App\Models\SalesDocument;
-use App\Support\OrderStatus;
 
 /**
- * What can still be credited on an order (admin "Issue Credit Memo").
- * The credit can never be more than the invoice total, less what was already credited or refunded.
+ * What can still be credited on a sales invoice (admin "Issue Credit Memo").
+ * Credit memos are for invoices only (store orders use returns / replacements), and only for
+ * completed (paid) invoices. The credit can never be more than the invoice total less earlier credits.
  */
 class CreditMemoEligibilityService
 {
-    private const PAID = ['paid', 'partially_paid', 'refunded', 'partially_refunded'];
+    /** Invoice statuses that count as completed. */
+    public const COMPLETED = ['paid'];
 
-    public function forOrder(EcommerceOrder $order): array
+    public static function isCompleted(SalesDocument $invoice): bool
     {
-        $order->loadMissing(['items.product', 'transactions', 'returns']);
-        $memos = SalesDocument::query()->where('type', 'credit_memo')
-            ->where(fn ($q) => $q->where('order_id', $order->id)->when($order->user_id, fn ($w) => $w->orWhere('user_id', $order->user_id)))
-            ->get();
-        $orderMemos = $memos->where('order_id', $order->id);
+        return $invoice->type === 'invoice' && in_array($invoice->status, self::COMPLETED, true);
+    }
 
-        $total = round((float) $order->total_amount, 2);
-        $shipping = round((float) $order->shipping_amount, 2);
-        $tax = round((float) $order->tax_amount, 2);
-        $itemsTotal = round((float) $order->items->sum(fn ($i) => (float) $i->unit_price * (int) $i->quantity), 2);
-        $discount = min($itemsTotal, round((float) $order->discount_amount, 2)); // already includes the membership discount
-        // Charges inside the order total that have no field of their own (packaging, turnaround, tip…).
-        $other = round($total - ($itemsTotal - $discount + $shipping + $tax), 2);
-        if ($other < 0) {
-            $discount = min($itemsTotal, round($discount - $other, 2));
-            $other = 0.0;
-        }
+    /** Credit memos already issued against this invoice. */
+    public static function memosFor(SalesDocument $invoice)
+    {
+        return SalesDocument::query()->where('type', 'credit_memo')
+            ->where(fn ($q) => $q->where('details->invoice_id', (string) $invoice->id)
+                ->orWhere(fn ($w) => $w->whereNull('order_id')->where('details->invoice_number', $invoice->number)))
+            ->get();
+    }
+
+    public function forInvoice(SalesDocument $invoice): array
+    {
+        $memos = self::memosFor($invoice);
+        $lines = array_values((array) ($invoice->items ?? []));
+        $totals = (array) ($invoice->totals ?? []);
+        $charges = (array) ($invoice->charges ?? []);
+
+        $total = round((float) $invoice->total, 2);
+        $subtotal = round((float) ($totals['subtotal'] ?? array_sum(array_map(fn ($l) => (float) ($l['line_total'] ?? 0), $lines))), 2);
+        $discount = min($subtotal, round((float) ($totals['discount'] ?? 0), 2));
+        $shipping = round((float) ($totals['shipping'] ?? $charges['shipping'] ?? 0), 2);
+        $other = round((float) ($totals['extra_charges'] ?? 0), 2);
 
         // What earlier memos took. A memo issued for less than its eligible credit only used that share of each line.
         $usedItems = [];
         $usedShipping = $usedOther = 0.0;
-        foreach ($orderMemos as $memo) {
+        foreach ($memos as $memo) {
             $eligible = (float) ($memo->totals['eligible'] ?? 0);
             $share = $eligible > 0 ? min(1, (float) $memo->total / $eligible) : 1;
             $usedShipping += (float) ($memo->charges['shipping'] ?? 0) * $share;
             $usedOther += (float) ($memo->charges['other'] ?? 0) * $share;
             foreach ((array) $memo->items as $line) {
-                // Memos made before order_item_id was stored are matched by product.
-                $source = ! empty($line['order_item_id'])
-                    ? $order->items->firstWhere('id', $line['order_item_id'])
-                    : $order->items->first(fn ($i) => (int) $i->product_id === (int) ($line['product_id'] ?? 0) && $i->product_name === ($line['name'] ?? ''));
-                if ($source) {
-                    $usedItems[$source->id] = ($usedItems[$source->id] ?? 0) + (float) ($line['line_total'] ?? 0) * $share;
+                if (! empty($line['invoice_line'])) {
+                    $usedItems[(int) $line['invoice_line']] = ($usedItems[(int) $line['invoice_line']] ?? 0) + (float) ($line['line_total'] ?? 0) * $share;
                 }
             }
         }
 
-        $credited = round((float) $orderMemos->sum('total'), 2);
-        $refunded = $this->refunded($order, $total);
-        $payment = strtolower((string) $order->payment_status);
-        $void = OrderStatus::normalize((string) $order->status) === OrderStatus::CANCELLED && ! in_array($payment, self::PAID, true);
-        $remaining = $void ? 0.0 : max(0, round($total - $credited - $refunded, 2));
+        $credited = round((float) $memos->sum('total'), 2);
+        $remaining = self::isCompleted($invoice) ? max(0, round($total - $credited, 2)) : 0.0;
 
-        $taxable = $itemsTotal - $discount;
-        [$taxTypes, $defaultTax] = $this->taxTypes($taxable > 0 ? $tax / $taxable * 100 : 0);
+        // One tax for the whole invoice, or each line's own tax (as saved with the invoice).
+        $wholeTax = ($charges['tax_type'] ?? 'items') !== 'items' ? (string) $charges['tax_type'] : null;
+        [$taxTypes, $defaultTax] = $this->taxTypes($lines, $charges, $wholeTax);
 
         return [
             'invoice_total' => $total,
             'credited' => $credited,
-            'refunded' => $refunded,
             'remaining' => $remaining,
-            'void' => $void,
-            'discount_rate' => $itemsTotal > 0 ? round($discount / $itemsTotal, 8) : 0,
+            'discount_rate' => $subtotal > 0 ? round($discount / $subtotal, 8) : 0,
             'shipping' => max(0, round($shipping - $usedShipping, 2)),
             'other_charges' => max(0, round($other - $usedOther, 2)),
             'tax_types' => $taxTypes,
             'default_tax' => $defaultTax,
-            'invoices' => $this->invoices($order, $total, $remaining, $memos),
-            'items' => $order->items->map(function ($i) use ($usedItems) {
-                $price = round((float) $i->unit_price, 2);
-                $left = max(0, round($price * (int) $i->quantity - ($usedItems[$i->id] ?? 0), 2));
+            'items' => array_map(function ($l, $idx) use ($usedItems, $wholeTax, $defaultTax) {
+                $id = $idx + 1; // invoice lines have no id of their own: the line number is used
+                $qty = (float) ($l['qty'] ?? 0);
+                $price = round((float) ($l['unit_price'] ?? 0), 2);
+                $left = max(0, round((float) ($l['line_total'] ?? $qty * $price) - ($usedItems[$id] ?? 0), 2));
 
                 return [
-                    'id' => $i->id,
-                    'product_id' => $i->product_id,
-                    'name' => (string) $i->product_name,
-                    'description' => trim(strip_tags((string) ($i->product?->short_description ?? ''))),
-                    'image' => SalesDocumentController::itemImage($i),
-                    'qty' => (int) $i->quantity,
+                    'id' => $id,
+                    'product_id' => $l['product_id'] ?? null,
+                    'name' => (string) ($l['name'] ?? ''),
+                    'description' => (string) ($l['description'] ?? ''),
+                    'image' => $l['image'] ?? null,
+                    'qty' => $qty,
                     'unit_price' => $price,
+                    'tax_type' => $wholeTax ?? ($l['tax_type'] ?? $defaultTax),
                     'remaining_amount' => $left,
-                    'remaining_qty' => $price > 0 ? min((int) $i->quantity, (int) ceil(round($left / $price, 4))) : 0,
+                    'remaining_qty' => $price > 0 ? (int) min(ceil($qty), ceil(round($left / $price, 4))) : 0,
                 ];
-            })->values()->all(),
+            }, $lines, array_keys($lines)),
         ];
     }
 
-    private function refunded(EcommerceOrder $order, float $total): float
+    /** Tax Configuration rates plus the taxes saved on the invoice (they stay valid after a rate changed). */
+    private function taxTypes(array $lines, array $charges, ?string $wholeTax): array
     {
-        if (strtolower((string) $order->payment_status) === 'refunded') {
-            return $total;
-        }
-        $returns = (float) $order->returns->whereNotNull('refunded_at')->sum('refund_amount');
-        $transactions = (float) $order->transactions->sum('refunded_amount');
-
-        return round(min($total, max($returns, $transactions)), 2);
-    }
-
-    /** The order's own invoice first, then the customer's sales invoices that are not tied to another order. */
-    private function invoices(EcommerceOrder $order, float $total, float $remaining, $memos): array
-    {
-        $list = [['number' => 'INV-' . $order->order_number, 'total' => $total, 'remaining' => $remaining]];
-        if (! $order->user_id) {
-            return $list;
-        }
-        $sales = SalesDocument::query()->where('type', 'invoice')->where('user_id', $order->user_id)->where('status', '!=', 'cancelled')->orderByDesc('id')->limit(100)->get();
-        foreach ($sales as $doc) {
-            $source = $doc->details['source_order_number'] ?? null;
-            if ($source && $source !== $order->order_number) {
-                continue;
-            }
-            $used = (float) $memos->filter(fn ($m) => ($m->details['invoice_number'] ?? null) === $doc->number)->sum('total');
-            $list[] = ['number' => $doc->number, 'total' => round((float) $doc->total, 2), 'remaining' => max(0, round((float) $doc->total - $used, 2))];
-        }
-
-        return $list;
-    }
-
-    /** Tax Configuration rates plus the order's own rate when it is none of them; new items start on the rate the order was charged. */
-    private function taxTypes(float $rate): array
-    {
-        $types = AdminFormOptions::taxTypes();
-        foreach ($types as $t) {
-            if (abs($t['rate'] - $rate) < 0.05) {
-                return [$types, $t['value']];
+        $saved = [];
+        foreach ([...$lines, $charges] as $r) {
+            if (! empty($r['tax_type']) && isset($r['tax_label'])) {
+                $saved[] = ['value' => $r['tax_type'], 'label' => $r['tax_label'], 'short' => $r['tax_short'] ?? $r['tax_label'], 'rate' => (float) ($r['tax_rate'] ?? 0)];
             }
         }
-        $shown = rtrim(rtrim(number_format($rate, 2), '0'), '.');
-        $types[] = ['value' => 'order_tax', 'label' => "Order Tax ({$shown}%)", 'short' => "Order Tax {$shown}%", 'rate' => round($rate, 6)];
+        $types = collect([...$saved, ...AdminFormOptions::taxTypes(), ...AdminFormOptions::LEGACY_TAXES])->unique('value')->values()->all();
+        $default = $wholeTax ?? ($lines[0]['tax_type'] ?? ($types[0]['value'] ?? 'none'));
 
-        return [$types, 'order_tax'];
+        return [$types, $default];
     }
 }

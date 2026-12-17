@@ -58,6 +58,7 @@ class AdminReviewController extends Controller
         $perPage = (int) $request->get('per_page', 50);
         $reviews = $query->latest('id')->paginate($perPage);
         $reviews->getCollection()->each->makeVisible(EcommerceReview::PRIVATE_FIELDS);
+        $this->attachHistory($reviews->getCollection());
 
         $res = $reviews->toArray();
         $res['stats'] = $stats;
@@ -99,10 +100,42 @@ class AdminReviewController extends Controller
     }
 
     /**
+     * Review History for the admin Review Details popup: the status changes admins made,
+     * oldest first, read from the moderation activity log.
+     */
+    protected function attachHistory($reviews): void
+    {
+        $ids = $reviews->pluck('id')->filter()->all();
+        if (empty($ids) || ! Schema::hasTable('moderation_activity_logs')) {
+            return;
+        }
+
+        $logs = ModerationActivityLog::query()
+            ->where('feature', ModerationActivityLog::FEATURE_REVIEW)
+            ->where('subject_type', 'review')
+            ->whereIn('subject_id', $ids)
+            ->where('action', 'like', 'status_%')
+            ->orderBy('created_at')
+            ->orderBy('id')
+            ->get(['subject_id', 'action', 'admin_name', 'created_at'])
+            ->groupBy('subject_id');
+
+        foreach ($reviews as $review) {
+            $review->setAttribute('history', ($logs->get($review->id) ?? collect())->map(fn ($log) => [
+                'status' => substr((string) $log->action, 7),
+                'admin_name' => $log->admin_name,
+                'at' => optional($log->created_at)->toIso8601String(),
+            ])->values()->all());
+        }
+    }
+
+    /**
      * Show review details
      */
     public function show(EcommerceReview $review)
     {
+        $this->attachHistory(collect([$review]));
+
         return response()->json($review->makeVisible(EcommerceReview::PRIVATE_FIELDS)->load([
             'product.category',
             'user' => function ($q) {

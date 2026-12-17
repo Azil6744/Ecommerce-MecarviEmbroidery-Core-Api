@@ -1632,8 +1632,8 @@ class AdminUserProfileController extends Controller
                     'open' => 'bg-rose-500/10 text-rose-400 border-rose-500/20',
                 ];
 
-                $st = strtolower($dsp->status);
-                $statusColor = $statusColors[$st] ?? 'bg-amber-500/10 text-amber-400 border-amber-500/20';
+                $st = self::disputeBucket($dsp->status);
+                $statusColor = $statusColors[str_replace('_', ' ', $st)] ?? 'bg-amber-500/10 text-amber-400 border-amber-500/20';
 
                 $dItems = is_array($dsp->items) ? $dsp->items : [];
                 $itemsCount = 0;
@@ -1670,17 +1670,19 @@ class AdminUserProfileController extends Controller
                     'product_image' => $thumb,
                     'items_count' => $itemsCount,
                     'reason' => $dsp->dispute_type_name ?: ($dsp->type ?: 'Order Dispute'),
-                    'status_key' => in_array($st, ['resolved']) ? 'resolved' : (in_array($st, ['closed']) ? 'closed' : (in_array($st, ['under review', 'under_review', 'in_progress', 'in progress']) ? 'under_review' : 'open')),
+                    'status_key' => $st,
                 ];
             });
 
             $totalCount = $disputes->count();
-            $closedCount = $disputes->filter(fn ($d) => strtolower((string) $d->status) === 'closed')->count();
-            $lifetimeRefund = (float) $disputes->filter(fn ($d) => in_array(strtolower((string) $d->status), ['resolved', 'closed']))->sum('amount');
-            $openCount = $disputes->whereIn('status', ['OPEN', 'open'])->count();
-            $underReviewCount = $disputes->whereIn('status', ['UNDER REVIEW', 'under review', 'in_progress'])->count();
-            $resolvedCount = $disputes->whereIn('status', ['RESOLVED', 'resolved', 'CLOSED', 'closed'])->count();
-            $currentAmount = $disputes->whereIn('status', ['OPEN', 'open', 'UNDER REVIEW', 'under review'])->sum('amount');
+            // Statuses are bucketed case-insensitively (admin Disputes uses 9 statuses, older rows are upper-case).
+            $bucket = fn ($d) => self::disputeBucket($d->status);
+            $closedCount = $disputes->filter(fn ($d) => $bucket($d) === 'closed')->count();
+            $lifetimeRefund = (float) $disputes->filter(fn ($d) => in_array($bucket($d), ['resolved', 'closed'], true))->sum('amount');
+            $openCount = $disputes->filter(fn ($d) => $bucket($d) === 'open')->count();
+            $underReviewCount = $disputes->filter(fn ($d) => $bucket($d) === 'under_review')->count();
+            $resolvedCount = $disputes->filter(fn ($d) => in_array($bucket($d), ['resolved', 'closed'], true))->count();
+            $currentAmount = $disputes->filter(fn ($d) => in_array($bucket($d), ['open', 'under_review'], true))->sum('amount');
             $lifetimeDisputed = $disputes->sum('amount');
 
             $statusCounts = [
@@ -1736,6 +1738,8 @@ class AdminUserProfileController extends Controller
             $formatted = $reports->map(function ($rpt) {
                 $statusColors = [
                     'action taken' => 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20',
+                    'resolved' => 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20',
+                    'dismissed' => 'bg-neutral-500/10 text-neutral-400 border-neutral-500/20',
                     'under review' => 'bg-amber-500/10 text-amber-400 border-amber-500/20',
                     'no violation' => 'bg-neutral-500/10 text-neutral-400 border-neutral-500/20',
                 ];
@@ -1757,12 +1761,14 @@ class AdminUserProfileController extends Controller
 
             $total = $reports->count();
             $underReview = $reports->whereIn('status', ['UNDER REVIEW', 'under review', 'pending'])->count();
-            $actionTaken = $reports->whereIn('status', ['ACTION TAKEN', 'action taken'])->count();
-            $noViolation = $reports->whereIn('status', ['NO VIOLATION', 'no violation'])->count();
+            // Resolved / Dismissed are the real report statuses; the old demo names still count.
+            $statusIs = fn (array $names) => $reports->filter(fn ($r) => in_array(strtolower((string) $r->status), $names, true))->count();
+            $actionTaken = $statusIs(['resolved', 'action taken']);
+            $noViolation = $statusIs(['dismissed', 'no violation']);
 
             $reportKey = function ($row) {
                 $s = strtolower((string) ($row['status'] ?? ''));
-                if (str_contains($s, 'action')) return 'action_taken';
+                if (str_contains($s, 'action') || str_contains($s, 'resolved')) return 'action_taken';
                 if (str_contains($s, 'no') || str_contains($s, 'violation') || str_contains($s, 'dismiss')) return 'no_violation';
                 return 'under_review';
             };
@@ -2132,5 +2138,18 @@ class AdminUserProfileController extends Controller
         } catch (\Throwable $e) {
             return response()->json(['success' => false, 'message' => $e->getMessage()], 500);
         }
+    }
+
+    /** The profile Disputes tab's 4 groups for any dispute status, in any letter case. */
+    private static function disputeBucket(?string $status): string
+    {
+        $s = strtolower(trim(str_replace('_', ' ', (string) $status)));
+
+        return match (true) {
+            in_array($s, ['resolved', 'completed'], true) => 'resolved',
+            in_array($s, ['closed', 'denied', 'cancelled', 'canceled'], true) => 'closed',
+            in_array($s, ['under review', 'in progress', 'awaiting response', 'awaiting customer response', 'escalated', 'resolution in progress'], true) => 'under_review',
+            default => 'open',
+        };
     }
 }

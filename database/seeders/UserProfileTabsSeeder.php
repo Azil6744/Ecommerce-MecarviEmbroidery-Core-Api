@@ -365,10 +365,10 @@ class UserProfileTabsSeeder extends Seeder
         // 9. Order Disputes
         if (EcommerceDispute::where('user_id', $user->id)->count() === 0) {
             $disputes = [
-                ['dispute_number' => 'DSP-' . $user->id . '-001', 'order_number' => 'ORD-' . $user->id . '-001258', 'type' => 'Wrong Item', 'amount' => 85.00, 'status' => 'OPEN', 'desc' => 'Customer received a different color than what was ordered.', 'days' => 7],
-                ['dispute_number' => 'DSP-' . $user->id . '-002', 'order_number' => 'ORD-' . $user->id . '-001196', 'type' => 'Quality Issue', 'amount' => 65.00, 'status' => 'UNDER REVIEW', 'desc' => 'Customer claims embroidery quality is not as expected.', 'days' => 11],
-                ['dispute_number' => 'DSP-' . $user->id . '-003', 'order_number' => 'ORD-' . $user->id . '-001054', 'type' => 'Late Delivery', 'amount' => 0.00, 'status' => 'RESOLVED', 'desc' => 'Package was delivered later than the promised delivery date.', 'days' => 19],
-                ['dispute_number' => 'DSP-' . $user->id . '-004', 'order_number' => 'ORD-' . $user->id . '-000987', 'type' => 'Damaged Item', 'amount' => 45.00, 'status' => 'CLOSED', 'desc' => 'Item arrived damaged during shipping.', 'days' => 26],
+                ['dispute_number' => 'DSP-' . $user->id . '-001', 'order_number' => 'ORD-' . $user->id . '-001258', 'type' => 'Wrong Item', 'amount' => 85.00, 'status' => 'Open', 'desc' => 'Customer received a different color than what was ordered.', 'days' => 7],
+                ['dispute_number' => 'DSP-' . $user->id . '-002', 'order_number' => 'ORD-' . $user->id . '-001196', 'type' => 'Quality Issue', 'amount' => 65.00, 'status' => 'Under Review', 'desc' => 'Customer claims embroidery quality is not as expected.', 'days' => 11],
+                ['dispute_number' => 'DSP-' . $user->id . '-003', 'order_number' => 'ORD-' . $user->id . '-001054', 'type' => 'Late Delivery', 'amount' => 0.00, 'status' => 'Resolved', 'desc' => 'Package was delivered later than the promised delivery date.', 'days' => 19],
+                ['dispute_number' => 'DSP-' . $user->id . '-004', 'order_number' => 'ORD-' . $user->id . '-000987', 'type' => 'Damaged Item', 'amount' => 45.00, 'status' => 'Denied', 'desc' => 'Item arrived damaged during shipping.', 'days' => 26],
             ];
 
             foreach ($disputes as $dsp) {
@@ -391,12 +391,12 @@ class UserProfileTabsSeeder extends Seeder
         // 10. Product Reports
         if (ProductReport::where('user_id', $user->id)->count() === 0) {
             $reports = [
-                ['code' => 'RPT-' . $user->id . '-000124', 'name' => 'Mecarvi Embroidery Baseball Cap', 'issue' => 'Copyright / Trademark infringement', 'status' => 'UNDER REVIEW', 'days' => 7],
-                ['code' => 'RPT-' . $user->id . '-000123', 'name' => 'Mecarvi Embroidery Hoodie', 'issue' => 'Inappropriate content', 'status' => 'UNDER REVIEW', 'days' => 8],
-                ['code' => 'RPT-' . $user->id . '-000122', 'name' => 'Mecarvi Embroidery Backpack', 'issue' => 'Product not as described', 'status' => 'ACTION TAKEN', 'days' => 10],
-                ['code' => 'RPT-' . $user->id . '-000121', 'name' => 'Mecarvi Embroidery Polo Shirt', 'issue' => 'Low quality / Poor craftsmanship', 'status' => 'ACTION TAKEN', 'days' => 12],
-                ['code' => 'RPT-' . $user->id . '-000120', 'name' => 'Mecarvi Embroidery Duffel Bag', 'issue' => 'Misleading product information', 'status' => 'ACTION TAKEN', 'days' => 15],
-                ['code' => 'RPT-' . $user->id . '-000119', 'name' => 'Mecarvi Embroidery Tote Bag', 'issue' => 'Accidental order / No issue found', 'status' => 'NO VIOLATION', 'days' => 17],
+                ['code' => 'RPT-' . $user->id . '-000124', 'name' => 'Mecarvi Embroidery Baseball Cap', 'issue' => 'Copyright / Trademark infringement', 'status' => 'Under Review', 'days' => 7],
+                ['code' => 'RPT-' . $user->id . '-000123', 'name' => 'Mecarvi Embroidery Hoodie', 'issue' => 'Inappropriate content', 'status' => 'Under Review', 'days' => 8],
+                ['code' => 'RPT-' . $user->id . '-000122', 'name' => 'Mecarvi Embroidery Backpack', 'issue' => 'Product not as described', 'status' => 'Resolved', 'days' => 10],
+                ['code' => 'RPT-' . $user->id . '-000121', 'name' => 'Mecarvi Embroidery Polo Shirt', 'issue' => 'Low quality / Poor craftsmanship', 'status' => 'Resolved', 'days' => 12],
+                ['code' => 'RPT-' . $user->id . '-000120', 'name' => 'Mecarvi Embroidery Duffel Bag', 'issue' => 'Misleading product information', 'status' => 'Resolved', 'days' => 15],
+                ['code' => 'RPT-' . $user->id . '-000119', 'name' => 'Mecarvi Embroidery Tote Bag', 'issue' => 'Accidental order / No issue found', 'status' => 'Dismissed', 'days' => 17],
             ];
 
             foreach ($reports as $rpt) {

@@ -13,7 +13,7 @@ use Illuminate\Validation\Rule;
 
 class EcommerceDisputeController extends Controller
 {
-    private const ALLOWED_STATUSES = ['Open', 'Under Review', 'Awaiting Response', 'Resolved', 'Closed'];
+    private const ALLOWED_STATUSES = EcommerceDispute::STATUSES;
 
     public function index(Request $request)
     {
@@ -104,6 +104,11 @@ class EcommerceDisputeController extends Controller
             'reason' => ['nullable', 'string', 'max:255'],
             'description' => ['nullable', 'string', 'max:5000'],
             'expected_resolution' => ['nullable', 'string', 'max:255'],
+            'category' => ['nullable', 'string', 'max:255'],
+            'related_to' => ['nullable', 'string', 'max:255'],
+            'transaction_id' => ['nullable', 'string', 'max:255'],
+            'transaction_date' => ['nullable', 'date'],
+            'payment_method' => ['nullable', 'string', 'max:255'],
             'items' => ['nullable'],
             'answers' => ['nullable'],
             'status' => ['nullable', Rule::in(self::ALLOWED_STATUSES)],
@@ -236,6 +241,12 @@ class EcommerceDisputeController extends Controller
             'answers' => $answers,
             'amount' => $validated['amount'] ?? 0,
             'evidence' => $evidenceFiles,
+            'reason' => $validated['issue_type'] ?? $validated['reason'] ?? null,
+            'category' => $validated['category'] ?? null,
+            'related_to' => $validated['related_to'] ?? null,
+            'transaction_id' => $validated['transaction_id'] ?? null,
+            'transaction_date' => $validated['transaction_date'] ?? null,
+            'payment_method' => $validated['payment_method'] ?? null,
         ];
 
         if (Schema::hasColumn((new EcommerceDispute)->getTable(), 'email') && $customerEmail) {
@@ -247,6 +258,7 @@ class EcommerceDisputeController extends Controller
         }
 
         $item = EcommerceDispute::create($payload);
+        app(\App\Services\DisputeCaseService::class)->logSubmitted($item);
 
         // Notify customer of new dispute submission & record order status event
         try {
@@ -326,7 +338,7 @@ class EcommerceDisputeController extends Controller
             if (array_key_exists('status', $validated)) {
                 return response()->json(['success' => false, 'message' => 'Only admins can change dispute status'], 403);
             }
-            if (in_array($item->status, ['Resolved', 'Closed'], true)) {
+            if (in_array($item->status, array_merge(['Resolved'], EcommerceDispute::FINAL_STATUSES), true)) {
                 return response()->json(['success' => false, 'message' => 'This dispute is closed and can no longer be edited.'], 422);
             }
             // Customers may only correct their own submission details; never case fields or money.
@@ -348,40 +360,13 @@ class EcommerceDisputeController extends Controller
             $validated['evidence'] = $files;
         }
 
-        $previousStatus = $item->status;
+        $newStatus = $validated['status'] ?? null;
+        unset($validated['status']);
         $item->update($validated);
 
-        if (isset($validated['status']) && $previousStatus !== $validated['status']) {
-            $disputeEventKey = match ($validated['status']) {
-                'Under Review' => 'dispute_under_review',
-                'Awaiting Response' => 'dispute_awaiting_response',
-                'Resolved' => 'dispute_resolved',
-                'Closed' => 'dispute_closed',
-                default => null,
-            };
-
-            if ($disputeEventKey) {
-                try {
-                    if (class_exists(\App\Services\EmailNotificationService::class)) {
-                        // Admin-written notes are what the customer should read in the status email.
-                        $adminNote = $validated['admin_notes'] ?? null;
-                        app(\App\Services\EmailNotificationService::class)->sendDisputeEvent($disputeEventKey, $item, [
-                            'notes' => $adminNote ?: 'Case status updated.',
-                            'resolution_notes' => $adminNote ?: 'The dispute has been resolved.',
-                        ]);
-                    }
-                } catch (\Throwable $e) {
-                    \Illuminate\Support\Facades\Log::error("Failed to notify dispute status update [{$disputeEventKey}]: " . $e->getMessage());
-                }
-
-                if ($item->order && method_exists($item->order, 'recordStatusEvent')) {
-                    $item->order->recordStatusEvent(
-                        'dispute_' . strtolower(str_replace(' ', '_', $validated['status'])),
-                        'Dispute #' . $item->dispute_number . ' status updated to ' . $validated['status'],
-                        $validated['description'] ?? null
-                    );
-                }
-            }
+        // Status changes go through the case service: activity log, order event and customer email.
+        if ($newStatus && $newStatus !== $item->status) {
+            app(\App\Services\DisputeCaseService::class)->changeStatus($item, $newStatus, $user, $validated['admin_notes'] ?? null);
         }
 
         return response()->json([

@@ -31,6 +31,17 @@ class AdminFormOptions
         'contract_document_types' => ['contracts', ['Contract', 'Scope of Work', 'Terms & Conditions', 'Pricing Schedule', 'Addendum', 'Amendment', 'Other']],
         'contract_note_types' => ['contracts', ['General', 'Follow Up', 'Payment Discussion', 'Internal Review', 'Client Request']],
         'contract_contact_methods' => ['contracts', ['Email', 'Phone', 'Meeting', 'Text Message', 'Letter']],
+        'message_categories' => ['messages', ['Shipping & Delivery', 'Product Inquiry', 'Order Modification', 'Artwork & Design', 'Product Availability', 'Billing & Payments', 'Returns & Refunds', 'Account Support', 'General']],
+        'message_priorities' => ['messages', ['Low', 'Medium', 'High', 'Urgent']],
+        'live_chat_departments' => ['live_chat', ['Support', 'Sales', 'Embroidery Orders', 'Quotations', 'Returns', 'Billing', 'General']],
+        'live_chat_ban_reasons' => ['live_chat', ['Abusive or Offensive Language', 'Spam or Advertising', 'Harassment of Staff', 'Fraudulent Activity', 'Repeated Off-topic Messages', 'Other']],
+        'live_chat_ban_types' => ['live_chat', ['Permanent', '24 Hours', '7 Days', '30 Days']],
+        'live_chat_note_types' => ['live_chat', ['General Note', 'Escalation', 'Follow Up', 'Order Issue', 'Billing', 'Complaint']],
+        'live_chat_note_priorities' => ['live_chat', ['Low', 'Normal', 'High', 'Urgent']],
+        'dispute_resolution_types' => ['disputes', ['Refund', 'Waive Charge', 'Credit', 'Account Adjustment', 'Gift Card Resolution', 'Affiliate Adjustment', 'Account Correction', 'Mecarvi Wallet Adjustment', 'Voucher Correction', 'Dispute Denied', 'Other Resolution']],
+        'dispute_resolution_statuses' => ['disputes', ['Pending', 'In Progress', 'Completed', 'On Hold']],
+        'dispute_refund_methods' => ['disputes', ['Original Payment Method', 'Mecarvi Wallet', 'Store Credit', 'Gift Card', 'Bank Transfer', 'Check']],
+        'order_intake_types' => ['order_intake', ['Embroidery', 'Screen Printing', 'DTF Printing', 'Heat Transfer', 'Patches', 'Alteration / Repair', 'Other']],
     ];
 
     /** document type => [group, template kind => variable type]. The text is in extra_data.body. */

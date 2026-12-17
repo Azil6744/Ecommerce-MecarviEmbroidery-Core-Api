@@ -20,6 +20,13 @@ class EcommerceConversation extends Model
         'last_admin_message_at',
         'last_message_at',
         'closed_at',
+        'category',
+        'priority',
+        'department',
+        'assigned_to_id',
+        'created_by_type',
+        'created_by_id',
+        'account_type',
     ];
 
     protected $casts = [
@@ -37,6 +44,27 @@ class EcommerceConversation extends Model
     public function messages()
     {
         return $this->hasMany(EcommerceConversationMessage::class, 'conversation_id');
+    }
+
+    public function notes()
+    {
+        return $this->hasMany(EcommerceConversationNote::class, 'conversation_id')->latest();
+    }
+
+    public function assignee()
+    {
+        return $this->belongsTo(User::class, 'assigned_to_id');
+    }
+
+    public function creator()
+    {
+        return $this->belongsTo(User::class, 'created_by_id');
+    }
+
+    /** Display id shown on the Messages pages, e.g. MSG-104582. */
+    public function getReferenceAttribute(): string
+    {
+        return 'MSG-' . (100000 + (int) $this->id);
     }
 
     public function latestMessage()
