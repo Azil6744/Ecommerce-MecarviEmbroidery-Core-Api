@@ -229,24 +229,6 @@ class SiteSettingController extends Controller
             if ($request->has('charity_donation_enabled')) {
                 $settings->charity_donation_enabled = filter_var($request->input('charity_donation_enabled'), FILTER_VALIDATE_BOOLEAN);
             }
-            if ($request->has('logo') && ! $request->hasFile('logo') && is_string($request->input('logo'))) {
-                $settings->logo = $request->input('logo') ?: null;
-            }
-            if ($request->has('favicon') && ! $request->hasFile('favicon') && is_string($request->input('favicon'))) {
-                $settings->favicon = $request->input('favicon') ?: null;
-            }
-            if ($request->has('login_logo') && ! $request->hasFile('login_logo') && is_string($request->input('login_logo'))) {
-                $settings->login_logo = $request->input('login_logo') ?: null;
-            }
-            if ($request->has('business_panel_logo') && ! $request->hasFile('business_panel_logo') && is_string($request->input('business_panel_logo'))) {
-                $settings->business_panel_logo = $request->input('business_panel_logo') ?: null;
-            }
-            if ($request->has('user_panel_logo') && ! $request->hasFile('user_panel_logo') && is_string($request->input('user_panel_logo'))) {
-                $settings->user_panel_logo = $request->input('user_panel_logo') ?: null;
-            }
-            if ($request->has('email_template_logo') && ! $request->hasFile('email_template_logo') && is_string($request->input('email_template_logo'))) {
-                $settings->email_template_logo = $request->input('email_template_logo') ?: null;
-            }
             $this->handleLogoUpload($request, $settings);
             $this->handleFaviconUpload($request, $settings);
             $this->handleLoginLogoUpload($request, $settings);
@@ -414,21 +396,14 @@ class SiteSettingController extends Controller
             if ($request->has('charity_donation_enabled')) {
                 $settings->charity_donation_enabled = filter_var($request->input('charity_donation_enabled'), FILTER_VALIDATE_BOOLEAN);
             }
-            if ($request->has('logo') && ! $request->hasFile('logo') && is_string($request->input('logo'))) {
-                $settings->logo = $request->input('logo') ?: null;
-            }
-            if ($request->has('favicon') && ! $request->hasFile('favicon') && is_string($request->input('favicon'))) {
-                $settings->favicon = $request->input('favicon') ?: null;
-            }
-            if ($request->has('login_logo') && ! $request->hasFile('login_logo') && is_string($request->input('login_logo'))) {
-                $settings->login_logo = $request->input('login_logo') ?: null;
-            }
             $this->applyButtonFromRequest($request, $settings);
 
             $this->handleLogoUpload($request, $settings);
             $this->handleFaviconUpload($request, $settings);
             $this->handleLoginLogoUpload($request, $settings);
-            $this->applyButtonFromRequest($request, $settings);
+            $this->handleBusinessPanelLogoUpload($request, $settings);
+            $this->handleUserPanelLogoUpload($request, $settings);
+            $this->handleEmailTemplateLogoUpload($request, $settings);
             $settings->save();
 
             if ($request->has('header_links')) {
@@ -675,193 +650,121 @@ class SiteSettingController extends Controller
 
     private function handleLogoUpload(Request $request, SiteSetting $settings): void
     {
-        $file = $request->hasFile('logo') ? $request->file('logo') : ($request->hasFile('logo_file') ? $request->file('logo_file') : null);
-        if ($file) {
-            if ($settings->logo && ! str_starts_with($settings->logo, 'http') && ! str_starts_with($settings->logo, '/')) {
-                Storage::disk('public')->delete($settings->logo);
-            }
-            $path = $file->store('site-settings', 'public');
-            $settings->logo = $path;
-            $settings->save();
-            return;
-        }
-
-        if ($request->has('logo') && is_string($request->input('logo'))) {
-            $logoInput = $request->input('logo');
-            if (preg_match('/^data:image\/([\w+]+);base64,/', $logoInput, $matches)) {
-                if ($settings->logo && ! str_starts_with($settings->logo, 'http') && ! str_starts_with($settings->logo, '/')) {
-                    Storage::disk('public')->delete($settings->logo);
-                }
-                $imageType = str_replace('+xml', '', $matches[1]);
-                $imageData = base64_decode(preg_replace('/^data:image\/[\w+]+;base64,/', '', $logoInput));
-                if ($imageData !== false) {
-                    $filename = 'logo_' . time() . '.' . $imageType;
-                    $path = 'site-settings/' . $filename;
-                    Storage::disk('public')->put($path, $imageData);
-                    $settings->logo = $path;
-                    $settings->save();
-                }
-            }
-        }
+        $this->storeImageField($request, $settings, 'logo', 'logo');
     }
 
     private function handleFaviconUpload(Request $request, SiteSetting $settings): void
     {
-        $file = $request->hasFile('favicon') ? $request->file('favicon') : ($request->hasFile('favicon_file') ? $request->file('favicon_file') : null);
-        if ($file) {
-            if ($settings->favicon && ! str_starts_with($settings->favicon, 'http') && ! str_starts_with($settings->favicon, '/')) {
-                Storage::disk('public')->delete($settings->favicon);
-            }
-            $path = $file->store('site-settings', 'public');
-            $settings->favicon = $path;
-            $settings->save();
-            return;
-        }
-
-        if ($request->has('favicon') && is_string($request->input('favicon'))) {
-            $faviconInput = $request->input('favicon');
-            if (preg_match('/^data:image\/([\w+]+);base64,/', $faviconInput, $matches)) {
-                if ($settings->favicon && ! str_starts_with($settings->favicon, 'http') && ! str_starts_with($settings->favicon, '/')) {
-                    Storage::disk('public')->delete($settings->favicon);
-                }
-                $imageType = str_replace('+xml', '', $matches[1]);
-                $imageData = base64_decode(preg_replace('/^data:image\/[\w+]+;base64,/', '', $faviconInput));
-                if ($imageData !== false) {
-                    $filename = 'favicon_' . time() . '.' . $imageType;
-                    $path = 'site-settings/' . $filename;
-                    Storage::disk('public')->put($path, $imageData);
-                    $settings->favicon = $path;
-                    $settings->save();
-                }
-            }
-        }
+        $this->storeImageField($request, $settings, 'favicon', 'favicon');
     }
 
     private function handleLoginLogoUpload(Request $request, SiteSetting $settings): void
     {
-        $file = $request->hasFile('login_logo') ? $request->file('login_logo') : ($request->hasFile('login_logo_file') ? $request->file('login_logo_file') : null);
-        if ($file) {
-            if ($settings->login_logo && ! str_starts_with($settings->login_logo, 'http') && ! str_starts_with($settings->login_logo, '/')) {
-                Storage::disk('public')->delete($settings->login_logo);
-            }
-            $path = $file->store('site-settings', 'public');
-            $settings->login_logo = $path;
-            $settings->save();
-            return;
-        }
-
-        if ($request->has('login_logo') && is_string($request->input('login_logo'))) {
-            $logoInput = $request->input('login_logo');
-            if (preg_match('/^data:image\/([\w+]+);base64,/', $logoInput, $matches)) {
-                if ($settings->login_logo && ! str_starts_with($settings->login_logo, 'http') && ! str_starts_with($settings->login_logo, '/')) {
-                    Storage::disk('public')->delete($settings->login_logo);
-                }
-                $imageType = str_replace('+xml', '', $matches[1]);
-                $imageData = base64_decode(preg_replace('/^data:image\/[\w+]+;base64,/', '', $logoInput));
-                if ($imageData !== false) {
-                    $filename = 'login_logo_' . time() . '.' . $imageType;
-                    $path = 'site-settings/' . $filename;
-                    Storage::disk('public')->put($path, $imageData);
-                    $settings->login_logo = $path;
-                    $settings->save();
-                }
-            }
-        }
+        $this->storeImageField($request, $settings, 'login_logo', 'login_logo');
     }
 
     private function handleBusinessPanelLogoUpload(Request $request, SiteSetting $settings): void
     {
-        $file = $request->hasFile('business_panel_logo') ? $request->file('business_panel_logo') : ($request->hasFile('business_panel_logo_file') ? $request->file('business_panel_logo_file') : null);
-        if ($file) {
-            if ($settings->business_panel_logo && ! str_starts_with($settings->business_panel_logo, 'http') && ! str_starts_with($settings->business_panel_logo, '/')) {
-                Storage::disk('public')->delete($settings->business_panel_logo);
-            }
-            $path = $file->store('site-settings', 'public');
-            $settings->business_panel_logo = $path;
-            $settings->save();
-            return;
-        }
-
-        if ($request->has('business_panel_logo') && is_string($request->input('business_panel_logo'))) {
-            $logoInput = $request->input('business_panel_logo');
-            if (preg_match('/^data:image\/([\w+]+);base64,/', $logoInput, $matches)) {
-                if ($settings->business_panel_logo && ! str_starts_with($settings->business_panel_logo, 'http') && ! str_starts_with($settings->business_panel_logo, '/')) {
-                    Storage::disk('public')->delete($settings->business_panel_logo);
-                }
-                $imageType = str_replace('+xml', '', $matches[1]);
-                $imageData = base64_decode(preg_replace('/^data:image\/[\w+]+;base64,/', '', $logoInput));
-                if ($imageData !== false) {
-                    $filename = 'business_panel_logo_' . time() . '.' . $imageType;
-                    $path = 'site-settings/' . $filename;
-                    Storage::disk('public')->put($path, $imageData);
-                    $settings->business_panel_logo = $path;
-                    $settings->save();
-                }
-            }
-        }
+        $this->storeImageField($request, $settings, 'business_panel_logo', 'business_panel_logo');
     }
 
     private function handleUserPanelLogoUpload(Request $request, SiteSetting $settings): void
     {
-        $file = $request->hasFile('user_panel_logo') ? $request->file('user_panel_logo') : ($request->hasFile('user_panel_logo_file') ? $request->file('user_panel_logo_file') : null);
-        if ($file) {
-            if ($settings->user_panel_logo && ! str_starts_with($settings->user_panel_logo, 'http') && ! str_starts_with($settings->user_panel_logo, '/')) {
-                Storage::disk('public')->delete($settings->user_panel_logo);
-            }
-            $path = $file->store('site-settings', 'public');
-            $settings->user_panel_logo = $path;
-            $settings->save();
-            return;
-        }
-
-        if ($request->has('user_panel_logo') && is_string($request->input('user_panel_logo'))) {
-            $logoInput = $request->input('user_panel_logo');
-            if (preg_match('/^data:image\/([\w+]+);base64,/', $logoInput, $matches)) {
-                if ($settings->user_panel_logo && ! str_starts_with($settings->user_panel_logo, 'http') && ! str_starts_with($settings->user_panel_logo, '/')) {
-                    Storage::disk('public')->delete($settings->user_panel_logo);
-                }
-                $imageType = str_replace('+xml', '', $matches[1]);
-                $imageData = base64_decode(preg_replace('/^data:image\/[\w+]+;base64,/', '', $logoInput));
-                if ($imageData !== false) {
-                    $filename = 'user_panel_logo_' . time() . '.' . $imageType;
-                    $path = 'site-settings/' . $filename;
-                    Storage::disk('public')->put($path, $imageData);
-                    $settings->user_panel_logo = $path;
-                    $settings->save();
-                }
-            }
-        }
+        $this->storeImageField($request, $settings, 'user_panel_logo', 'user_panel_logo');
     }
 
     private function handleEmailTemplateLogoUpload(Request $request, SiteSetting $settings): void
     {
-        $file = $request->hasFile('email_template_logo') ? $request->file('email_template_logo') : ($request->hasFile('email_template_logo_file') ? $request->file('email_template_logo_file') : null);
+        $this->storeImageField($request, $settings, 'email_template_logo', 'email_template_logo');
+    }
+
+    /**
+     * Resolve one image field: a real file upload, a base64 data URL (stored to disk), or a URL/path.
+     * Only sets the attribute; the caller saves once, after every field is resolved, so a
+     * not-yet-converted data URL never reaches the database column.
+     */
+    private function storeImageField(Request $request, SiteSetting $settings, string $field, string $prefix): void
+    {
+        $previous = $settings->getOriginal($field);
+
+        $file = $request->hasFile($field) ? $request->file($field) : ($request->hasFile($field . '_file') ? $request->file($field . '_file') : null);
         if ($file) {
-            if ($settings->email_template_logo && ! str_starts_with($settings->email_template_logo, 'http') && ! str_starts_with($settings->email_template_logo, '/')) {
-                Storage::disk('public')->delete($settings->email_template_logo);
-            }
-            $path = $file->store('site-settings', 'public');
-            $settings->email_template_logo = $path;
-            $settings->save();
+            $settings->{$field} = $file->store('site-settings', 'public');
+            $this->deleteStoredImage($previous, $settings->{$field});
+
             return;
         }
 
-        if ($request->has('email_template_logo') && is_string($request->input('email_template_logo'))) {
-            $logoInput = $request->input('email_template_logo');
-            if (preg_match('/^data:image\/([\w+]+);base64,/', $logoInput, $matches)) {
-                if ($settings->email_template_logo && ! str_starts_with($settings->email_template_logo, 'http') && ! str_starts_with($settings->email_template_logo, '/')) {
-                    Storage::disk('public')->delete($settings->email_template_logo);
-                }
-                $imageType = str_replace('+xml', '', $matches[1]);
-                $imageData = base64_decode(preg_replace('/^data:image\/[\w+]+;base64,/', '', $logoInput));
-                if ($imageData !== false) {
-                    $filename = 'email_template_logo_' . time() . '.' . $imageType;
-                    $path = 'site-settings/' . $filename;
-                    Storage::disk('public')->put($path, $imageData);
-                    $settings->email_template_logo = $path;
-                    $settings->save();
-                }
+        if (! $request->has($field) || ! is_string($request->input($field))) {
+            return;
+        }
+
+        $value = trim($request->input($field));
+        if ($value === '') {
+            $settings->{$field} = null;
+            $this->deleteStoredImage($previous, null);
+
+            return;
+        }
+
+        if (str_starts_with($value, 'data:')) {
+            if (! preg_match('/^data:image\/([\w.+-]+);base64,/i', $value, $m)) {
+                throw ValidationException::withMessages([$field => 'The uploaded file must be an image.']);
             }
+            $imageData = base64_decode(substr($value, strlen($m[0])), true);
+            if ($imageData === false || $imageData === '') {
+                throw ValidationException::withMessages([$field => 'The uploaded image could not be read.']);
+            }
+            $path = 'site-settings/' . $prefix . '_' . time() . '_' . substr(bin2hex(random_bytes(4)), 0, 8) . '.' . $this->imageExtension($m[1]);
+            Storage::disk('public')->put($path, $imageData);
+            $settings->{$field} = $path;
+            $this->deleteStoredImage($previous, $path);
+
+            return;
+        }
+
+        // A URL we handed out ourselves (…/storage/site-settings/x.png) goes back to its relative path.
+        $storagePrefix = rtrim(asset('storage'), '/') . '/';
+        if (str_starts_with($value, $storagePrefix)) {
+            $value = substr($value, strlen($storagePrefix));
+        } elseif (str_starts_with($value, '/storage/site-settings/')) {
+            $value = substr($value, strlen('/storage/'));
+        }
+
+        if (strlen($value) > 1000) {
+            throw ValidationException::withMessages([$field => 'The URL or path is too long (max 1000 characters).']);
+        }
+
+        $settings->{$field} = $value;
+        if ($value !== $previous) {
+            $this->deleteStoredImage($previous, $value);
+        }
+    }
+
+    private function imageExtension(string $mimeSubtype): string
+    {
+        $sub = strtolower($mimeSubtype);
+
+        return match (true) {
+            $sub === 'jpeg', $sub === 'pjpeg' => 'jpg',
+            str_starts_with($sub, 'svg') => 'svg',
+            $sub === 'x-icon', $sub === 'vnd.microsoft.icon', $sub === 'ico' => 'ico',
+            $sub === 'tiff' => 'tif',
+            default => preg_replace('/[^a-z0-9]/', '', $sub) ?: 'png',
+        };
+    }
+
+    /** Remove a previously stored site-settings file, unless it's still in use. */
+    private function deleteStoredImage(?string $previous, ?string $current): void
+    {
+        if (! $previous || $previous === $current) {
+            return;
+        }
+        if (str_starts_with($previous, 'http') || str_starts_with($previous, '/') || str_starts_with($previous, 'data:')) {
+            return;
+        }
+        if (str_starts_with($previous, 'site-settings/')) {
+            Storage::disk('public')->delete($previous);
         }
     }
 

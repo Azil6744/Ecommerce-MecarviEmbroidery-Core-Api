@@ -24,6 +24,10 @@ class LiveChatConversation extends Model
         'agent_typing_at' => 'datetime',
         'ended_at' => 'datetime',
         'unread_count' => 'integer',
+        'rated_at' => 'datetime',
+        'assigned_at' => 'datetime',
+        'is_offline' => 'boolean',
+        'rating' => 'integer',
     ];
 
     public function messages(): HasMany

@@ -51,6 +51,7 @@ class LiveChatService
 
     public static function saveSettings(array $settings): array
     {
+        unset($settings['onlineAgentsCount'], $settings['mode']);   // live values, never stored
         $merged = array_merge(self::settings(), $settings);
         $row = DB::table('live_chat_settings')->orderBy('id')->first();
         $json = json_encode($merged, JSON_UNESCAPED_UNICODE);
@@ -59,6 +60,7 @@ class LiveChatService
         } else {
             DB::table('live_chat_settings')->insert(['settings' => $json, 'created_at' => now(), 'updated_at' => now()]);
         }
+        LiveChatRules::forget();
 
         return $merged;
     }
@@ -167,7 +169,7 @@ class LiveChatService
         $mime = strtolower($m[1]);
         $ext = self::MIMES[$mime] ?? null;
         $bytes = base64_decode($m[3], true);
-        if (! $ext || $bytes === false || strlen($bytes) > self::MAX_BYTES) {
+        if (! $ext || $bytes === false || strlen($bytes) > max(self::MAX_BYTES, LiveChatRules::bytes((string) LiveChatRules::get('maxFileSize')))) {
             return '';
         }
         $path = 'live-chat/' . $c->id . '/' . Str::random(24) . '.' . $ext;
@@ -188,7 +190,8 @@ class LiveChatService
             'text' => (string) $m->body,
             'timestamp' => $m->created_at?->getTimestampMs(),
             'createdAt' => $m->created_at?->toIso8601String(),
-            'status' => $m->read_at ? 'read' : ($m->sender === 'visitor' ? 'sent' : 'delivered'),
+            // Read Receipts off: nobody sees "read", only sent / delivered.
+            'status' => $m->read_at && LiveChatRules::on('readReceipts') ? 'read' : ($m->sender === 'visitor' ? 'sent' : 'delivered'),
             'type' => $m->type,
             'imageUrl' => $meta['imageUrl'] ?? null,
             'fileData' => $meta['fileData'] ?? null,
@@ -220,7 +223,11 @@ class LiveChatService
             'startedAt' => $c->created_at?->toIso8601String(),
             'endedAt' => $c->ended_at?->toIso8601String(),
             'isVisitorOnline' => $c->isOnline(),
-            'isTyping' => $c->visitor_typing_at !== null && $c->visitor_typing_at->gt(now()->subSeconds(6)),
+            'isTyping' => LiveChatRules::on('typingIndicator') && $c->visitor_typing_at !== null && $c->visitor_typing_at->gt(now()->subSeconds(6)),
+            'rating' => $c->rating,
+            'ratingComment' => $c->rating_comment,
+            'isOffline' => (bool) $c->is_offline,
+            'subject' => $c->subject,
         ];
     }
 
@@ -233,9 +240,18 @@ class LiveChatService
             'visitorEmail' => $c->visitor_email,
             'status' => $c->status,
             'department' => $c->department,
-            'assignedAgent' => ['name' => $c->agent_name ?: 'Mecarvi Support', 'role' => 'Support'],
-            'agentTyping' => $c->agent_typing_at !== null && $c->agent_typing_at->gt(now()->subSeconds(6)),
-            'messages' => $c->messages()->get()->map(fn ($m) => self::message($m))->all(),
+            'assignedAgent' => ['name' => LiveChatRules::agentName($c->agent_name, $c->agent_id), 'role' => 'Support'],
+            'agentTyping' => LiveChatRules::on('typingIndicator') && $c->agent_typing_at !== null && $c->agent_typing_at->gt(now()->subSeconds(6)),
+            'rating' => $c->rating,
+            // Agent names follow Agent Name Format.
+            'messages' => $c->messages()->get()->map(function ($m) {
+                $row = self::message($m);
+                if ($m->sender === 'agent') {
+                    $row['senderName'] = LiveChatRules::agentName($m->sender_name, $m->sender_user_id);
+                }
+
+                return $row;
+            })->all(),
         ];
     }
 

@@ -128,6 +128,19 @@ class AdminUserProfileController extends Controller
                 || !empty($user->business_name);
             $accountNumber = (string) CentralAccountNumber::resolve(null, $user, $isBusiness);
 
+            // Loyalty tier: same rule as the Loyalty tab (tier by available points).
+            $loyaltyTier = '';
+            try {
+                $balance = \App\Services\LoyaltyService::getOrCreateBalance($user);
+                $loyaltyTier = (string) (\App\Services\LoyaltyService::tierFor(
+                    max(0, (int) $balance->available_points),
+                    \App\Services\LoyaltyService::isBusinessUser($user)
+                )['name'] ?? '');
+            } catch (\Throwable $e) {}
+
+            // Membership plan + status: Central rows first (what the admin membership list shows), then local.
+            [$membershipPlan, $membershipState] = $this->currentMembership($user);
+
             $lastLogin = null;
             try {
                 $lastLogin = UserLoginHistory::where('user_id', $user->id)
@@ -164,6 +177,9 @@ class AdminUserProfileController extends Controller
                 'gender' => $user->gender ?: '',
                 'membership_status' => $user->membership_status ?: 'Standard Member',
                 'membership_expires' => $membershipExpires,
+                'membership_plan' => $membershipPlan,
+                'membership_state' => $membershipState,
+                'loyalty_tier' => $loyaltyTier,
                 'member_since' => $user->created_at ? $user->created_at->format('F d, Y') : '',
                 'joined_at' => $user->created_at?->toIso8601String(),
                 'last_activity_at' => $lastActivity?->toIso8601String(),
@@ -199,6 +215,47 @@ class AdminUserProfileController extends Controller
                 'message' => 'Failed to load profile details: ' . $e->getMessage(),
             ], 500);
         }
+    }
+
+    /**
+     * The customer's current membership as [plan name, status]; empty strings when none.
+     * Prefers an active row, then the newest one.
+     */
+    private function currentMembership(User $user): array
+    {
+        $pick = function ($rows, callable $status) {
+            return $rows->first(fn ($m) => $status($m) === 'active') ?? $rows->first();
+        };
+
+        try {
+            $base = rtrim((string) config('services.central_auth.url'), '/');
+            $email = strtolower((string) $user->email);
+            if ($base !== '' && $email !== '') {
+                $response = \Illuminate\Support\Facades\Http::acceptJson()
+                    ->withHeaders(['X-Internal-Notification-Secret' => (string) config('services.internal_notifications.secret')])
+                    ->timeout(5)
+                    ->get($base . '/v1/internal/admin/memberships');
+                if ($response->successful() && is_array($response->json('data'))) {
+                    $rows = collect($response->json('data'))
+                        ->filter(fn ($m) => strtolower((string) ($m['user']['email'] ?? '')) === $email)
+                        ->values();
+                    $row = $pick($rows, fn ($m) => strtolower((string) ($m['status'] ?? '')));
+                    if ($row) {
+                        return [(string) ($row['plan_name'] ?? ''), (string) ($row['status'] ?? '')];
+                    }
+                }
+            }
+        } catch (\Throwable $e) {}
+
+        try {
+            $rows = EcommerceMembership::where('user_id', $user->id)->orderBy('created_at', 'desc')->get();
+            $row = $pick($rows, fn ($m) => strtolower((string) $m->status));
+            if ($row) {
+                return [(string) ($row->plan_name ?? ''), (string) ($row->status ?? '')];
+            }
+        } catch (\Throwable $e) {}
+
+        return ['', ''];
     }
 
     /**

@@ -715,6 +715,8 @@ Route::prefix('v1')->group(function () {
         Route::get('/conversations/{publicId}', [\App\Http\Controllers\Api\LiveChatVisitorController::class, 'show']);
         Route::patch('/conversations/{publicId}', [\App\Http\Controllers\Api\LiveChatVisitorController::class, 'update']);
         Route::post('/conversations/{publicId}/messages', [\App\Http\Controllers\Api\LiveChatVisitorController::class, 'send'])->middleware('throttle:30,1');
+        Route::post('/conversations/{publicId}/rating', [\App\Http\Controllers\Api\LiveChatVisitorController::class, 'rate'])->middleware('throttle:10,1');
+        Route::post('/offline', [\App\Http\Controllers\Api\LiveChatVisitorController::class, 'offline'])->middleware('throttle:5,1');
     });
 
     // Live Chat: admin page + popups
@@ -723,7 +725,10 @@ Route::prefix('v1')->group(function () {
         Route::get('/options', [$c, 'options']);
         Route::get('/quick-replies', [$c, 'quickReplies']);
         Route::put('/quick-replies', [$c, 'saveQuickReplies']);
+        Route::get('/settings', [$c, 'settings']);
         Route::put('/settings', [$c, 'saveSettings']);
+        Route::get('/agents', [$c, 'agents']);
+        Route::put('/agents', [$c, 'saveAgents']);
         Route::get('/conversations', [$c, 'index']);
         Route::get('/conversations/{id}', [$c, 'show']);
         Route::post('/conversations/{id}/read', [$c, 'read']);

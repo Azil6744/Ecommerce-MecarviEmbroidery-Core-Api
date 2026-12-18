@@ -125,3 +125,9 @@ Artisan::command('downloads:send-expiry-reminders', function () {
 
     $this->info("Sent {$sent} download expiry reminder(s).");
 })->purpose('Notify customers when a downloadable file is about to expire (Download Settings)');
+
+Artisan::command('live-chat:housekeep', function () {
+    \Illuminate\Support\Facades\Cache::forget('live_chat_housekeep');
+    \App\Services\LiveChatRules::housekeep();
+    $this->info('Live chat settings rules applied.');
+})->purpose('Live Chat Settings: end idle chats, reassign unanswered chats, send the daily chat summary');

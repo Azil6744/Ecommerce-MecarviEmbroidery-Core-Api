@@ -13,6 +13,7 @@ class Kernel extends ConsoleKernel
     protected function schedule(Schedule $schedule): void
     {
         $schedule->command('affiliate:release-commissions')->daily();
+        $schedule->command('live-chat:housekeep')->everyMinute(); // Live Chat Settings: idle chats, reassign, daily summary
         $schedule->command('affiliate:process-payouts')->daily();
         $schedule->command('ecommerce:check-expired-gift-cards')->daily();
         $schedule->command('ecommerce:send-scheduled-gift-cards')->hourly();

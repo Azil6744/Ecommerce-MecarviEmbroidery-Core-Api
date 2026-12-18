@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\Admin;
 
 use App\Http\Controllers\Controller;
+use App\Models\LiveChatAgent;
 use App\Models\LiveChatBan;
 use App\Models\LiveChatConversation;
 use App\Models\LiveChatNote;
@@ -11,6 +12,7 @@ use App\Models\LiveChatQuickReplyCategory;
 use App\Models\LiveChatTranscript;
 use App\Models\User;
 use App\Services\AdminFormOptions;
+use App\Services\LiveChatRules;
 use App\Services\LiveChatService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -27,17 +29,24 @@ class AdminLiveChatController extends Controller
 {
     public function index(Request $request): JsonResponse
     {
+        // Polled every few seconds by the admin Live Chat page: the viewer is an online agent, and the
+        // settings rules run (end idle chats, reassign unanswered ones, daily summary).
+        LiveChatRules::heartbeat($request->user());
+        LiveChatRules::housekeep();
         $search = trim((string) $request->query('search', ''));
         $status = (string) $request->query('status', 'all');
         $like = DB::getDriverName() === 'pgsql' ? 'ILIKE' : 'LIKE';
 
-        // A chat appears once someone wrote in it (an opened widget alone is just a visitor on the site).
-        $base = LiveChatConversation::query()->whereNotNull('last_message_at');
+        // A chat appears once the customer wrote in it. The automatic welcome message alone does not count:
+        // before, every page visit made a "Website Visitor" chat stuck in Waiting.
+        $base = LiveChatConversation::query()->whereNotNull('last_message_at')
+            ->whereHas('messages', fn ($m) => $m->where('sender', 'visitor'));
         $stats = [
-            'onlineNow' => LiveChatConversation::query()->where('last_seen_at', '>', now()->subSeconds(LiveChatConversation::ONLINE_SECONDS))->count(),
+            'onlineNow' => (clone $base)->where('status', '!=', 'resolved')->where('last_seen_at', '>', now()->subSeconds(LiveChatConversation::ONLINE_SECONDS))->count(),
             'activeChats' => (clone $base)->where('status', 'active')->count(),
             'waiting' => (clone $base)->where('status', 'waiting')->count(),
             'resolved' => (clone $base)->where('status', 'resolved')->count(),
+            'onlineAgents' => LiveChatRules::onlineAgents()->count(),
         ];
 
         $rows = (clone $base)
@@ -103,6 +112,7 @@ class AdminLiveChatController extends Controller
         $name = $this->actor($request);
         $c->forceFill(['status' => 'resolved', 'ended_at' => now(), 'ended_by' => $name, 'unread_count' => 0, 'agent_typing_at' => null])->save();
         LiveChatService::addMessage($c, 'system', ['text' => "Chat ended by {$name}.", 'type' => 'system'], null, 'System');
+        LiveChatRules::sendEndTranscripts($c->fresh());
 
         return response()->json(['success' => true, 'message' => 'Chat ended.', 'data' => $this->full($c->fresh())]);
     }
@@ -129,6 +139,7 @@ class AdminLiveChatController extends Controller
         if ($agent) {
             $c->agent_id = $agent->id;
             $c->agent_name = $agent->name;
+            $c->assigned_at = now();
             $parts[] = $agent->name;
         }
         if ($department !== '') {
@@ -141,6 +152,8 @@ class AdminLiveChatController extends Controller
         if (! empty($data['note'])) {
             $this->addNote($c, $request, 'Transfer', 'Normal', e($data['note']));
         }
+        // Chat Transfer Alert: the new agent, or everyone who gets chat alerts when only the department changed.
+        LiveChatRules::alert('chatTransferAlert', $c, 'Live chat transferred to you', $text, $agent ? collect([$agent]) : null);
 
         return response()->json(['success' => true, 'message' => $text, 'data' => $this->full($c->fresh())]);
     }
@@ -246,6 +259,9 @@ class AdminLiveChatController extends Controller
     public function transcript(Request $request, $id): JsonResponse
     {
         $c = $this->find($id);
+        if (! LiveChatRules::on('enableTranscripts')) {
+            return response()->json(['success' => false, 'message' => 'Chat transcripts are turned off in Live Chat Settings.'], 422);
+        }
         $data = $request->validate([
             'to' => 'required|email|max:190',
             'subject' => 'required|string|max:190',
@@ -351,6 +367,54 @@ class AdminLiveChatController extends Controller
         return response()->json(['success' => true, 'message' => 'Quick replies saved.', 'data' => $this->quickReplyTree()]);
     }
 
+    /** Live Chat Settings > Manage Agents: staff who answer chats, with who is online now. */
+    public function agents(): JsonResponse
+    {
+        return response()->json(['success' => true, 'data' => $this->agentRows()]);
+    }
+
+    public function saveAgents(Request $request): JsonResponse
+    {
+        $data = $request->validate(['agent_ids' => 'present|array', 'agent_ids.*' => 'integer']);
+        $ids = array_values(array_unique(array_map('intval', $data['agent_ids'])));
+        if (! $ids) {
+            return response()->json(['success' => false, 'message' => 'Pick at least one agent.'], 422);
+        }
+        DB::transaction(function () use ($ids) {
+            LiveChatAgent::query()->whereNotIn('user_id', $ids)->update(['enabled' => false]);
+            foreach (User::query()->whereIn('id', $ids)->pluck('id') as $uid) {
+                LiveChatAgent::query()->updateOrCreate(['user_id' => $uid], ['enabled' => true]);
+            }
+        });
+
+        return response()->json(['success' => true, 'message' => 'Chat agents saved.', 'data' => $this->agentRows()]);
+    }
+
+    private function agentRows(): array
+    {
+        $agents = LiveChatAgent::query()->get()->keyBy('user_id');
+        $staff = User::query()
+            ->where(fn ($q) => $q->whereNotIn('role', ['customer', 'business', 'user'])->orWhereNotNull('staff_id'))
+            ->where(fn ($q) => $q->whereNull('status')->orWhere('status', '!=', 'inactive'))
+            ->orderBy('name')->limit(300)->get(['id', 'name', 'email', 'role', 'job_title']);
+
+        return $staff->map(function ($u) use ($agents) {
+            $a = $agents->get($u->id);
+
+            return [
+                'id' => $u->id, 'name' => $u->name, 'email' => $u->email, 'title' => $u->job_title ?: Str::headline((string) $u->role),
+                'enabled' => (bool) $a?->enabled, 'online' => (bool) $a?->isOnline(),
+                'openChats' => LiveChatConversation::query()->where('agent_id', $u->id)->where('status', '!=', 'resolved')->count(),
+            ];
+        })->values()->all();
+    }
+
+    /** Live Chat Settings page: every saved setting (with defaults) + agents online now. */
+    public function settings(): JsonResponse
+    {
+        return response()->json(['status' => 'success', 'success' => true, 'data' => LiveChatRules::config() + ['onlineAgentsCount' => LiveChatRules::onlineAgents()->count()]]);
+    }
+
     public function saveSettings(Request $request): JsonResponse
     {
         $settings = $request->input('settings', $request->except(['settings']));
@@ -358,7 +422,7 @@ class AdminLiveChatController extends Controller
             return response()->json(['success' => false, 'message' => 'Invalid settings.'], 422);
         }
 
-        return response()->json(['status' => 'success', 'success' => true, 'message' => 'Live chat settings updated successfully', 'data' => LiveChatService::saveSettings($settings)]);
+        return response()->json(['status' => 'success', 'success' => true, 'message' => 'Live chat settings updated successfully', 'data' => LiveChatService::saveSettings($settings) + ['onlineAgentsCount' => LiveChatRules::onlineAgents()->count()]]);
     }
 
     private function quickReplyTree(): array

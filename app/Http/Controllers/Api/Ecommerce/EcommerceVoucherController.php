@@ -525,6 +525,32 @@ class EcommerceVoucherController extends Controller
         ];
     }
 
+    /** @var array<int, string|null> */
+    private array $staffNames = [];
+
+    /**
+     * The staff member's current account name (by user id), so "Issued By" / "Performed By"
+     * show the person who acted. Falls back to the name saved at the time, then $fallback.
+     * "System" rows (automatic redemptions) keep their label.
+     */
+    private function staffName($userId, ?string $stored, string $fallback): string
+    {
+        if ($stored === 'System') {
+            return 'System';
+        }
+        if ($userId) {
+            if (! array_key_exists((int) $userId, $this->staffNames)) {
+                $this->staffNames[(int) $userId] = User::whereKey($userId)->value('name');
+            }
+            $name = trim((string) $this->staffNames[(int) $userId]);
+            if ($name !== '') {
+                return $name;
+            }
+        }
+
+        return trim((string) $stored) !== '' ? $stored : $fallback;
+    }
+
     private function payload(EcommerceVoucher $v, bool $withLogs = false): array
     {
         $amount = (float) $v->amount;
@@ -608,7 +634,7 @@ class EcommerceVoucherController extends Controller
             'compensation_reason' => $v->compensation_reason,
             'delivery_methods' => json_decode((string) $v->delivery_methods, true) ?: [],
             'case_id' => $v->case_id,
-            'issued_by_name' => $v->issued_by_name ?: 'Admin',
+            'issued_by_name' => $this->staffName($v->issued_by_admin_id, $v->issued_by_name, 'Admin'),
             // Refund link: this voucher was issued from a refund of an order paid with another voucher,
             // and/or refunds of orders paid with this voucher produced new vouchers.
             'is_refund_voucher' => (bool) $v->refunded_from_voucher_id,
@@ -624,7 +650,7 @@ class EcommerceVoucherController extends Controller
                 'id' => $l->id,
                 'action' => $l->action,
                 'details' => $l->details,
-                'performed_by' => $l->performed_by ?: 'System',
+                'performed_by' => $this->staffName($l->performed_by_id, $l->performed_by, 'System'),
                 'created_at' => optional($l->created_at)->toIso8601String(),
             ])->all();
 
@@ -633,7 +659,7 @@ class EcommerceVoucherController extends Controller
                     'id' => 0,
                     'action' => 'Voucher Issued',
                     'details' => sprintf('Voucher %s created for $%s', $v->code, number_format($amount, 2)),
-                    'performed_by' => $v->issued_by_name ?: 'Admin',
+                    'performed_by' => $this->staffName($v->issued_by_admin_id, $v->issued_by_name, 'Admin'),
                     'created_at' => optional($v->created_at)->toIso8601String(),
                 ];
             }
@@ -642,7 +668,7 @@ class EcommerceVoucherController extends Controller
                 'id' => $l->id,
                 'action' => $l->action,
                 'details' => $l->details,
-                'performed_by' => $l->performed_by ?: 'Admin',
+                'performed_by' => $this->staffName($l->performed_by_id, $l->performed_by, 'Admin'),
                 'created_at' => optional($l->created_at)->toIso8601String(),
             ])->all();
 
@@ -651,7 +677,7 @@ class EcommerceVoucherController extends Controller
                     'id' => 0,
                     'action' => 'Case Created',
                     'details' => $v->issue_summary,
-                    'performed_by' => $v->issued_by_name ?: 'Admin',
+                    'performed_by' => $this->staffName($v->issued_by_admin_id, $v->issued_by_name, 'Admin'),
                     'created_at' => optional($v->created_at)->toIso8601String(),
                 ];
             }

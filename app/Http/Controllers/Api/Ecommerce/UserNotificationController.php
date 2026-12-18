@@ -17,9 +17,7 @@ class UserNotificationController extends Controller
         if ($request->boolean('unread_only')) {
             $query->whereNull('read_at');
         }
-        if ($category = $request->query('category')) {
-            $query->where('category', $category);
-        }
+        $this->filterCategory($query, $request);
         $page = $query->paginate(max(1, min(50, (int) $request->query('per_page', 15))));
 
         return response()->json([
@@ -29,7 +27,7 @@ class UserNotificationController extends Controller
                 'current_page' => $page->currentPage(),
                 'last_page' => $page->lastPage(),
                 'total' => $page->total(),
-                'unread' => UserNotification::where('user_id', $user->id)->whereNull('read_at')->count(),
+                'unread' => $this->filterCategory(UserNotification::where('user_id', $user->id)->whereNull('read_at'), $request)->count(),
             ],
         ]);
     }
@@ -38,7 +36,7 @@ class UserNotificationController extends Controller
     {
         return response()->json([
             'success' => true,
-            'data' => ['unread' => UserNotification::where('user_id', $request->user()->id)->whereNull('read_at')->count()],
+            'data' => ['unread' => $this->filterCategory(UserNotification::where('user_id', $request->user()->id)->whereNull('read_at'), $request)->count()],
         ]);
     }
 
@@ -54,8 +52,19 @@ class UserNotificationController extends Controller
 
     public function markAllRead(Request $request): JsonResponse
     {
-        $count = UserNotification::where('user_id', $request->user()->id)->whereNull('read_at')->update(['read_at' => now()]);
+        $count = $this->filterCategory(UserNotification::where('user_id', $request->user()->id)->whereNull('read_at'), $request)->update(['read_at' => now()]);
 
         return response()->json(['success' => true, 'data' => ['updated' => $count]]);
+    }
+
+    /** ?category=live_chat or a comma list (the admin bell only shows admin alerts, not the account's member notifications). */
+    private function filterCategory($query, Request $request)
+    {
+        $cats = array_values(array_filter(array_map('trim', explode(',', (string) $request->query('category', '')))));
+        if ($cats) {
+            $query->whereIn('category', $cats);
+        }
+
+        return $query;
     }
 }

@@ -55,13 +55,13 @@ class KnowledgeBaseTaxonomyController extends Controller
     }
 
     /**
-     * POST /api/admin/knowledge-base/categories   (multipart: icon file required)
+     * POST /api/admin/knowledge-base/categories   (multipart: icon optional)
      */
     public function storeCategory(Request $request): JsonResponse
     {
         $validated = $this->validateCategory($request);
 
-        $iconPath = $request->file('icon')->store('knowledge-base/icons', 'public');
+        $iconPath = $request->file('icon')?->store('knowledge-base/icons', 'public');
 
         $category = KnowledgeBaseCategory::create([
             'name' => trim($validated['name']),
@@ -183,13 +183,13 @@ class KnowledgeBaseTaxonomyController extends Controller
     }
 
     /**
-     * POST /api/admin/knowledge-base/subcategories   (multipart: icon file required)
+     * POST /api/admin/knowledge-base/subcategories   (multipart: icon optional)
      */
     public function storeSubcategory(Request $request): JsonResponse
     {
         $validated = $this->validateSubcategory($request);
 
-        $iconPath = $request->file('icon')->store('knowledge-base/icons', 'public');
+        $iconPath = $request->file('icon')?->store('knowledge-base/icons', 'public');
 
         $subcategory = KnowledgeBaseSubcategory::create([
             'category_id' => $validated['category_id'],
@@ -287,8 +287,6 @@ class KnowledgeBaseTaxonomyController extends Controller
 
     private function validateCategory(Request $request, ?int $ignoreId = null): array
     {
-        $isCreate = $ignoreId === null;
-
         return $request->validate([
             'name' => [
                 'required', 'string', 'max:100',
@@ -298,15 +296,13 @@ class KnowledgeBaseTaxonomyController extends Controller
             'meta_description' => ['nullable', 'string', 'max:160'],
             'display_order' => ['required', 'integer', 'min:0', 'max:100000'],
             'status' => ['required', Rule::in(self::STATUSES)],
-            'icon' => [$isCreate ? 'required' : 'nullable', 'file', 'mimes:png,jpg,jpeg,svg', 'max:2048'],
+            'icon' => ['nullable', 'file', 'mimes:png,jpg,jpeg,svg,webp', 'max:5120'],
             'cover_image' => ['nullable', 'file', 'mimes:png,jpg,jpeg,svg,webp', 'max:5120'],
         ]);
     }
 
     private function validateSubcategory(Request $request, ?int $ignoreId = null): array
     {
-        $isCreate = $ignoreId === null;
-
         $validated = $request->validate([
             'category_id' => ['required', 'integer', Rule::exists('knowledge_base_categories', 'id')],
             'name' => [
@@ -319,7 +315,7 @@ class KnowledgeBaseTaxonomyController extends Controller
             'meta_description' => ['nullable', 'string', 'max:160'],
             'display_order' => ['required', 'integer', 'min:0', 'max:100000'],
             'status' => ['required', Rule::in(self::STATUSES)],
-            'icon' => [$isCreate ? 'required' : 'nullable', 'file', 'mimes:png,jpg,jpeg,svg', 'max:2048'],
+            'icon' => ['nullable', 'file', 'mimes:png,jpg,jpeg,svg,webp', 'max:5120'],
         ]);
 
         return $validated;
