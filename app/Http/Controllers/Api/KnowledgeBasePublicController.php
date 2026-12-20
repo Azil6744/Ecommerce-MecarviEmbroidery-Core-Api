@@ -36,7 +36,6 @@ class KnowledgeBasePublicController extends Controller
             return response()->json(['success' => true, 'data' => ['isActive' => false]]);
         }
 
-        $imagePath = $banner?->image_path;
         return response()->json([
             'success' => true,
             'data' => [
@@ -47,7 +46,9 @@ class KnowledgeBasePublicController extends Controller
                 'description' => $banner?->description ?? $defaults['description'],
                 'searchPlaceholder' => $banner?->search_placeholder ?? $defaults['search_placeholder'],
                 'features' => $banner ? ($banner->features ?? []) : $defaults['features'],
-                'imageUrl' => $imagePath ? Storage::disk('public')->url($imagePath) : null,
+                'titlePinkWords' => $banner?->title_pink_words,
+                'colors' => $banner?->colors,
+                'imageUrl' => $banner?->imageUrl(),
             ],
         ]);
     }

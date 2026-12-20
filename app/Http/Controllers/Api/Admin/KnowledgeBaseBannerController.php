@@ -65,7 +65,7 @@ class KnowledgeBaseBannerController extends Controller
     /**
      * POST|PUT /api/admin/knowledge-base/banners/{pageKey}
      * Multipart fields: eyebrow, title, highlight, description, search_placeholder, is_active,
-     * features (JSON list), image (file), remove_image (1|0)
+     * features (JSON list), colors, title_pink_words, image_url (blank = no photo), image (file), remove_image (1|0)
      */
     public function update(Request $request, string $pageKey): JsonResponse
     {
@@ -81,6 +81,11 @@ class KnowledgeBaseBannerController extends Controller
             'search_placeholder' => ['nullable', 'string', 'max:100'],
             'is_active' => ['nullable', 'boolean'],
             'features' => ['nullable', 'string'],
+            'title_pink_words' => ['nullable', 'array'],
+            'title_pink_words.*' => ['numeric'],
+            'colors' => ['nullable', 'array'],
+            'colors.*' => ['nullable', 'string', 'max:50'],
+            'image_url' => ['nullable', 'string', 'max:255'],
             'image' => ['nullable', 'file', 'mimes:png,jpg,jpeg,webp', 'max:8192'],
             'remove_image' => ['nullable', 'boolean'],
         ]);
@@ -101,7 +106,7 @@ class KnowledgeBaseBannerController extends Controller
                     'title' => trim((string) $f['title']),
                     'description' => trim((string) ($f['description'] ?? '')),
                     'icon' => in_array($f['icon'] ?? '', self::ICONS, true) ? $f['icon'] : 'book',
-                    'tone' => in_array($f['tone'] ?? '', self::TONES, true) ? $f['tone'] : 'purple',
+                    'tone' => in_array($f['tone'] ?? '', self::TONES, true) || preg_match('/^#[0-9a-f]{3,8}$/i', (string) ($f['tone'] ?? '')) ? $f['tone'] : 'purple',
                 ])
                 ->values()
                 ->all();
@@ -117,12 +122,22 @@ class KnowledgeBaseBannerController extends Controller
             'is_active' => (bool) ($validated['is_active'] ?? true),
         ];
 
+        if ($request->has('title_pink_words')) {
+            $data['title_pink_words'] = $validated['title_pink_words'] ?? [];
+        }
+        if ($request->has('colors')) {
+            $data['colors'] = array_filter($validated['colors'] ?? []);
+        }
+
         if ($request->hasFile('image')) {
-            $this->deleteImage($banner->image_path);
+            $this->deleteImage($banner);
             $data['image_path'] = $request->file('image')->store('knowledge-base/banners', 'public');
         } elseif ($request->boolean('remove_image')) {
-            $this->deleteImage($banner->image_path);
+            $this->deleteImage($banner);
             $data['image_path'] = null;
+        } elseif ($request->has('image_url') && $request->input('image_url') !== $banner->imageUrl()) {
+            $this->deleteImage($banner);
+            $data['image_path'] = $request->input('image_url') ?: null;
         }
 
         $banner->fill($data)->save();
@@ -147,10 +162,10 @@ class KnowledgeBaseBannerController extends Controller
             ->values();
     }
 
-    private function deleteImage(?string $path): void
+    private function deleteImage(KnowledgeBaseBanner $banner): void
     {
-        if ($path) {
-            Storage::disk('public')->delete($path);
+        if ($banner->image_path && !$banner->hasImageAddress()) {
+            Storage::disk('public')->delete($banner->image_path);
         }
     }
 
@@ -171,7 +186,9 @@ class KnowledgeBaseBannerController extends Controller
             'searchPlaceholder' => $b->search_placeholder,
             'features' => $b->features ?? [],
             'imagePath' => $b->image_path,
-            'imageUrl' => $b->image_path ? Storage::disk('public')->url($b->image_path) : null,
+            'imageUrl' => $b->imageUrl(),
+            'titlePinkWords' => $b->title_pink_words,
+            'colors' => $b->colors,
             'isActive' => (bool) $b->is_active,
         ];
     }

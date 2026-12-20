@@ -11,7 +11,8 @@ use Illuminate\Support\Facades\Log;
 class PublicPickupLocationController extends Controller
 {
     /**
-     * Get all active store pickup locations
+     * Get all active store pickup locations.
+     * The Contact page passes include_pickup_disabled to list every open store, not only pickup ones.
      */
     public function index(Request $request)
     {
@@ -42,7 +43,7 @@ class PublicPickupLocationController extends Controller
         }
 
         $locations = StorePickupLocation::active()
-            ->pickupEnabled()
+            ->when(!$request->boolean('include_pickup_disabled'), fn ($query) => $query->pickupEnabled())
             ->orderBy('id', 'asc')
             ->get()
             ->map(function ($store, $idx) use ($lat, $lng) {

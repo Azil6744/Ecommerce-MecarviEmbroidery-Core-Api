@@ -25,10 +25,12 @@ class WebsiteBanner extends Model
         'preset_image_url',
         'theme_color',
         'accent_color',
+        'colors',
         'is_active',
     ];
 
     protected $casts = [
+        'colors' => 'array',
         'is_active' => 'boolean',
     ];
 

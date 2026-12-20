@@ -44,6 +44,7 @@ class WebsiteBannerController extends Controller
                         'preset_image_url' => $banner->preset_image_url,
                         'theme_color' => $banner->theme_color ?? $def['theme_color'],
                         'accent_color' => $banner->accent_color ?? $def['accent_color'],
+                        'colors' => $banner->colors,
                         'is_active' => (bool)$banner->is_active,
                         'is_customized' => true,
                         'updated_at' => $banner->updated_at ? $banner->updated_at->toISOString() : null,
@@ -95,6 +96,7 @@ class WebsiteBannerController extends Controller
                         'preset_image_url' => $banner->preset_image_url,
                         'theme_color' => $banner->theme_color ?? ($def['theme_color'] ?? '#059669'),
                         'accent_color' => $banner->accent_color ?? ($def['accent_color'] ?? '#10b981'),
+                        'colors' => $banner->colors,
                         'is_active' => (bool)$banner->is_active,
                         'is_customized' => true,
                         'updated_at' => $banner->updated_at ? $banner->updated_at->toISOString() : null,
@@ -144,6 +146,7 @@ class WebsiteBannerController extends Controller
                     'preset_image_url' => $banner->preset_image_url,
                     'theme_color' => $banner->theme_color ?? $defaults['theme_color'],
                     'accent_color' => $banner->accent_color ?? $defaults['accent_color'],
+                    'colors' => $banner->colors,
                     'is_active' => (bool)$banner->is_active,
                     'is_customized' => true,
                     'updated_at' => $banner->updated_at ? $banner->updated_at->toISOString() : null,
@@ -214,6 +217,8 @@ class WebsiteBannerController extends Controller
                 'preset_image_url' => 'nullable|string|max:1000',
                 'theme_color' => 'nullable|string|max:50',
                 'accent_color' => 'nullable|string|max:50',
+                'colors' => 'nullable|array',
+                'colors.*' => 'nullable|string|max:50',
                 'is_active' => 'nullable',
                 'image' => 'nullable|image|mimes:jpeg,png,jpg,gif,webp,svg|max:51200',
             ]);
@@ -231,8 +236,13 @@ class WebsiteBannerController extends Controller
                 $path = $request->file('image')->store('website-banners', 'public');
                 $banner->image_path = $path;
                 $banner->preset_image_url = null;
-            } elseif ($request->has('preset_image_url') && !empty($request->input('preset_image_url'))) {
-                $banner->preset_image_url = $request->input('preset_image_url');
+            } elseif ($request->has('preset_image_url') && $request->input('preset_image_url') !== $banner->image_url) {
+                // An uploaded file wins over the chosen photo, so it has to go. Blank = back to the default photo.
+                if ($banner->image_path && Storage::disk('public')->exists($banner->image_path)) {
+                    Storage::disk('public')->delete($banner->image_path);
+                }
+                $banner->image_path = null;
+                $banner->preset_image_url = $request->input('preset_image_url') ?: null;
             }
 
             if ($request->has('title')) {
@@ -269,6 +279,9 @@ class WebsiteBannerController extends Controller
             } elseif (!$banner->exists) {
                 $banner->accent_color = $defaults['accent_color'] ?? '#10b981';
             }
+            if ($request->has('colors')) {
+                $banner->colors = array_filter($validated['colors'] ?? []);
+            }
             if ($request->has('is_active')) {
                 $banner->is_active = filter_var($request->input('is_active'), FILTER_VALIDATE_BOOLEAN);
             }
@@ -301,6 +314,7 @@ class WebsiteBannerController extends Controller
                         'preset_image_url' => $banner->preset_image_url,
                         'theme_color' => $banner->theme_color,
                         'accent_color' => $banner->accent_color,
+                        'colors' => $banner->colors,
                         'is_active' => (bool)$banner->is_active,
                         'is_customized' => true,
                         'updated_at' => $banner->updated_at ? $banner->updated_at->toISOString() : null,

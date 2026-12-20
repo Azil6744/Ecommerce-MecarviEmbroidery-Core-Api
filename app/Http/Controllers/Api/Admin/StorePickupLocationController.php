@@ -7,6 +7,8 @@ use App\Models\StorePickupLocation;
 use Illuminate\Http\Request;
 use Illuminate\Validation\ValidationException;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 
 class StorePickupLocationController extends Controller
 {
@@ -36,6 +38,8 @@ class StorePickupLocationController extends Controller
     public function store(Request $request)
     {
         try {
+            $this->storeUploadedImage($request);
+
             $validated = $request->validate([
                 'name' => 'required|string|max:255',
                 'code' => 'required|string|unique:store_pickup_locations,code',
@@ -106,6 +110,32 @@ class StorePickupLocationController extends Controller
     }
 
     /**
+     * The admin form sends a newly picked photo as a base64 data URL. Save it as a file and
+     * keep only its path, which is what the image_path column holds.
+     */
+    private function storeUploadedImage(Request $request): void
+    {
+        $value = $request->input('image_path');
+        if (!is_string($value) || !str_starts_with($value, 'data:')) {
+            return;
+        }
+
+        $image = base64_decode(Str::after($value, 'base64,'), true);
+        $info = $image ? @getimagesizefromstring($image) : false;
+        $extension = [IMAGETYPE_PNG => 'png', IMAGETYPE_JPEG => 'jpg', IMAGETYPE_WEBP => 'webp'][$info[2] ?? 0] ?? null;
+        if (!$extension) {
+            throw ValidationException::withMessages(['image_path' => 'The store image must be a PNG, JPG or WEBP file.']);
+        }
+        if (strlen($image) > 5 * 1024 * 1024) {
+            throw ValidationException::withMessages(['image_path' => 'The store image must be 5MB or smaller.']);
+        }
+
+        $path = 'store-locations/' . Str::uuid() . '.' . $extension;
+        Storage::disk('public')->put($path, $image);
+        $request->merge(['image_path' => '/storage/' . $path]);
+    }
+
+    /**
      * Display the specified resource.
      */
     public function show($id)
@@ -131,6 +161,8 @@ class StorePickupLocationController extends Controller
     {
         try {
             $location = StorePickupLocation::findOrFail($id);
+
+            $this->storeUploadedImage($request);
 
             $validated = $request->validate([
                 'name' => 'sometimes|required|string|max:255',

@@ -18,6 +18,13 @@ class CmsPageContent extends Model
         'product-detail-footer',
         'loyalty-rewards',
         'gift-cards',
+        'affiliates',
+        'membership',
+        'faq',
+        'footer',
+        'home',
+        'knowledge-base',
+        'disputes',
     ];
 
     protected $fillable = ['page_key', 'content', 'updated_by'];

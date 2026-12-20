@@ -4,6 +4,7 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Facades\Storage;
 
 class KnowledgeBaseBanner extends Model
 {
@@ -23,11 +24,30 @@ class KnowledgeBaseBanner extends Model
         'search_placeholder',
         'image_path',
         'features',
+        'colors',
+        'title_pink_words',
         'is_active',
     ];
 
     protected $casts = [
         'features' => 'array',
+        'colors' => 'array',
+        'title_pink_words' => 'array',
         'is_active' => 'boolean',
     ];
+
+    /** image_path holds an uploaded file or the address of a photo from the CMS upload. */
+    public function imageUrl(): ?string
+    {
+        if (!$this->image_path) {
+            return null;
+        }
+
+        return $this->hasImageAddress() ? $this->image_path : Storage::disk('public')->url($this->image_path);
+    }
+
+    public function hasImageAddress(): bool
+    {
+        return str_starts_with((string) $this->image_path, '/') || str_starts_with((string) $this->image_path, 'http');
+    }
 }

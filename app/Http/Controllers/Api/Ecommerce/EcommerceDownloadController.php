@@ -53,9 +53,19 @@ class EcommerceDownloadController extends Controller
         $entries = $this->entries($request);
         $summary = $this->summary($entries);
 
+        // "Upcoming File Expirations" box: the two files that expire soonest.
+        $upcoming = $entries
+            ->filter(fn (array $e) => ! empty($e['expires_at']) && $e['availability'] !== 'expired')
+            ->sortBy(fn (array $e) => \Carbon\Carbon::parse($e['expires_at'])->getTimestamp())
+            ->take(2)
+            ->values();
+
         return response()->json([
             'success' => true,
-            'data' => $summary + ['permissions' => $this->permissions()],
+            'data' => $summary + [
+                'upcoming_expirations' => $upcoming,
+                'permissions' => $this->permissions(),
+            ],
         ]);
     }
 
