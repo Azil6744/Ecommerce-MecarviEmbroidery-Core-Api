@@ -45,6 +45,7 @@ class WebsiteBannerController extends Controller
                         'theme_color' => $banner->theme_color ?? $def['theme_color'],
                         'accent_color' => $banner->accent_color ?? $def['accent_color'],
                         'colors' => $banner->colors,
+                        'extras' => $banner->extras,
                         'is_active' => (bool)$banner->is_active,
                         'is_customized' => true,
                         'updated_at' => $banner->updated_at ? $banner->updated_at->toISOString() : null,
@@ -97,6 +98,7 @@ class WebsiteBannerController extends Controller
                         'theme_color' => $banner->theme_color ?? ($def['theme_color'] ?? '#059669'),
                         'accent_color' => $banner->accent_color ?? ($def['accent_color'] ?? '#10b981'),
                         'colors' => $banner->colors,
+                        'extras' => $banner->extras,
                         'is_active' => (bool)$banner->is_active,
                         'is_customized' => true,
                         'updated_at' => $banner->updated_at ? $banner->updated_at->toISOString() : null,
@@ -147,6 +149,7 @@ class WebsiteBannerController extends Controller
                     'theme_color' => $banner->theme_color ?? $defaults['theme_color'],
                     'accent_color' => $banner->accent_color ?? $defaults['accent_color'],
                     'colors' => $banner->colors,
+                        'extras' => $banner->extras,
                     'is_active' => (bool)$banner->is_active,
                     'is_customized' => true,
                     'updated_at' => $banner->updated_at ? $banner->updated_at->toISOString() : null,
@@ -219,6 +222,8 @@ class WebsiteBannerController extends Controller
                 'accent_color' => 'nullable|string|max:50',
                 'colors' => 'nullable|array',
                 'colors.*' => 'nullable|string|max:50',
+                'extras' => 'nullable|array',
+                'extras.*' => 'nullable|string|max:1000',
                 'is_active' => 'nullable',
                 'image' => 'nullable|image|mimes:jpeg,png,jpg,gif,webp,svg|max:51200',
             ]);
@@ -282,6 +287,9 @@ class WebsiteBannerController extends Controller
             if ($request->has('colors')) {
                 $banner->colors = array_filter($validated['colors'] ?? []);
             }
+            if ($request->has('extras')) {
+                $banner->extras = array_filter($validated['extras'] ?? [], fn ($v) => $v !== null && $v !== '');
+            }
             if ($request->has('is_active')) {
                 $banner->is_active = filter_var($request->input('is_active'), FILTER_VALIDATE_BOOLEAN);
             }
@@ -315,6 +323,7 @@ class WebsiteBannerController extends Controller
                         'theme_color' => $banner->theme_color,
                         'accent_color' => $banner->accent_color,
                         'colors' => $banner->colors,
+                        'extras' => $banner->extras,
                         'is_active' => (bool)$banner->is_active,
                         'is_customized' => true,
                         'updated_at' => $banner->updated_at ? $banner->updated_at->toISOString() : null,

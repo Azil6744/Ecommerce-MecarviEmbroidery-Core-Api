@@ -26,11 +26,13 @@ class WebsiteBanner extends Model
         'theme_color',
         'accent_color',
         'colors',
+        'extras',
         'is_active',
     ];
 
     protected $casts = [
         'colors' => 'array',
+        'extras' => 'array',
         'is_active' => 'boolean',
     ];
 
