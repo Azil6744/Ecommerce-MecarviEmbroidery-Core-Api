@@ -74,6 +74,7 @@ class AdminRouteGuard
         'ContactFormSubmissionController@*',
         'CareerSupportFormSubmissionController@*',
         'ScheduleFormSubmissionController@*',
+        'UserSubmittedQuestionController@*',
         'NotificationSettingsController@*',
         'QuoteFormFieldController@getPageSettings',
         'VariableSettingController@staffOptions',

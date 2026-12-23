@@ -3,7 +3,9 @@
 namespace App\Http\Controllers\Api\Ecommerce;
 
 use App\Http\Controllers\Controller;
+use App\Exceptions\OrderRuleException;
 use App\Models\EcommerceQuotation;
+use App\Services\QuotationService;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Schema;
@@ -45,12 +47,24 @@ class EcommerceQuotationController extends Controller
         if (empty($data['customer_email']) && ! empty($data['contact_email'])) {
             $data['customer_email'] = $data['contact_email'];
         }
-        if (! $this->isAdminRequest($request) && isset($data['metadata'])) {
-            unset($data['metadata']['builder_data'], $data['metadata']['internal_notes']);
+        if (empty($data['contact_email'])) {
+            $data['contact_email'] = $data['customer_email'] = $request->user()?->email
+                ?? throw \Illuminate\Validation\ValidationException::withMessages(['customer_email' => ['Please enter your email address.']]);
         }
-        if (empty($data['contact_email']) && empty($data['customer_email'])) {
-            $data['contact_email'] = 'customer@example.com';
-            $data['customer_email'] = 'customer@example.com';
+        if (! $this->isAdminRequest($request)) {
+            // A new request is always open; its number, price and expiry are ours to set.
+            unset($data['quote_number'], $data['valid_until']);
+            $data['status'] = 'pending';
+            if (isset($data['metadata'])) {
+                $data['metadata'] = QuotationService::customerMetadata($data['metadata']);
+            }
+            if (isset($data['customization'])) {
+                $data['customization']['attachments'] = $this->uploadedArtwork($data['customization']['attachments'] ?? []);
+                unset($data['customization']['artwork_url'], $data['customization']['logo_url']);
+            }
+        }
+        if (! empty($data['product_id']) && ! \App\Models\Product::whereKey($data['product_id'])->exists()) {
+            throw \Illuminate\Validation\ValidationException::withMessages(['product_id' => ['This product is no longer available.']]);
         }
 
         if (empty($data['quantity'])) {
@@ -125,6 +139,9 @@ class EcommerceQuotationController extends Controller
         $item = $this->resolveQuotation($request, $id);
         $previousStatus = strtolower((string) $item->status);
         $isAdmin = $this->isAdminRequest($request);
+        if (! $isAdmin) {
+            return $this->customerUpdate($request, $item);
+        }
 
         $rules = [
             'company_name' => ['sometimes', 'nullable', 'string', 'max:255'],
@@ -138,129 +155,107 @@ class EcommerceQuotationController extends Controller
             'status' => ['sometimes', 'required', 'string', 'max:80'],
             'total_estimated' => ['sometimes', 'nullable', 'numeric', 'min:0'],
             'valid_until' => ['sometimes', 'nullable', 'date'],
-            'decline_reason' => ['sometimes', 'nullable', 'string', 'max:255'],
-            'decline_info' => ['sometimes', 'nullable', 'string', 'max:1000'],
-            'revision_notes' => ['sometimes', 'nullable', 'string', 'max:1000'],
-            'revision_reason' => ['sometimes', 'nullable', 'string', 'max:255'],
         ];
 
-        if ($isAdmin) {
-            $rules['quote_number'] = ['sometimes', 'required', 'string', 'max:255'];
-            $rules['product_id'] = ['sometimes', 'nullable', 'integer'];
-        }
+        $rules['quote_number'] = ['sometimes', 'required', 'string', 'max:255'];
+        $rules['product_id'] = ['sometimes', 'nullable', 'integer'];
 
         $validated = $request->validate($rules);
-        $newStatus = strtolower((string) ($validated['status'] ?? $item->status));
+        $newStatus = QuotationService::status((string) ($validated['status'] ?? $item->status));
+        if ($newStatus === 'accepted' && $previousStatus !== 'accepted') {
+            [$item, $order] = app(QuotationService::class)->accept($item);
+
+            return $this->acceptedAnswer($request, $item, $order);
+        }
+        if (isset($validated['status'])) {
+            $validated['status'] = $newStatus;
+        }
 
         $meta = $item->metadata ?? [];
         if (isset($validated['metadata']) && is_array($validated['metadata'])) {
-            if (! $isAdmin) {
-                // Prices and internal notes from the Quote Builder are the admin's; customers cannot replace them.
-                unset($validated['metadata']['builder_data'], $validated['metadata']['internal_notes']);
-            }
             $meta = array_merge($meta, $validated['metadata']);
         }
-        $timeline = $meta['timeline'] ?? [];
-
-        // Store decline reasons into metadata if provided
-        if (!empty($validated['decline_reason']) || $newStatus === 'declined' || $newStatus === 'rejected') {
-            $reason = $validated['decline_reason'] ?? 'Quote declined by customer';
-            $info = $validated['decline_info'] ?? null;
-            $meta['decline_reason'] = [
-                'reason' => $reason,
-                'additional_info' => $info,
-                'declined_at' => now()->toIso8601String(),
-            ];
-            $timeline[] = [
-                'title' => 'Quote Declined',
-                'date' => now()->format('M d, Y h:i A'),
-                'description' => $reason . ($info ? ': ' . $info : ''),
-                'iconType' => 'decline',
-            ];
-            unset($validated['decline_reason'], $validated['decline_info']);
-        }
-
-        // Handle Revision Request by customer
-        if ($newStatus === 'revision_requested' || !empty($validated['revision_notes']) || !empty($validated['revision_reason'])) {
-            $newStatus = 'revision_requested';
-            $validated['status'] = 'revision_requested';
-            $revNotes = $validated['revision_notes'] ?? $validated['decline_info'] ?? 'Customer requested changes';
-            $revReason = $validated['revision_reason'] ?? $validated['decline_reason'] ?? 'Revision requested';
-
-            $currentVersion = (int) ($meta['version'] ?? 1);
-            $history = $meta['revision_history'] ?? [];
-            $history[] = [
-                'version' => $currentVersion,
-                'requested_at' => now()->toIso8601String(),
-                'requested_by' => 'customer',
-                'notes' => $revNotes,
-                'reason' => $revReason,
-                'previous_price' => (float) ($item->quote_price ?? $item->total_estimated),
-            ];
-
-            $meta['revision_history'] = $history;
-            $meta['latest_revision_request'] = [
-                'notes' => $revNotes,
-                'reason' => $revReason,
-                'requested_at' => now()->toIso8601String(),
-                'previous_price' => (float) ($item->quote_price ?? $item->total_estimated),
-            ];
-
-            $timeline[] = [
-                'title' => 'Revision Requested (v' . $currentVersion . ')',
-                'date' => now()->format('M d, Y h:i A'),
-                'description' => $revNotes,
-                'iconType' => 'request',
-            ];
-
-            unset($validated['revision_notes'], $validated['revision_reason']);
-        }
-
-        if (in_array($newStatus, ['approved', 'accepted'], true)) {
-            $timeline[] = [
-                'title' => 'Quote Accepted',
-                'date' => now()->format('M d, Y h:i A'),
-                'description' => 'You accepted the quote (Total: $' . number_format((float) ($item->quote_price ?? $item->total_estimated), 2) . ')',
-                'iconType' => 'accept',
-            ];
-        }
-
-        $meta['timeline'] = $timeline;
         $validated['metadata'] = $meta;
 
         $item->update($validated);
         $item->load(['product', 'user:id,name,email']);
 
-        if ($previousStatus !== $newStatus && in_array($newStatus, ['approved', 'accepted'], true)) {
-            try {
-                $email = $item->contact_email ?: $item->customer_email ?: optional($item->user)->email;
-                if ($email) {
-                    app(\App\Services\EmailNotificationService::class)->sendEvent('approved_qoute', [
-                        'customer_name' => $item->customer_name ?: 'Customer',
-                        'customer_email' => $email,
-                        'quote_number' => $item->quote_number,
-                        'total_amount' => '$' . number_format((float) ($item->quote_price ?? $item->total_estimated), 2),
-                        'site_name' => config('app.name', 'Mecarvi Embroidery'),
-                    ], $email);
-                }
-            } catch (\Throwable $e) {
-                \Illuminate\Support\Facades\Log::warning('Failed sending approved_qoute email: ' . $e->getMessage());
+        return response()->json(['success' => true, 'data' => $this->withoutInternalNotes($request, $item)]);
+    }
+
+    /** What a customer may do with a quote: accept it, decline it, ask for changes or add a note. */
+    private function customerUpdate(Request $request, EcommerceQuotation $item)
+    {
+        $data = $request->validate([
+            'status' => ['nullable', 'string', 'in:accepted,approved,declined,rejected,revision_requested'],
+            'customer_note' => ['nullable', 'string', 'max:500'],
+            'decline_reason' => ['nullable', 'string', 'max:255'],
+            'decline_info' => ['nullable', 'string', 'max:1000'],
+            'revision_notes' => ['nullable', 'string', 'max:1000'],
+            'revision_reason' => ['nullable', 'string', 'max:255'],
+        ]);
+        $status = QuotationService::status((string) ($data['status'] ?? ''));
+        if ($status === '' && (filled($data['revision_notes'] ?? null) || filled($data['revision_reason'] ?? null))) {
+            $status = 'revision_requested';
+        }
+        $note = trim((string) ($data['customer_note'] ?? ''));
+
+        if ($status === 'accepted') {
+            [$item, $order] = app(QuotationService::class)->accept($item, $request->user(), $note);
+
+            return $this->acceptedAnswer($request, $item, $order);
+        }
+        if ($status === '' && $note === '') {
+            throw new OrderRuleException('Nothing to change on this quote.');
+        }
+
+        $item = \Illuminate\Support\Facades\DB::transaction(function () use ($item, $status, $note, $data) {
+            $item = EcommerceQuotation::whereKey($item->id)->lockForUpdate()->firstOrFail();
+            $meta = $item->metadata ?? [];
+
+            if ($status !== '') {
+                QuotationService::assertCustomerMay($item, $status);
             }
-        } elseif ($newStatus === 'revision_requested') {
+            $timeline = $meta['timeline'] ?? [];
+            $add = function (string $title, string $text, string $icon) use (&$timeline) {
+                $timeline[] = ['title' => $title, 'date' => now()->format('M d, Y h:i A'), 'at' => now()->toIso8601String(), 'description' => $text, 'iconType' => $icon];
+            };
+            if ($note !== '') {
+                $meta['customer_notes'] = array_slice(array_merge($meta['customer_notes'] ?? [], [['note' => $note, 'added_at' => now()->toIso8601String()]]), -20);
+                $add('Note Added', $note, 'request');
+            }
+            if ($status === 'declined') {
+                $reason = $data['decline_reason'] ?? 'Quote declined by customer';
+                $info = $data['decline_info'] ?? null;
+                $meta['decline_reason'] = ['reason' => $reason, 'additional_info' => $info, 'declined_at' => now()->toIso8601String()];
+                $add('Quote Declined', $reason . ($info ? ': ' . $info : ''), 'decline');
+            } elseif ($status === 'revision_requested') {
+                $request = [
+                    'notes' => $data['revision_notes'] ?? 'Customer requested changes',
+                    'reason' => $data['revision_reason'] ?? 'Revision requested',
+                    'requested_at' => now()->toIso8601String(),
+                    'previous_price' => (float) ($item->quote_price ?? $item->total_estimated),
+                ];
+                $version = (int) ($meta['version'] ?? 1);
+                $meta['latest_revision_request'] = $request;
+                $meta['revision_history'] = array_merge($meta['revision_history'] ?? [], [$request + ['version' => $version, 'requested_by' => 'customer']]);
+                $add('Revision Requested (v' . $version . ')', $request['notes'], 'request');
+            }
+            $meta['timeline'] = $timeline;
+            $item->update(['metadata' => $meta] + ($status !== '' ? ['status' => $status] : []));
+
+            return $item;
+        });
+        $item->load(['product', 'user:id,name,email']);
+
+        if ($status === 'revision_requested') {
             try {
-                $email = $item->contact_email ?: $item->customer_email ?: optional($item->user)->email;
-                if ($email) {
+                if ($email = $item->contact_email ?: $item->customer_email ?: $item->user?->email) {
                     app(\App\Services\EmailNotificationService::class)->sendEvent('quote_revision_requested', [
                         'customer_name' => $item->customer_name ?: 'Customer',
                         'customer_email' => $email,
                         'quote_number' => $item->quote_number,
-                        'revision_notes' => $meta['latest_revision_request']['notes'] ?? 'Revision requested',
-                        'site_name' => config('app.name', 'Mecarvi Embroidery'),
-                    ], $email);
-                    app(\App\Services\EmailNotificationService::class)->sendEvent('customer_qoute_request', [
-                        'customer_name' => $item->customer_name ?: 'Customer',
-                        'customer_email' => $email,
-                        'quote_number' => $item->quote_number,
+                        'revision_notes' => $item->metadata['latest_revision_request']['notes'],
                         'site_name' => config('app.name', 'Mecarvi Embroidery'),
                     ], $email);
                 }
@@ -270,6 +265,38 @@ class EcommerceQuotationController extends Controller
         }
 
         return response()->json(['success' => true, 'data' => $this->withoutInternalNotes($request, $item)]);
+    }
+
+    private function acceptedAnswer(Request $request, EcommerceQuotation $item, \App\Models\EcommerceOrder $order)
+    {
+        return response()->json([
+            'success' => true,
+            'data' => $this->withoutInternalNotes($request, $item->load(['product', 'user:id,name,email'])),
+            'order' => ['id' => $order->id, 'order_number' => $order->order_number, 'total_amount' => (float) $order->total_amount, 'payment_status' => $order->payment_status],
+        ]);
+    }
+
+    /** Only files uploaded through uploadArtwork() are kept: a link typed by a visitor never reaches the admin. */
+    private function uploadedArtwork($files): array
+    {
+        return collect(is_array($files) ? $files : [])
+            ->filter(fn ($f) => is_array($f) && is_string($f['url'] ?? null) && preg_match('#^/storage/quote-attachments/requests/[a-f0-9-]{36}\.[a-z0-9]{2,5}$#', $f['url']))
+            ->take(10)
+            ->map(fn ($f) => ['name' => mb_substr(basename((string) ($f['name'] ?? 'Artwork')), 0, 150), 'url' => $f['url']])
+            ->values()->all();
+    }
+
+    /** The customer's logo or design file, sent before the quote request itself. */
+    public function uploadArtwork(Request $request)
+    {
+        $request->validate(['file' => \App\Http\Controllers\Api\Admin\AdminQuotationController::FILE_RULES], \App\Http\Controllers\Api\Admin\AdminQuotationController::FILE_MESSAGES);
+        $file = $request->file('file');
+        $path = $file->storeAs('quote-attachments/requests', Str::uuid() . '.' . strtolower($file->getClientOriginalExtension()), 'public');
+        if (! $path) {
+            return response()->json(['success' => false, 'message' => 'The file could not be saved. Please try again.'], 500);
+        }
+
+        return response()->json(['success' => true, 'data' => ['name' => $file->getClientOriginalName(), 'url' => '/storage/' . $path]], 201);
     }
 
     public function requestRevision(Request $request, $id)
@@ -291,6 +318,9 @@ class EcommerceQuotationController extends Controller
     public function destroy(Request $request, $id)
     {
         $item = $this->resolveQuotation($request, $id);
+        if (! $this->isAdminRequest($request) && strtolower((string) $item->status) !== 'pending') {
+            throw new OrderRuleException('Only a request that has not been answered yet can be deleted.');
+        }
         $item->delete();
 
         return response()->json(['success' => true, 'message' => 'Deleted successfully']);
@@ -329,12 +359,8 @@ class EcommerceQuotationController extends Controller
                       ->orWhereRaw('LOWER(contact_email) = ?', [$userEmail]);
                 }
             });
-        } elseif (! $user && $request->filled('email')) {
-            $reqEmail = strtolower(trim((string) $request->input('email')));
-            $query->where(function ($q) use ($reqEmail) {
-                $q->whereRaw('LOWER(customer_email) = ?', [$reqEmail])
-                  ->orWhereRaw('LOWER(contact_email) = ?', [$reqEmail]);
-            });
+        } elseif (! $user) {
+            $query->whereRaw('1 = 0'); // quotes are only shown to a signed-in owner
         }
 
         return $query;

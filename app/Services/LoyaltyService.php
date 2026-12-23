@@ -671,8 +671,36 @@ class LoyaltyService
         $before = self::tierFor($lifetimeBefore, $business);
         $after = self::tierFor($lifetimeAfter, $business);
         if ($after['min_points'] > $before['min_points']) {
-            self::notify($user, 'loyalty_tier_upgraded', ['tier_name' => $after['name'], 'previous_tier' => $before['name']], 'notify_on_tier_upgrade');
+            self::notify($user, 'loyalty_tier_upgraded', self::tierData($before, $after), 'notify_on_tier_upgrade');
         }
+    }
+
+    /** Points taken back can drop the member to a lower tier. */
+    protected static function checkTierDowngrade(User $user, int $lifetimeBefore, int $lifetimeAfter): void
+    {
+        $business = self::isBusinessUser($user);
+        $before = self::tierFor($lifetimeBefore, $business);
+        $after = self::tierFor($lifetimeAfter, $business);
+        if ($after['min_points'] < $before['min_points']) {
+            self::notify($user, 'loyalty_tier_downgraded', self::tierData($before, $after), 'notify_on_tier_upgrade');
+        }
+    }
+
+    private static function tierData(array $before, array $after): array
+    {
+        $benefits = array_filter([(float) ($after['bonus_percent'] ?? 0) > 0 ? '+' . (float) $after['bonus_percent'] . '% bonus points' : null, $after['perk_badge'] ?? null]);
+
+        return ['tier_name' => $after['name'], 'previous_tier' => $before['name'], 'tier_benefits' => implode(', ', $benefits) ?: null];
+    }
+
+    /** The customer is told when their rewards account is locked or unlocked. */
+    public static function notifyLock(User $user, CustomerPointsBalance $balance): void
+    {
+        EmailNotificationService::queue($balance->is_locked ? 'loyalty_account_disabled' : 'loyalty_account_enabled', [
+            'customer_name' => $user->name,
+            'points_balance' => (int) $balance->available_points,
+            'reason' => $balance->is_locked ? $balance->locked_reason : null,
+        ], $user->email, ['about' => $user]);
     }
 
     /** Mirror a change to Central Auth after commit (best effort; Core is the source of truth). */
@@ -1232,7 +1260,10 @@ class LoyaltyService
                             ]);
 
                             $balance->available_points -= $toReverse; // may go negative: spent points
+                            $lifetimeBefore = (int) $balance->lifetime_earned;
                             $balance->lifetime_earned = max(0, $balance->lifetime_earned - $toReverse);
+                            self::notify($user, 'loyalty_points_reversed', ['points' => '-' . $toReverse, 'reason' => $reason, 'order_number' => $order->order_number, 'points_balance' => $balance->available_points], 'notify_on_adjustment');
+                            self::checkTierDowngrade($user, $lifetimeBefore, (int) $balance->lifetime_earned);
 
                             if ($left > 0) {
                                 $balance->needs_review = true;
@@ -1299,6 +1330,7 @@ class LoyaltyService
                 $balance->redeemed_points = max(0, $balance->redeemed_points - $total);
                 self::persist($balance);
 
+                self::notify($user, 'loyalty_points_reversed', ['points' => '+' . $total, 'reason' => $reason, 'order_number' => $order->order_number, 'points_balance' => $balance->available_points], 'notify_on_adjustment');
                 self::syncCentralAuth($user, $total, 'manual_added', $reason);
 
                 return true;
@@ -1648,7 +1680,9 @@ class LoyaltyService
                     'reason' => $reason,
                     'points_balance' => $balance->available_points,
                 ], 'notify_on_adjustment');
-                if (!$isDeduction) {
+                if ($isDeduction) {
+                    self::checkTierDowngrade($user, $lifetimeBefore, (int) $balance->lifetime_earned);
+                } else {
                     self::checkTierUpgrade($user, $lifetimeBefore, (int) $balance->lifetime_earned);
                 }
 
@@ -1737,6 +1771,9 @@ class LoyaltyService
                 $b->review_reason = null;
             }
             $b->save();
+            if ($before['is_locked'] !== $locked && ($user = User::find($userId))) {
+                self::notifyLock($user, $b);
+            }
             LoyaltyAuditLog::record($locked ? 'account_frozen' : 'account_unfrozen', $adminId, $userId, $reason, $before, ['is_locked' => $locked]);
 
             return $b;

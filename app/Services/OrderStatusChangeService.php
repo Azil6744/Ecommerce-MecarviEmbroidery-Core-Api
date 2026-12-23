@@ -605,6 +605,7 @@ class OrderStatusChangeService
             'audit' => $audit,
         ];
 
+        $dateBefore = $order->estimated_delivery_at;
         DB::transaction(function () use ($order, $from, $to, $release, $actor) {
             $meta = (array) ($order->metadata ?? []);
             unset($meta['status_before_hold'], $meta['hold_reason']);
@@ -620,8 +621,11 @@ class OrderStatusChangeService
             $this->record($order, $from, $to, 'Hold released: ' . $release['outcome'], $release['reason'] . ' ' . $release['details'], $actor);
         });
         if ($release['notify']) {
+            // A later date is a delay, and the customer is told so.
+            $later = $dateBefore && $release['revised_delivery_date'] && \Illuminate\Support\Carbon::parse($release['revised_delivery_date'])->startOfDay()->gt($dateBefore);
+            $delayed = ! $later ? null : (in_array($to, OrderStatus::HANDED_OVER, true) ? 'order_delivery_delayed' : 'order_delayed');
             $this->notify($order, $to, $release['details'] . ($release['revised_delivery_date']
-                ? ' New estimated delivery: ' . \Illuminate\Support\Carbon::parse($release['revised_delivery_date'])->format('M d, Y') . '.' : ''), $release['notify'], 'Hold Released – ' . OrderStatus::label($to));
+                ? ' New estimated delivery: ' . \Illuminate\Support\Carbon::parse($release['revised_delivery_date'])->format('M d, Y') . '.' : ''), $release['notify'], 'Hold Released – ' . OrderStatus::label($to), $delayed);
         }
 
         return ['order' => $order, 'message' => 'Hold released. The order is ' . OrderStatus::label($to) . ' again.'];
@@ -629,6 +633,7 @@ class OrderStatusChangeService
 
     private function cancel(EcommerceOrder $order, string $from, array $data, array $audit, Request $request, User $actor): array
     {
+        $this->cancellationRequested = $order->after_sales_status === 'cancellation_requested';
         $refundable = self::refundable($order);
         $action = $data['refund_action'];
         $amount = match ($action) {
@@ -684,6 +689,95 @@ class OrderStatusChangeService
         $this->notify($order, OrderStatus::CANCELLED, $cancellation['reason'] . '. ' . $cancellation['description'], $cancellation['notify']);
 
         return ['order' => $order, 'message' => 'Order cancelled.' . ($refund['message'] ? ' ' . $refund['message'] : '')];
+    }
+
+    /**
+     * The customer cancels before production. The wallet part goes back at once (Mecarvi Cash Settings); what was
+     * paid by card or PayPal is put in Refund Requests, where staff send it. An unpaid order has nothing to refund.
+     */
+    public function customerCancel(EcommerceOrder $order, User $customer, string $reason, ?string $details): EcommerceOrder
+    {
+        $lock = Cache::lock('order-status-change-' . $order->id, 60);
+        if (! $lock->get()) {
+            throw new OrderRuleException('This order is being changed right now. Please try again in a moment.', 409);
+        }
+
+        try {
+            $order = $order->fresh(['items']);
+            $from = strtolower((string) $order->status);
+            if ($order->is_replacement) {
+                throw new OrderRuleException('A replacement order cannot be cancelled here. Please contact us about your replacement request.');
+            }
+            if (! in_array($from, OrderStatus::BEFORE_PRODUCTION, true)) {
+                throw new OrderRuleException('This order can no longer be cancelled from the customer panel.');
+            }
+            $paid = self::refundable($order);
+            $cards = array_sum(OrderTenderRefundService::giftCardRemaining($order)) + array_sum(OrderTenderRefundService::voucherRemaining($order));
+
+            DB::transaction(function () use ($order, $from, $customer, $reason, $details) {
+                $meta = (array) ($order->metadata ?? []);
+                $meta['cancellation_reason'] = $reason;
+                $meta['cancellation_details'] = $details;
+                $meta['cancelled_at'] = now()->toIso8601String();
+                $meta['cancelled_by'] = 'customer';
+                $order->update(['status' => OrderStatus::CANCELLED, 'metadata' => $meta]);
+                $this->releaseResources($order, 'order cancelled by customer', $customer);
+                $this->record($order, $from, OrderStatus::CANCELLED, 'Order cancelled: ' . $reason, $details, $customer);
+            });
+            $order->refresh();
+
+            $wallet = $paid > 0 ? min($paid, MecarviCashService::restoreOrderWalletPayment($order, 'Order cancelled by customer')) : 0.0;
+            $due = round($paid - $wallet, 2);
+            DB::transaction(function () use ($order, $customer, $reason, $details, $paid, $wallet, $due, $cards) {
+                if ($due > 0) {
+                    $this->cancellationRefundRequest($order, $due, $reason, $details, $customer);
+                }
+                $meta = (array) ($order->metadata ?? []);
+                $meta['refund_amount'] = $paid > 0 ? $paid : round($cards, 2);
+                $meta['refund_status'] = match (true) {
+                    $due > 0 => 'Refund Initiated',
+                    $wallet > 0 => 'Refunded to Wallet',
+                    $cards > 0 => 'Refunded',
+                    default => 'No Refund',
+                };
+                if ($wallet > 0) {
+                    $meta['wallet_restored_amount'] = $wallet;
+                }
+                if ($due <= 0 && ($wallet > 0 || $cards > 0)) {
+                    $meta['refund_to'] = $wallet > 0 ? 'Mecarvi Cash wallet' : 'Gift card / voucher used on this order';
+                }
+                $order->update(['metadata' => $meta] + ($wallet > 0 ? ['payment_status' => $due > 0 ? 'partially_refunded' : 'refunded'] : []));
+            });
+
+            return $order;
+        } finally {
+            $lock->release();
+        }
+    }
+
+    private function cancellationRefundRequest(EcommerceOrder $order, float $amount, string $reason, ?string $details, User $customer): EcommerceReturn
+    {
+        return EcommerceReturn::create([
+            'return_number' => self::refundNumber(),
+            'user_id' => $order->user_id ?: $customer->id,
+            'order_id' => $order->id,
+            'order_number' => $order->order_number,
+            'customer_name' => $order->customer_name ?: 'Customer',
+            'reason' => 'Order cancelled: ' . $reason,
+            'status' => 'processing',
+            'return_status' => 'Refund Processing',
+            'return_status_detail' => 'The customer cancelled this order before production. The refund is waiting to be sent.',
+            'refund_origin' => ReturnRefundService::DIRECT,
+            'claim_type' => 'order_cancellation',
+            'refund_amount' => $amount,
+            'items_subtotal' => $amount,
+            'estimated_refund_amount' => $amount,
+            'refund_method' => self::REFUND_METHODS['original'],
+            'currency' => $order->currency ?: 'USD',
+            'customer_explanation' => $details,
+            'requested_at' => now(),
+            'return_items' => [],
+        ]);
     }
 
     private static function methodLabel(EcommerceOrder $order, string $method): string
@@ -797,7 +891,9 @@ class OrderStatusChangeService
             $order->update(['metadata' => $meta]);
         }
 
-        \App\Models\Donation::where('order_id', $order->order_number)->where('status', '!=', 'Refunded')->update([
+        // A donation that was never paid has nothing to give back.
+        \App\Models\Donation::where('order_id', $order->order_number)->where('status', 'Pending')->update(['status' => 'Failed']);
+        \App\Models\Donation::where('order_id', $order->order_number)->whereNotIn('status', ['Refunded', 'Failed'])->update([
             'status' => 'Refunded',
             'reversed_by' => $actor?->name ?? 'Admin',
             'reversed_at' => now(),
@@ -844,7 +940,18 @@ class OrderStatusChangeService
     }
 
     /** Email and SMS to the customer, once per change. A failure never undoes the change. */
-    private function notify(EcommerceOrder $order, string $to, ?string $reason, ?array $channels = null, ?string $statusLabel = null): void
+    /** Details of the customer's cancellation request being answered by the current cancellation. */
+    private bool $cancellationRequested = false;
+
+    /** The order asked for the customer's artwork (hold reason or next action). */
+    private static function awaitsArtwork(EcommerceOrder $order): bool
+    {
+        $hold = (array) (((array) $order->metadata)['hold'] ?? []);
+
+        return ($hold['reason'] ?? '') === 'Awaiting Artwork / Design Changes' || ($hold['next_action'] ?? '') === 'Awaiting Artwork';
+    }
+
+    private function notify(EcommerceOrder $order, string $to, ?string $reason, ?array $channels = null, ?string $statusLabel = null, ?string $emailKey = null): void
     {
         $event = match ($to) {
             OrderStatus::PROCESSING => 'order_processing',
@@ -855,12 +962,15 @@ class OrderStatusChangeService
             OrderStatus::OUT_FOR_DELIVERY => 'order_out_for_delivery',
             OrderStatus::DELIVERED => 'order_delivered',
             OrderStatus::READY_FOR_PICKUP => 'order_ready_for_pickup',
-            OrderStatus::ON_HOLD => 'order_on_hold',
-            OrderStatus::CANCELLED => 'order_cancelled',
+            OrderStatus::PICKED_UP => 'order_picked_up',
+            OrderStatus::DELIVERY_EXCEPTION => 'order_delivery_failed',
+            OrderStatus::RETURNED_TO_SENDER => 'order_returned_to_sender',
+            OrderStatus::ON_HOLD => self::awaitsArtwork($order) ? 'order_artwork_required' : 'order_on_hold',
+            OrderStatus::CANCELLED => $this->cancellationRequested ? 'order_cancellation_approved' : 'order_cancelled',
             default => 'order_status_changed',
         };
-        if ($statusLabel) {
-            $event = 'order_status_changed';
+        if ($emailKey || $statusLabel) {
+            $event = $emailKey ?: 'order_status_changed';
         }
         try {
             app(EmailNotificationService::class)->sendOrderEvent($event, $order->fresh(['items', 'pickupLocation']), [
@@ -868,10 +978,12 @@ class OrderStatusChangeService
                 'reason' => $reason ?: OrderStatus::label($to),
                 'status_note' => $reason,
                 'hold_reason' => $reason,
+                'artwork_notes' => $reason,
+                'picked_up_at' => now()->format('M j, Y'),
                 'delay_reason' => $reason,
                 'cancellation_reason' => $reason,
                 'proof_url' => rtrim((string) (config('services.user_panel.url') ?: url('/')), '/') . '/order-proof',
-            ], $channels);
+            ], $channels, true, ['activity' => false]);
             $order->logActivity('customer_notified', 'Customer Notified',
                 'The customer was told "' . ($statusLabel ?: OrderStatus::label($to)) . '" by ' . implode(' and ', array_map(fn ($c) => $c === 'sms' ? 'SMS' : 'Email', $channels ?: ['email', 'sms'])) . '.', true);
         } catch (\Throwable $e) {

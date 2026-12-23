@@ -202,7 +202,12 @@ class AdminMembershipCancellationController extends Controller
                     'customer_email' => $customerEmail,
                     'membership_plan' => $central['plan_name'] ?? $local->plan_name ?? 'Membership',
                     'cancellation_date' => $effectiveAt->format('M j, Y'),
-                    'refund_amount' => '$' . number_format($refundAmount, 2),
+                    'effective_date' => $effectiveAt->format('M j, Y'),
+                    'access_until' => $timing === 'immediate' ? null : $period['end']->format('M j, Y'),
+                    'reason' => $request->input('reason'),
+                    'cancellation_timing' => $timing,
+                    'membership_row_id' => $central['id'] ?? null,
+                    'refund_amount' => $refundAmount > 0 ? '$' . number_format($refundAmount, 2) : null,
                     'site_name' => config('app.name'),
                 ], $customerEmail);
             } catch (\Throwable $e) {

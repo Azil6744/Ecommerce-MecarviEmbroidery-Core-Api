@@ -47,6 +47,11 @@ class SendScheduledGiftCards extends Command
                         : false;
 
                     $locked->update(['status' => $sent ? 'delivered' : 'active']);
+                    if ($locked->issue_type === 'Purchased' && $locked->order_id) {
+                        \App\Models\EcommerceGiftCardOrder::whereKey($locked->order_id)
+                            ->whereRaw('LOWER(buyer_email) = ?', [strtolower((string) $locked->buyer_email)])
+                            ->first()?->update(['order_status' => $sent ? 'Gift Card Delivered' : 'Delivery Failed']);
+                    }
                     $locked->activityLogs()->create([
                         'action' => $sent ? 'Scheduled Delivery Sent' : 'Scheduled Delivery Failed',
                         'old_value' => 'scheduled',

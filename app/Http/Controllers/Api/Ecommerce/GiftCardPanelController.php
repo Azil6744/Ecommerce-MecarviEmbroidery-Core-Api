@@ -33,6 +33,12 @@ class GiftCardPanelController extends Controller
         return $this->run(fn () => GiftCardPanelService::details($request->user(), $ref));
     }
 
+    /** Emails the purchase receipt to the signed-in buyer. */
+    public function receipt(Request $request, string $ref): JsonResponse
+    {
+        return $this->run(fn () => GiftCardPanelService::sendReceipt($request->user(), $ref), 'Receipt sent.');
+    }
+
     public function generateCode(Request $request, string $ref): JsonResponse
     {
         return $this->run(fn () => GiftCardPanelService::generateCode($request->user(), $ref));

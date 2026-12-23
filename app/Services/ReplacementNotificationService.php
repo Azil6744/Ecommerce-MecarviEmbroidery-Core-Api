@@ -37,6 +37,7 @@ class ReplacementNotificationService
             $replacement->loadMissing(['user', 'order']);
             $email = $replacement->user?->email ?: $replacement->order?->customer_email;
             if ($email) {
+                $pickup = $event === 'ready_for_pickup' ? $replacement->replacementOrder?->pickupLocation : null;
                 app(EmailNotificationService::class)->sendEvent("customer_replacement_{$event}", [
                     'customer_name' => $replacement->user?->name ?: $replacement->order?->customer_name ?: 'Customer',
                     'customer_email' => $email,
@@ -45,8 +46,13 @@ class ReplacementNotificationService
                     'status' => $replacement->statusLabel(),
                     'title' => $title,
                     'message' => $body,
+                    'carrier' => $replacement->replacement_tracking_carrier ?: $replacement->replacementOrder?->tracking_carrier,
+                    'tracking_number' => $replacement->replacement_tracking_number ?: $replacement->replacementOrder?->tracking_number,
+                    'pickup_location_name' => $pickup?->name,
+                    'pickup_address' => $pickup?->address,
+                    'pickup_hours' => is_string($pickup?->hours) ? $pickup->hours : null,
                     'replacement_url' => rtrim((string) config('services.user_panel.url'), '/') . '/order-returns',
-                ], $email);
+                ], $email, null, true, ['about' => $replacement->order]);
             }
         } catch (\Throwable $e) {
             Log::warning("Failed sending replacement email [{$event}]: " . $e->getMessage());

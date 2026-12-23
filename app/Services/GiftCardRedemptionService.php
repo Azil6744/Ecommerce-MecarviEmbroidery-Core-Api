@@ -141,7 +141,12 @@ class GiftCardRedemptionService
             }
 
             $new = round($old - $amount, 2);
-            $card->update([
+            // "Date of First Use" cards start their expiry now.
+            $expiry = [];
+            if (! $card->expires_at && $card->expiration_policy === 'Date of First Use') {
+                $expiry = ['expires_at' => now()->addMonths((int) self::settings()['expiry_months'])];
+            }
+            $card->update($expiry + [
                 'current_balance' => $new,
                 'status' => $new <= 0 ? 'fully used' : 'partially used',
                 'last_used_at' => now(),

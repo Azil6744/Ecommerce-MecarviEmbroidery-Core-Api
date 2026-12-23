@@ -183,6 +183,47 @@ class VoucherService
         return \App\Services\OrderTenderRefundService::restoreVouchers($order, null, 'order cancelled', $actorId, $actorName);
     }
 
+    /** Runs scheduled voids and expires vouchers past their date (on every list and every hour). */
+    public static function syncExpired(): void
+    {
+        $settings = EcommerceVoucherSetting::current();
+        $today = Carbon::now($settings['timezone'] ?? 'UTC')->toDateString();
+
+        // Process scheduled voids whose date has arrived
+        $scheduled = EcommerceVoucher::query()
+            ->where('status', EcommerceVoucher::STATUS_ACTIVE)
+            ->whereNotNull('scheduled_void_at')
+            ->whereDate('scheduled_void_at', '<=', $today)
+            ->get();
+
+        foreach ($scheduled as $v) {
+            $cancelRemaining = ! empty($settings['cancel_remaining_on_void']);
+            $v->update([
+                'status' => EcommerceVoucher::STATUS_VOIDED,
+                'balance' => $cancelRemaining ? 0 : $v->balance,
+            ]);
+            EcommerceVoucherLog::create([
+                'voucher_id' => $v->id,
+                'log_type' => 'activity',
+                'action' => 'Voucher Voided',
+                'details' => 'Scheduled void executed' . ($v->void_reason ? ': ' . $v->void_reason : ''),
+                'performed_by' => 'System',
+            ]);
+        }
+
+        if (empty($settings['auto_expire'])) {
+            return;
+        }
+
+        EcommerceVoucher::query()
+            ->where('status', EcommerceVoucher::STATUS_ACTIVE)
+            ->whereNotNull('expires_at')
+            ->whereDate('expires_at', '<', $today)
+            ->get()
+            // One by one, so the customer of each voucher is emailed (CustomerEmailTriggers).
+            ->each(fn (EcommerceVoucher $v) => $v->update(['status' => EcommerceVoucher::STATUS_EXPIRED]));
+    }
+
     /**
      * Send expiration reminder emails for vouchers expiring in `notify_lead_days`.
      */
@@ -200,7 +241,9 @@ class VoucherService
         $vouchers = EcommerceVoucher::query()
             ->where('status', EcommerceVoucher::STATUS_ACTIVE)
             ->whereNotNull('holder_email')
-            ->whereDate('expires_at', $targetDate)
+            // Any voucher inside the window, so a missed night is caught up the next day.
+            ->whereDate('expires_at', '<=', $targetDate)
+            ->whereDate('expires_at', '>=', Carbon::now($tz)->toDateString())
             ->get();
 
         $sent = 0;
@@ -208,34 +251,24 @@ class VoucherService
             $alreadySent = EcommerceVoucherLog::query()
                 ->where('voucher_id', $voucher->id)
                 ->where('action', 'Expiry Reminder Sent')
+                ->where('details', 'like', '%' . $voucher->expires_at->toDateString() . '%')
                 ->exists();
 
             if ($alreadySent) {
                 continue;
             }
 
-            try {
-                Mail::raw(
-                    sprintf(
-                        "Hello %s,\n\nYour Mecarvi voucher %s (remaining balance: $%s) will expire on %s.\n\nThank you!",
-                        $voucher->holder_name,
-                        $voucher->code,
-                        number_format((float) $voucher->balance, 2),
-                        optional($voucher->expires_at)->format('M j, Y')
-                    ),
-                    function ($msg) use ($voucher) {
-                        $msg->to($voucher->holder_email)->subject("Your Voucher {$voucher->code} Expires Soon");
-                    }
-                );
-            } catch (\Throwable $e) {
-                // Mail transport may not be configured in local dev; still record attempt or skip
+            // Only vouchers that still have something to use.
+            if ((float) $voucher->balance <= 0 && $voucher->usage_type !== 'multi') {
+                continue;
             }
+            \App\Support\CustomerEmailTriggers::voucher('voucher_expiring', $voucher, [], ['once' => 'voucher-' . $voucher->id . '-' . $targetDate]);
 
             EcommerceVoucherLog::create([
                 'voucher_id' => $voucher->id,
                 'log_type' => 'activity',
                 'action' => 'Expiry Reminder Sent',
-                'details' => "Expiration reminder ({$leadDays} day lead time) queued for {$voucher->holder_email}",
+                'details' => "Reminder of the expiration on {$voucher->expires_at->toDateString()} sent to {$voucher->holder_email}",
                 'performed_by' => 'System',
             ]);
             $sent++;

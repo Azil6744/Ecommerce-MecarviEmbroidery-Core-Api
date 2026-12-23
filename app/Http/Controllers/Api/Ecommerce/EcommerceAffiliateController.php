@@ -820,33 +820,6 @@ class EcommerceAffiliateController extends Controller
         return response()->json(['success' => true, 'message' => 'Deleted successfully']);
     }
 
-    private function notifyCommissionPaid($commission): void
-    {
-        try {
-            $referrer = $commission->referrer;
-            if ($referrer && $referrer->email) {
-                $affiliate = $referrer->affiliate;
-                $label = $commission->order ? $commission->order->order_number : ucfirst(str_replace('_', ' ', $commission->source_type));
-                $emailService = app(\App\Services\EmailNotificationService::class);
-                $payload = [
-                    'customer_name' => $referrer->name,
-                    'customer_email' => $referrer->email,
-                    'payout_id' => 'PAY-' . $commission->id,
-                    'amount' => '$' . number_format((float) $commission->commission_amount, 2),
-                    'commission_amount' => '$' . number_format((float) $commission->commission_amount, 2),
-                    'referral_code' => $affiliate?->affiliate_code ?: 'N/A',
-                    'product_name' => 'Referral ' . $label,
-                    'site_name' => config('app.name', 'Mecarvi Embroidery'),
-                ];
-                $emailService->sendEvent('customer_pay_out', $payload, $referrer->email);
-                $emailService->sendEvent('customer_referral_commission', $payload, $referrer->email);
-                $emailService->sendEvent('referral_product_commission', $payload, $referrer->email);
-            }
-        } catch (\Throwable $e) {
-            \Illuminate\Support\Facades\Log::warning('Affiliate payout email notification failed: ' . $e->getMessage());
-        }
-    }
-
     /** Admin approves a pending commission (credits wallet immediately unless a holding period applies). */
     public function approveCommission(Request $request, $id)
     {
@@ -864,9 +837,6 @@ class EcommerceAffiliateController extends Controller
             return response()->json(['success' => false, 'message' => $e->getMessage()], 422);
         }
 
-        if ($commission->status === 'completed') {
-            $this->notifyCommissionPaid($commission);
-        }
 
         return response()->json([
             'success' => true,
@@ -916,9 +886,6 @@ class EcommerceAffiliateController extends Controller
             try {
                 if ($validated['action'] === 'approve') {
                     $commission = AffiliateCommissionService::approve($commission, $admin->id, true);
-                    if ($commission->status === 'completed') {
-                        $this->notifyCommissionPaid($commission);
-                    }
                 } else {
                     AffiliateCommissionService::decline($commission, $admin->id, $validated['reason'] ?? null);
                 }
@@ -968,7 +935,6 @@ class EcommerceAffiliateController extends Controller
             return response()->json(['success' => false, 'message' => 'Releasing the commission failed. It stays approved and can be retried.'], 502);
         }
         $commission = $commission->fresh();
-        $this->notifyCommissionPaid($commission);
 
         return response()->json([
             'success' => true,
@@ -1021,6 +987,8 @@ class EcommerceAffiliateController extends Controller
             return response()->json(['success' => false, 'message' => 'Commission not found.'], 404);
         }
 
+        // Used by the "Commission Reversed" email, sent when the commission changes.
+        \App\Support\CustomerEmailTriggers::$commissionReason = $validated['reason'] . '. ' . $validated['detailed_reason'];
         try {
             $commission = AffiliateCommissionService::reverse(
                 $commission,
@@ -1036,23 +1004,6 @@ class EcommerceAffiliateController extends Controller
 
         if (in_array($commission->status, ['reversed'], true)) {
             AffiliateCommissionService::resetFirstPurchaseIfNone((int) $commission->referrer_id, (int) $commission->referred_id);
-        }
-
-        $referrer = $commission->referrer;
-        try {
-            if ($referrer && $referrer->email) {
-                app(\App\Services\EmailNotificationService::class)->sendEvent('affiliate_payout_reversed', [
-                    'customer_name' => $referrer->name,
-                    'customer_email' => $referrer->email,
-                    'payout_id' => 'COMMISSION-' . $commission->id,
-                    'amount' => '$' . number_format((float) $validated['reversal_amount'], 2),
-                    'reason' => $validated['reason'],
-                    'detailed_reason' => $validated['detailed_reason'],
-                    'site_name' => config('app.name', 'Mecarvi Embroidery'),
-                ], $referrer->email);
-            }
-        } catch (\Throwable $e) {
-            \Illuminate\Support\Facades\Log::warning('Commission reversal email failed: ' . $e->getMessage());
         }
 
         return response()->json([

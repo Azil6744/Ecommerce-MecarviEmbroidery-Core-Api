@@ -165,7 +165,7 @@ class CheckoutChargeTest extends TestCase
         $card = $owner->paymentMethods()->create(['provider' => 'stripe', 'provider_customer_id' => 'cus_1', 'provider_payment_method_id' => 'pm_saved', 'brand' => 'Visa', 'last4' => '4242', 'is_default' => true]);
         // A guest who types the owner's email, and another customer.
         $this->buy(['customer_email' => 'owner@example.test', 'payment_method' => 'saved_card', 'saved_payment_method_id' => $card->id])->assertStatus(401);
-        $this->buy(['customer_email' => 'owner@example.test', 'payment_method' => 'wallet'])->assertStatus(500);
+        $this->buy(['customer_email' => 'owner@example.test', 'payment_method' => 'wallet'])->assertStatus(401);
         $this->actingAs(User::factory()->create())->postJson('/api/ecommerce/checkout', $this->body(['payment_method' => 'saved_card', 'saved_payment_method_id' => $card->id]))->assertStatus(422);
         $this->assertSame(500.0, (float) $owner->fresh()->wallet_balance);
         $this->assertSame([], $this->sent);

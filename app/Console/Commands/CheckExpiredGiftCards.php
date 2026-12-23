@@ -4,7 +4,6 @@ namespace App\Console\Commands;
 
 use Illuminate\Console\Command;
 use App\Models\EcommerceGiftCard;
-use App\Support\GiftCardMailer;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
@@ -62,15 +61,7 @@ class CheckExpiredGiftCards extends Command
                         'old_value' => (string) $oldBalance,
                         'new_value' => '0.00',
                     ]);
-
-                    $email = $giftCard->recipient_email ?: $giftCard->owner_email;
-                    if ($email) {
-                        GiftCardMailer::sendExpired($email, [
-                            'code' => $giftCard->code,
-                            'balance' => $oldBalance,
-                            'recipient_name' => $giftCard->recipient_name,
-                        ]);
-                    }
+                    // The customer is emailed by CustomerEmailTriggers when the status becomes "expired".
                 });
 
                 $this->info("Gift card ID {$giftCard->id} ({$giftCard->code}) marked as expired.");

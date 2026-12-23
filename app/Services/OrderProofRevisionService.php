@@ -86,7 +86,8 @@ class OrderProofRevisionService
             return;
         }
         try {
-            app(EmailNotificationService::class)->sendProofEvent('order_proof_ready', $proof, [
+            app(EmailNotificationService::class)->sendProofEvent(self::versionOf($proof) === 'V1' ? 'order_proof_ready' : 'order_proof_revised', $proof, [
+                'proof_version' => self::versionOf($proof),
                 'comment_text' => $message ?: 'Your order design proof is ready for review.',
             ]);
         } catch (\Throwable $e) {

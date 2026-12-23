@@ -166,6 +166,11 @@ Route::prefix('v1')->group(function () {
     Route::post('/internal/risk-sync', [\App\Http\Controllers\Api\InternalNotificationController::class, 'riskSync'])
         ->name('api.v1.internal.risk-sync');
 
+    // Invoices, estimates, credit memos and contracts opened from an email.
+    Route::get('/public/documents/{kind}/{id}/{token}', [\App\Http\Controllers\Api\PublicDocumentController::class, 'show'])
+        ->whereNumber('id')->middleware('throttle:60,1');
+    Route::post('/internal/notifications/account-email', [\App\Http\Controllers\Api\InternalNotificationController::class, 'accountEmail'])
+        ->middleware('throttle:300,1');
     Route::post('/internal/notifications/user-registered', [\App\Http\Controllers\Api\InternalNotificationController::class, 'userRegistered'])
         ->name('api.v1.internal.notifications.user-registered');
 
@@ -453,8 +458,10 @@ Route::prefix('v1')->group(function () {
 
     // Quotations (Public / Optional Auth)
     Route::post('/ecommerce/quotations', [\App\Http\Controllers\Api\Ecommerce\EcommerceQuotationController::class, 'store'])
-        ->middleware('central.auth:optional')
+        ->middleware(['central.auth:optional', 'throttle:15,1'])
         ->name('api.v1.ecommerce.quotations.store');
+    Route::post('/ecommerce/quotation-artwork', [\App\Http\Controllers\Api\Ecommerce\EcommerceQuotationController::class, 'uploadArtwork'])
+        ->middleware('throttle:20,1');
 
     // Charities (Public)
     Route::get('/charities', [\App\Http\Controllers\Api\Admin\CharityController::class, 'publicIndex'])->name('api.v1.charities.public');
@@ -665,11 +672,11 @@ Route::prefix('v1')->group(function () {
     Route::get('/faq-ask-question-section/{id}', [FaqAskQuestionSectionController::class, 'show'])
         ->name('api.v1.faq-ask-question-section.show');
 
-    // Get All User Submitted Questions (Public - for admin viewing)
+    // Get All User Submitted Questions (admins only, locked by AdminRouteGuard)
     Route::get('/user-submitted-questions', [UserSubmittedQuestionController::class, 'index'])
         ->name('api.v1.user-submitted-questions.index');
 
-    // Get User Submitted Question by ID (Public - for admin viewing)
+    // Get User Submitted Question by ID (admins only, locked by AdminRouteGuard)
     Route::get('/user-submitted-questions/{id}', [UserSubmittedQuestionController::class, 'show'])
         ->name('api.v1.user-submitted-questions.show');
 

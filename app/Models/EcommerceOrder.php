@@ -72,7 +72,11 @@ class EcommerceOrder extends Model
     // Generate order number
     public static function generateOrderNumber()
     {
-        return 'ORD-' . date('Y') . '-' . str_pad(mt_rand(1, 999999), 6, '0', STR_PAD_LEFT);
+        do {
+            $number = 'ORD-' . date('Y') . '-' . str_pad((string) random_int(1, 999999), 6, '0', STR_PAD_LEFT);
+        } while (self::where('order_number', $number)->exists());
+
+        return $number;
     }
 
     public function proofs()
@@ -300,6 +304,10 @@ class EcommerceOrder extends Model
 
             if ($order->wasChanged('payment_status') && ! self::$quietPaymentLog) {
                 $order->logPaymentChange((string) $order->getOriginal('payment_status'), (string) $order->payment_status);
+            }
+
+            if ($order->wasChanged('payment_status') && strtolower((string) $order->payment_status) === 'paid') {
+                Donation::where('order_id', $order->order_number)->where('status', 'Pending')->update(['status' => 'Completed']);
             }
 
             $statusChanged = $order->wasChanged(['status', 'order_status', 'payment_status']);

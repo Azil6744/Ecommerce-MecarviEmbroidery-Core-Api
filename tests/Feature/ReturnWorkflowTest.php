@@ -169,7 +169,9 @@ class ReturnWorkflowTest extends TestCase
         $this->actAs($admin)->postJson("{$url}/request-info", ['message' => 'Send a photo'])->assertOk();
         $this->actAs($c)->postJson("{$mine}/respond-details", ['message' => 'Here', 'files' => [$this->photo()]])->assertOk()->assertJsonPath('data.status', 'under_review');
         $this->actAs($admin)->postJson("{$url}/approve", ['is_return_authorization' => true, 'who_pays_shipping' => 'mecarvi', 'return_window_days' => 10])->assertOk();
-        $this->actAs($c)->postJson("{$mine}/cancel")->assertStatus(422);
+        // After approval the customer can only ask for a cancellation; staff decide.
+        $this->actAs($c)->postJson("{$mine}/cancel")->assertOk();
+        $this->assertSame('approved', EcommerceReturn::findOrFail($id)->status);
         $this->actAs($other)->postJson("{$mine}/tracking", ['carrier' => 'UPS', 'tracking_number' => '1'])->assertStatus(403);
         $ship = ['carrier' => 'UPS', 'tracking_number' => '1Z999AA1', 'shipping_date' => now()->toDateString(), 'customer_confirmed' => true];
         // Every field marked * in the popup is required, plus a label or receipt.
@@ -196,7 +198,7 @@ class ReturnWorkflowTest extends TestCase
         foreach (['submitted', 'more_info_requested', 'return_authorized', 'return_shipped', 'item_received', 'inspection_recorded', 'fee_adjusted', 'refund_approved'] as $action) {
             $this->assertContains($action, $actions);
         }
-        $this->assertSame(0, \App\Models\EmailNotificationLog::where('event_key', 'like', 'customer_return_%')->where('error_message', 'like', '%No active template%')->count());
+        $this->assertSame([], \App\Models\EmailNotificationLog::where('event_key', 'like', 'customer_return_%')->where('error_message', 'like', '%No active template%')->pluck('event_key')->all());
     }
 
     public function test_declines_and_permissions(): void

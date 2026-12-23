@@ -9,6 +9,9 @@ use App\Models\EcommerceOrderVerification;
 use App\Models\EmailNotificationLog;
 use App\Models\EmailNotificationSetting;
 use App\Models\EmailTemplate;
+use App\Support\EmailCatalog;
+use App\Support\EmailDesignData;
+use App\Support\EmailDesigns;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
@@ -1302,29 +1305,70 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
         ],
     ];
 
+    /** Creates the missing templates: a Customer and a Business version of each one. */
     public function ensureDefaultTemplates(): void
     {
-        foreach (self::EVENTS as $eventKey => $definition) {
-            EmailTemplate::firstOrCreate(
-                ['event_key' => $eventKey],
-                [
-                    'name' => $definition['label'],
-                    'slug' => $eventKey,
-                    'subject' => $definition['subject'],
-                    'category' => $definition['category'],
-                    'heading' => $definition['heading'],
-                    'body_text' => $definition['body_text'],
-                    'button_text' => $definition['button_text'] ?? null,
-                    'button_url' => $definition['button_url'] ?? null,
-                    'footer_text' => 'Mecarvi Embroidery',
-                    'status' => 'published',
-                    'variables' => $definition['variables'],
-                    'send_to_customer' => ($definition['audience'] ?? 'customer') !== 'admin',
-                    'send_to_admin' => ($definition['audience'] ?? 'customer') === 'admin',
-                    'admin_recipients' => [],
-                ]
-            );
+        $have = EmailTemplate::query()->whereNotNull('event_key')->get(['event_key', 'audience'])
+            ->mapWithKeys(fn ($t) => [$t->event_key . '|' . $t->audience => true])->all();
+
+        foreach (self::templateKeys() as $eventKey) {
+            foreach (EmailCatalog::AUDIENCES as $audience) {
+                if (isset($have[$eventKey . '|' . $audience]) || ! ($content = self::defaultContent($eventKey, $audience))) {
+                    continue;
+                }
+                $toTeam = (self::EVENTS[$eventKey]['audience'] ?? 'customer') === 'admin' && ! EmailCatalog::has($eventKey);
+                EmailTemplate::firstOrCreate(
+                    ['slug' => $audience === 'business' ? $eventKey . '-business' : $eventKey],
+                    $content + [
+                        'event_key' => $eventKey,
+                        'audience' => $audience,
+                        'footer_text' => 'Mecarvi Embroidery',
+                        'status' => 'published',
+                        'send_to_customer' => ! $toTeam,
+                        'send_to_admin' => $toTeam,
+                        'admin_recipients' => [],
+                    ]
+                );
+            }
         }
+    }
+
+    /** Every event that sends an email: the approved list first, then the other emails the site sends. */
+    public static function templateKeys(): array
+    {
+        return array_values(array_unique(array_merge(
+            array_keys(EmailCatalog::all()),
+            array_filter(array_keys(self::EVENTS), fn ($key) => ! EmailCatalog::isRetired($key))
+        )));
+    }
+
+    /** The starting content of a template; null when it does not exist for this audience (team emails have one version). */
+    public static function defaultContent(string $eventKey, string $audience): ?array
+    {
+        if ($listed = EmailCatalog::content($eventKey, $audience)) {
+            $definition = EmailCatalog::all()[$eventKey];
+
+            return $listed + ['module' => $definition['module'], 'section' => $definition['group']];
+        }
+        $definition = self::EVENTS[$eventKey] ?? null;
+        if (! $definition || ($audience === 'business' && ($definition['audience'] ?? 'customer') === 'admin')) {
+            return null;
+        }
+
+        return [
+            'name' => $definition['label'],
+            'subject' => $definition['subject'],
+            'category' => $definition['category'],
+            'heading' => $definition['heading'],
+            'body_text' => $audience === 'business'
+                ? str_replace('{{customer_name}},', '{{business_name}},', $definition['body_text'])
+                : $definition['body_text'],
+            'button_text' => $definition['button_text'] ?? null,
+            'button_url' => $definition['button_url'] ?? null,
+            'variables' => array_values(array_unique(array_merge($definition['variables'], ['business_name']))),
+            'module' => 'other',
+            'section' => ($definition['audience'] ?? 'customer') === 'admin' ? 'Emails to the Team' : 'Other Emails',
+        ];
     }
 
     public function setting(): EmailNotificationSetting
@@ -1348,9 +1392,42 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
         return $setting;
     }
 
-    /** $channels limits what the customer gets ('email', 'sms'); null sends on every channel. */
-    public function sendEvent(string $eventKey, array $data, ?string $customerEmail = null, ?array $channels = null, bool $toAdmin = true): array
+    /**
+     * Sends after the work that caused it is saved (and, on the website, after the page has answered),
+     * so an email never goes out for a change that was rolled back and never slows the change down.
+     */
+    public static function queue(string $eventKey, array $data, ?string $email, array $options = []): void
     {
+        if (! filled($email) && ! filled($data['customer_email'] ?? null)) {
+            return;
+        }
+        $send = function () use ($eventKey, $data, $email, $options) {
+            try {
+                app(self::class)->sendEvent($eventKey, $data, $email, $options['channels'] ?? null, $options['to_admin'] ?? true, $options);
+            } catch (\Throwable $e) {
+                Log::error("Email [{$eventKey}] failed: " . $e->getMessage());
+            }
+        };
+        \Illuminate\Support\Facades\DB::afterCommit(fn () => app()->runningInConsole() ? $send() : app()->terminating($send));
+    }
+
+    /**
+     * $channels limits what the customer gets ('email', 'sms'); null sends on every channel.
+     *
+     * $options:
+     *  - about: the model the email is about; its activity log gets an "Email Sent" line
+     *  - once: a key; an email with the same key is only ever sent one time to this address
+     *  - audience: 'customer' or 'business'; found from the account when left out
+     *  - activity: false when the caller writes the activity log itself
+     *  - unless_sent: event names; skipped when one of them was just sent about the same thing
+     *  - pdf: [kind, id] of the document to attach (see DocumentLinks)
+     */
+    public function sendEvent(string $eventKey, array $data, ?string $customerEmail = null, ?array $channels = null, bool $toAdmin = true, array $options = []): array
+    {
+        $eventKey = EmailCatalog::resolve($eventKey, $data);
+        if (in_array($eventKey, EmailCatalog::NOT_EMAILED, true)) {
+            return [];
+        }
         $this->ensureDefaultTemplates();
 
         if (! $customerEmail) {
@@ -1359,8 +1436,34 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
 
         $category = $this->getEventNotificationCategory($eventKey);
         $setting = $this->setting();
-        $template = EmailTemplate::where('event_key', $eventKey)->first();
+        $user = $customerEmail ? \App\Models\User::whereRaw('LOWER(email) = ?', [strtolower(trim($customerEmail))])->first() : null;
+        $audience = $options['audience'] ?? self::audienceFor($user, $data);
+        $data = $this->withCommonData($data, $user, $audience, $customerEmail);
+        $template = self::template($eventKey, $audience);
         $results = [];
+        $options['audience'] = $audience;
+
+        $about = $options['about'] ?? null;
+        if ($about && ! empty($options['unless_sent']) && EmailNotificationLog::whereIn('event_key', $options['unless_sent'])
+            ->where('related_type', class_basename($about))->where('related_id', $about->getKey())
+            ->where('created_at', '>=', now()->subMinutes(2))->exists()) {
+            return [];
+        }
+
+        // The same email for the same thing is never sent twice.
+        $recipient = strtolower(trim((string) $customerEmail));
+        $options['dedupe_key'] = isset($options['once'])
+            ? Str::limit($eventKey . '|' . $options['once'], 140, '') . '|' . substr(md5($recipient), 0, 12)
+            : 'auto|' . md5($eventKey . '|' . $recipient . '|' . ($options['dedupe'] ?? json_encode(array_diff_key($data, ['date' => 1, 'time' => 1, 'date_time' => 1]))));
+        $repeat = EmailNotificationLog::where('dedupe_key', $options['dedupe_key'])
+            ->where('recipient_type', 'customer')
+            ->whereIn('status', ['sent', 'pending'])
+            ->when(! isset($options['once']), fn ($q) => $q->where('created_at', '>=', now()->subMinutes(2)))
+            ->first();
+        if ($repeat) {
+            return [$repeat];
+        }
+        $data = EmailDesignData::complete($eventKey, $data, $user, $customerEmail);
 
         // Trigger SMS notification if a phone number is provided
         if (($channels === null || in_array('sms', $channels, true)) && isset($data['customer_phone']) && $data['customer_phone']) {
@@ -1368,42 +1471,134 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
         }
 
         if (! $setting->is_enabled) {
-            return [$this->logSkipped($eventKey, $template, $customerEmail ?: 'unknown', 'Email sending is disabled.', $data)];
+            return [$this->logSkipped($eventKey, $template, $customerEmail ?: 'unknown', 'Email sending is disabled.', $data, $options)];
         }
 
         if (! $template || $template->status !== 'published') {
-            return [$this->logSkipped($eventKey, $template, $customerEmail ?: 'unknown', 'No active template for this event.', $data)];
+            return [$this->logSkipped($eventKey, $template, $customerEmail ?: 'unknown', 'No active template for this event.', $data, $options)];
         }
 
         if ($template->send_to_customer && $customerEmail && ($channels === null || in_array('email', $channels, true))) {
-            if (! $this->isNotificationEnabledForUser($customerEmail, $category, 'email')) {
+            if (! EmailCatalog::alwaysSent($eventKey) && ! $this->isNotificationEnabledForUser($customerEmail, $category, 'email')) {
                 $results[] = $this->logSkipped(
                     $eventKey,
                     $template,
                     $customerEmail,
                     "Notification skipped: customer has disabled email notifications for this category ({$category}).",
-                    $data
+                    $data,
+                    $options
                 );
             } else {
-                $results[] = $this->sendTo($eventKey, $template, $customerEmail, 'customer', $data);
+                $log = $this->sendTo($eventKey, $template, $customerEmail, 'customer', $data, $options);
+                $results[] = $log;
+                if (($options['activity'] ?? true) && EmailCatalog::has($eventKey)) {
+                    EmailActivityRecorder::record($template->module ?: 'other', $template->name, $customerEmail, $data, $options['about'] ?? null, $log->status === 'sent');
+                }
             }
         }
 
         if ($toAdmin && $template->send_to_admin) {
             foreach ($this->adminRecipients($template, $setting) as $adminEmail) {
-                $results[] = $this->sendTo($eventKey, $template, $adminEmail, 'admin', $data);
+                $results[] = $this->sendTo($eventKey, $template, $adminEmail, 'admin', $data, $options);
             }
         }
 
         return $results;
     }
 
+    /** The saved template of an event; team emails have one version, used for every account. */
+    public static function template(string $eventKey, string $audience): ?EmailTemplate
+    {
+        $rows = EmailTemplate::where('event_key', $eventKey)->get();
+
+        return $rows->firstWhere('audience', $audience) ?: $rows->firstWhere('audience', 'customer');
+    }
+
+    /** Business accounts get the Business version, everyone else the Customer version. */
+    public static function audienceFor(?\App\Models\User $user, array $data = []): string
+    {
+        if ($user) {
+            return LoyaltyService::isBusinessUser($user) ? 'business' : 'customer';
+        }
+
+        return filled($data['business_name'] ?? null) || filled($data['company_name'] ?? null) ? 'business' : 'customer';
+    }
+
+    /** The text message of a template that is sent by SMS (phone verification code). */
+    public function smsText(string $eventKey, array $data, string $audience = 'customer'): string
+    {
+        $this->ensureDefaultTemplates();
+        $template = self::template($eventKey, $audience);
+        $text = $template && $template->status === 'published' ? (string) $template->body_text : '';
+
+        return trim($this->replaceVariables($text !== '' ? $text : (string) (EmailCatalog::content($eventKey, $audience)['body_text'] ?? ''),
+            $data + ['site_name' => config('app.name', 'Mecarvi Embroidery')]));
+    }
+
+    /** Names and page links every template can use. Links open the panel of the account's own type. */
+    private function withCommonData(array $data, ?\App\Models\User $user, string $audience, ?string $email): array
+    {
+        $personal = rtrim((string) (config('services.user_panel.url') ?: url('/')), '/');
+        $panel = $audience === 'business' ? rtrim((string) config('services.business_panel.url'), '/') : $personal;
+        $data['customer_name'] = ($data['customer_name'] ?? null) ?: ($user?->name ?: 'Customer');
+        $data['business_name'] = ($data['business_name'] ?? null) ?: ($user?->business_name ?: (($data['company_name'] ?? null) ?: $data['customer_name']));
+        $data['customer_email'] = ($data['customer_email'] ?? null) ?: $email;
+        $data['site_name'] = $data['site_name'] ?? config('app.name', 'Mecarvi Embroidery');
+        $data += [
+            'date' => now()->format('M j, Y'),
+            'time' => now()->format('g:i A T'),
+            'date_time' => EmailDesignData::moment(),
+            'first_name' => EmailDesignData::firstName($data['customer_name']),
+            'account_url' => $panel . '/account-profile',
+            'address_url' => $panel . '/account-profile',
+            'orders_url' => $panel . '/orders',
+            'order_url' => $panel . '/orders',
+            'refund_url' => $panel . '/refunds',
+            'membership_url' => $panel . '/memberships',
+            'gift_card_url' => $panel . '/gift-cards',
+            'voucher_url' => $panel . ($audience === 'business' ? '/business-vouchers' : '/vouchers'),
+            'affiliate_url' => $panel . '/affiliate-information',
+            'ticket_url' => $panel . '/support-tickets',
+            'dispute_url' => $panel . '/order-disputes',
+            'download_url' => $panel . '/downloads',
+            'vault_url' => $panel . ($audience === 'business' ? '/business-vault' : '/mecarvi-vault'),
+            'loyalty_url' => $panel . '/loyalty-rewards',
+            'payment_methods_url' => $panel . '/payment-methods',
+            'report_url' => $panel . '/reported-products',
+            'question_url' => $panel . '/product-questions',
+            'review_url' => $panel . '/product-reviews',
+            'forgot_password_url' => $panel . '/forgot-password',
+        ];
+        $data['support_url'] = $panel . '/support-tickets';
+        $data['track_url'] = ($data['tracking_url'] ?? null) ?: $data['order_url'];
+        // Links that were built for the personal panel open the business panel for a business account.
+        if ($panel !== $personal && $personal !== '') {
+            foreach ($data as $key => $value) {
+                if (is_string($value) && str_ends_with((string) $key, '_url') && ($value === $personal || str_starts_with($value, $personal . '/'))) {
+                    $data[$key] = $panel . substr($value, strlen($personal));
+                }
+            }
+        }
+
+        return $data;
+    }
+
     public function sendTest(string $recipientEmail, array $override = []): EmailNotificationLog
     {
         $this->ensureDefaultTemplates();
 
-        $template = EmailTemplate::where('event_key', $override['event_key'] ?? 'order_placed')->first();
-        $data = array_merge([
+        $audience = $override['audience'] ?? 'customer';
+        $template = self::template($override['event_key'] ?? 'order_placed', $audience);
+        // Every variable of the template gets a readable example.
+        $examples = collect($template?->variables ?? [])->mapWithKeys(fn ($v) => [$v => match (true) {
+            str_ends_with($v, '_url') => $this->panelUrl('/'),
+            str_ends_with($v, 'balance') || str_contains($v, 'amount') => '$50.00',
+            str_ends_with($v, 'date') || str_ends_with($v, 'deadline') => now()->addDays(7)->format('M j, Y'),
+            str_ends_with($v, '_number') || str_ends_with($v, '_code') => strtoupper(Str::substr($v, 0, 3)) . '-TEST-001',
+            default => 'Example ' . str_replace('_', ' ', $v),
+        }])->all();
+        $data = array_merge($examples, [
+            'business_name' => 'Test Business',
             'customer_name' => 'Test Customer',
             'customer_email' => $recipientEmail,
             'order_number' => 'ORD-TEST-001',
@@ -1481,16 +1676,23 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
             'resolution_notes' => 'A free replacement has been scheduled for priority production.',
             'dispute_url' => $this->panelUrl('/order-disputes?dispute_number=DSP-20260910-123456'),
         ], $override['data'] ?? []);
+        if (EmailDesigns::has($template?->event_key)) {
+            $data = array_diff_key(EmailDesignData::examples($template->event_key), ['customer_email' => 1]) + $data;
+            $data = $this->withCommonData($data, null, $audience, $recipientEmail);
+            if ($sample = \App\Support\DocumentLinks::sampleUrl($template->event_key)) {
+                $data = ['pdf_url' => $sample . '?download=1', 'document_url' => $sample, 'pay_url' => $sample] + $data;
+            }
+        }
 
-        return $this->sendTo($template?->event_key ?: 'test_email', $template, $recipientEmail, 'test', $data);
+        return $this->sendTo($template?->event_key ?: 'test_email', $template, $recipientEmail, 'test', $data, ['audience' => $audience]);
     }
 
-    public function sendOrderEvent(string $eventKey, EcommerceOrder $order, array $extra = [], ?array $channels = null, bool $toAdmin = true): array
+    public function sendOrderEvent(string $eventKey, EcommerceOrder $order, array $extra = [], ?array $channels = null, bool $toAdmin = true, array $options = []): array
     {
         $order->loadMissing(['items', 'pickupLocation']);
         $payload = array_merge($this->orderData($order), $extra);
 
-        return $this->sendEvent($eventKey, $payload, $order->customer_email, $channels, $toAdmin);
+        return $this->sendEvent($eventKey, $payload, $order->customer_email, $channels, $toAdmin, $options + ['about' => $order]);
     }
 
     /** Emails the team (never the customer) when a customer replies on a proof. */
@@ -1513,7 +1715,7 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
         ], null, ['email']);
     }
 
-    public function sendProofEvent(string $eventKey, EcommerceOrderProof $proof, array $extra = []): array
+    public function sendProofEvent(string $eventKey, EcommerceOrderProof $proof, array $extra = [], array $options = []): array
     {
         $proof->loadMissing(['order.items', 'order.user']);
         $order = $proof->order;
@@ -1540,10 +1742,10 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
             'site_name' => config('app.name', 'Mecarvi Embroidery'),
         ], $extra);
 
-        return $this->sendEvent($eventKey, $data, $customerEmail);
+        return $this->sendEvent($eventKey, $data, $customerEmail, null, true, $options + ['about' => $order]);
     }
 
-    public function sendVerificationEvent(string $eventKey, EcommerceOrderVerification $verification, array $extra = []): array
+    public function sendVerificationEvent(string $eventKey, EcommerceOrderVerification $verification, array $extra = [], array $options = []): array
     {
         $verification->loadMissing(['order.items', 'user']);
         $order = $verification->order;
@@ -1577,10 +1779,10 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
             'site_name' => config('app.name', 'Mecarvi Embroidery'),
         ], $extra);
 
-        return $this->sendEvent($eventKey, $data, $customerEmail);
+        return $this->sendEvent($eventKey, $data, $customerEmail, null, true, $options + ['about' => $order]);
     }
 
-    public function sendDisputeEvent(string $eventKey, EcommerceDispute $dispute, array $extra = []): array
+    public function sendDisputeEvent(string $eventKey, EcommerceDispute $dispute, array $extra = [], array $options = []): array
     {
         $dispute->loadMissing(['order.items', 'user']);
         $order = $dispute->order;
@@ -1595,7 +1797,11 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
             'customer_phone' => $dispute->phone ?: $order?->customer_phone,
             'order_number' => $orderNumber,
             'dispute_number' => $dispute->dispute_number,
-            'dispute_type' => $dispute->type ?: 'Order Dispute',
+            'dispute_type' => $dispute->type ?: ($dispute->dispute_type_name ?: 'Order Dispute'),
+            'amount' => (float) $dispute->amount > 0 ? '$' . number_format((float) $dispute->amount, 2) : null,
+            'resolution' => $dispute->resolution_type,
+            'resolution_amount' => (float) $dispute->resolution_amount > 0 ? '$' . number_format((float) $dispute->resolution_amount, 2) : null,
+            'refund_method' => $dispute->refund_method,
             'dispute_status' => $dispute->status ?: 'Open',
             'description' => $dispute->description ?: 'Dispute details submitted.',
             'notes' => $extra['notes'] ?? ($extra['message'] ?? 'Please provide additional clarification.'),
@@ -1605,7 +1811,7 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
             'site_name' => config('app.name', 'Mecarvi Embroidery'),
         ], $extra);
 
-        return $this->sendEvent($eventKey, $data, $customerEmail);
+        return $this->sendEvent($eventKey, $data, $customerEmail, null, true, $options + ['about' => $dispute]);
     }
 
     /** Links in emails open the customer's account site, not this API. */
@@ -1630,23 +1836,31 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
             'order_status' => Str::headline((string) $order->status),
             'tracking_number' => $order->tracking_number ?: '',
             'tracking_url' => $order->tracking_url ?: '',
-            'reason' => $order->notes ?: 'Administrative status update',
-            'delay_reason' => $order->notes ?: 'Scheduled processing update',
+            'tracking_carrier' => $order->tracking_carrier ?: '',
+            'carrier' => $order->tracking_carrier ?: '',
+            'order_date' => optional($order->created_at)->format('M j, Y') ?: '',
+            'fulfillment_method' => \App\Support\OrderStatus::methodLabel(\App\Support\OrderStatus::fulfillmentMethod($order)),
+            'delivered_at' => optional($order->delivered_at)->format('M j, Y') ?: '',
+            'reason' => '',
+            'delay_reason' => '',
             'estimated_delivery' => optional($order->estimated_delivery_at)->format('M j, Y') ?: '',
             'pickup_location_name' => $pickup?->name ?: 'Mecarvi Embroidery Store & Pickup',
             'pickup_address' => $pickup?->address ?: '233 Stray Way Circle, Suite B, McDonough, GA 30253',
             'pickup_hours' => $pickup?->hours ?: 'Mon-Fri 9:00 AM - 6:00 PM',
-            'hold_reason' => $meta['hold_reason'] ?? ($order->notes ?: 'Order is pending artwork or specification review'),
-            'cancellation_reason' => $meta['cancellation_reason'] ?? ($order->notes ?: 'Order cancelled by customer or administrator'),
+            'hold_reason' => $meta['hold_reason'] ?? '',
+            'cancellation_reason' => $meta['cancellation_reason'] ?? '',
+            'refund_amount' => (float) ($meta['refund_amount'] ?? 0) > 0 ? '$' . number_format((float) $meta['refund_amount'], 2) : '',
+            'refund_method' => (float) ($meta['refund_amount'] ?? 0) > 0 ? (string) ($meta['cancellation']['refund_method_label'] ?? '') : '',
+            'product_name' => (string) ($order->items->first()?->product_name ?? $order->items->first()?->name ?? ''),
             'order_url' => $this->panelUrl('/orders/' . urlencode($order->order_number)),
             'support_url' => url('/support-tickets'),
             'site_name' => config('app.name', 'Mecarvi Embroidery'),
         ];
     }
 
-    private function sendTo(string $eventKey, ?EmailTemplate $template, string $recipientEmail, string $recipientType, array $data): EmailNotificationLog
+    private function sendTo(string $eventKey, ?EmailTemplate $template, string $recipientEmail, string $recipientType, array $data, array $options = []): EmailNotificationLog
     {
-        $subject = $this->replaceVariables($template?->subject ?: $data['subject'] ?? 'Mecarvi Embroidery', $data);
+        $subject = $this->replaceVariables(EmailDesigns::word($template?->subject ?: $data['subject'] ?? 'Mecarvi Embroidery', $data), $data);
 
         $log = EmailNotificationLog::create([
             'event_key' => $eventKey,
@@ -1655,8 +1869,8 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
             'recipient_type' => $recipientType,
             'subject' => $subject,
             'status' => 'pending',
-            'payload' => $data,
-        ]);
+            'payload' => self::withoutSecrets($data),
+        ] + self::logContext($template, $options));
 
         try {
             $setting = $this->setting();
@@ -1667,13 +1881,17 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
                 : 'Mecarvi Embroidery';
             $fromEmail = $setting->from_email ?: config('mail.from.address', 'noreply@mecarvi.com');
 
-            Mail::send([], [], function ($message) use ($recipientEmail, $subject, $fromEmail, $fromName, $template, $data) {
+            Mail::send([], [], function ($message) use ($recipientEmail, $subject, $fromEmail, $fromName, $template, $data, $options) {
                 $message->to($recipientEmail)
                     ->from($fromEmail, $fromName)
                     ->subject($subject);
 
                 $html = $this->renderHtml($template, $data, $message);
                 $message->html($html);
+                $message->text(self::plainText($html));
+                if (! empty($options['pdf']) && ($file = \App\Support\DocumentLinks::file(...$options['pdf'])) && strlen($file['body']) < 8 * 1024 * 1024) {
+                    $message->attachData($file['body'], $file['name'], ['mime' => $file['mime']]);
+                }
             });
 
             $log->update([
@@ -1694,7 +1912,32 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
         return $log->fresh();
     }
 
-    private function logSkipped(string $eventKey, ?EmailTemplate $template, string $recipientEmail, string $reason, array $data): EmailNotificationLog
+    /** Puts a picture inside the email under a real file name; one used twice is attached once. */
+    private function embedPicture($message, string $file): string
+    {
+        $name = pathinfo($file, PATHINFO_FILENAME) . '-' . substr(md5($file), 0, 6) . '.' . strtolower(pathinfo($file, PATHINFO_EXTENSION) ?: 'png');
+        foreach ($message->getSymfonyMessage()->getAttachments() as $part) {
+            if ($part->getFilename() === $name) {
+                return 'cid:' . $name;
+            }
+        }
+
+        return $message->embedData((string) file_get_contents($file), $name, mime_content_type($file) ?: 'image/png');
+    }
+
+    /** The same email as plain text; mail services trust messages more when it is there. */
+    public static function plainText(string $html): string
+    {
+        $html = preg_replace(['~<(head|style|script)\b.*?</\1>~is', '~<div[^>]*display:none.*?</div>~is'], '', $html);
+        $html = preg_replace_callback('~<a\b[^>]*href="([^"]*)"[^>]*>(.*?)</a>~is', fn ($m) => $m[2] . (str_starts_with($m[1], 'http') ? ' (' . $m[1] . ')' : ''), $html);
+        $html = preg_replace(['~\s+~', '~<br\s*/?>|</(p|div|tr|table|h\d|li)>~i', '~</td>~i'], [' ', "\n", ' '], $html);
+        $text = html_entity_decode(strip_tags($html), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        $lines = array_filter(array_map(fn ($l) => trim(preg_replace('~[\s\x{00A0}]+~u', ' ', $l)), explode("\n", $text)), fn ($l) => $l !== '');
+
+        return implode("\n", $lines);
+    }
+
+    private function logSkipped(string $eventKey, ?EmailTemplate $template, string $recipientEmail, string $reason, array $data, array $options = []): EmailNotificationLog
     {
         return EmailNotificationLog::create([
             'event_key' => $eventKey,
@@ -1704,8 +1947,33 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
             'subject' => $template?->subject,
             'status' => 'skipped',
             'error_message' => $reason,
-            'payload' => $data,
-        ]);
+            'payload' => self::withoutSecrets($data),
+        ] + self::logContext($template, $options));
+    }
+
+    private static function logContext(?EmailTemplate $template, array $options): array
+    {
+        $about = $options['about'] ?? null;
+
+        return [
+            'audience' => $options['audience'] ?? $template?->audience,
+            'module' => $template?->module,
+            'related_type' => $about ? class_basename($about) : null,
+            'related_id' => $about?->getKey(),
+            'dedupe_key' => $options['dedupe_key'] ?? null,
+        ];
+    }
+
+    /** One-time codes and password links are never kept in the log. */
+    private static function withoutSecrets(array $data): array
+    {
+        foreach (EmailCatalog::SECRET_VARIABLES as $key) {
+            if (filled($data[$key] ?? null)) {
+                $data[$key] = '••••••';
+            }
+        }
+
+        return $data;
     }
 
     private function adminRecipients(EmailTemplate $template, EmailNotificationSetting $setting): array
@@ -1728,6 +1996,10 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
 
     private function applyMailConfig(EmailNotificationSetting $setting): void
     {
+        if (app()->runningUnitTests()) {
+            return; // automated tests never reach the real mail server
+        }
+
         try {
             Mail::purge('smtp');
         } catch (\Throwable) {}
@@ -1756,7 +2028,9 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
     private function renderHtml(?EmailTemplate $template, array $data, ?object $message = null): string
     {
         $heading = $this->replaceVariables($template?->heading ?: $template?->name ?: $data['heading'] ?? 'Mecarvi Embroidery', $data);
-        $body = $this->textToHtml($this->replaceVariables($template?->body_text ?: $template?->body_html ?: $data['body_text'] ?? $data['body'] ?? '', $data));
+        // What people typed (names, messages, reasons) is shown as text, never as HTML.
+        $safe = array_map(fn ($v) => is_scalar($v) ? e((string) $v) : $v, $data);
+        $body = $this->textToHtml($this->replaceVariables($this->withoutEmptyLines($template?->body_text ?: $template?->body_html ?: $data['body_text'] ?? $data['body'] ?? '', $data), $safe));
         $buttonText = trim($this->replaceVariables($template?->button_text ?: $data['button_text'] ?? '', $data));
         $buttonUrl = trim($this->replaceVariables($template?->button_url ?: $data['button_url'] ?? '', $data));
         $footerText = $this->replaceVariables($template?->footer_text ?: $data['footer_text'] ?? 'Mecarvi Embroidery', $data);
@@ -1788,8 +2062,8 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
                 if (!file_exists($localFilePath)) {
                     $localFilePath = public_path($path);
                 }
-                if (file_exists($localFilePath) && $message && method_exists($message, 'embed')) {
-                    return $message->embed($localFilePath);
+                if (is_file($localFilePath) && $message) {
+                    return $this->embedPicture($message, $localFilePath);
                 }
             }
 
@@ -1802,6 +2076,7 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
 
         $imageUrl = $resolveImageSrc($imageUrl);
         $logoUrl = $resolveImageSrc($logoUrl);
+        $designed = EmailDesigns::has($template?->event_key);
 
         if ($buttonText !== '' && $buttonUrl !== '') {
             $safeUrl = e($buttonUrl);
@@ -1827,6 +2102,27 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
                 . "</div>";
         }
 
+        if ($designed) {
+            return EmailDesigns::render($template->event_key, [
+                'heading' => $this->replaceVariables(EmailDesigns::word($template->heading ?: $template->name, $data), $data),
+                'body' => EmailDesigns::word($template->body_text, $data),
+                'button_text' => $buttonText,
+                'button_url' => $buttonUrl,
+                'footer' => (string) $template->footer_text,
+                'preview' => (string) $template->preview_text,
+                'image' => $imageUrl,
+                'logo' => $logoUrl !== '' && $logoPosition !== 'hidden' ? $headerHtml : '',
+                'hide_logo' => $logoPosition === 'hidden',
+            ], $data, function (string $picture) use ($message, $resolveImageSrc): string {
+                $file = public_path('images/email/' . $picture);
+                if (preg_match('/^[\w-]+\.png$/', $picture) && is_file($file)) {
+                    return $message ? $this->embedPicture($message, $file) : asset('images/email/' . $picture);
+                }
+
+                return $resolveImageSrc($picture);
+            });
+        }
+
         return '<!doctype html><html><body style="margin:0;background:#f3f4f6;font-family:Arial,Helvetica,sans-serif;color:#111827;">'
             . '<div style="display:none;max-height:0;overflow:hidden;">'.e($template?->preview_text ?: $data['preview_text'] ?? '').'</div>'
             . '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f3f4f6;padding:32px 16px;"><tr><td align="center">'
@@ -1836,6 +2132,13 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
             . '<div style="font-size:15px;line-height:1.7;color:#374151;">'.$body.'</div>'.$button.'</td></tr>'
             . '<tr><td style="padding:22px 32px;background:#f9fafb;border-top:1px solid #e5e7eb;font-size:12px;line-height:1.5;color:#6b7280;">'.e($footerText).'</td></tr>'
             . '</table></td></tr></table></body></html>';
+    }
+
+    /** Drops "Label: {{variable}}" lines whose value is empty for this email. */
+    private function withoutEmptyLines(string $text, array $data): string
+    {
+        return preg_replace_callback('/^[^{}\r\n]{1,60}:[ \t]*\{\{\s*([A-Za-z0-9_]+)\s*\}\}[ \t]*(?:\R|\z)/m',
+            fn ($m) => filled($data[$m[1]] ?? null) ? $m[0] : '', $text) ?? $text;
     }
 
     private function textToHtml(string $text): string
@@ -1865,6 +2168,10 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
 
     public function getEventNotificationCategory(string $eventKey): string
     {
+        if ($preference = EmailCatalog::preferenceFor($eventKey)) {
+            return $preference;
+        }
+
         return match ($eventKey) {
             'order_placed',
             'order_confirmed',
@@ -2080,7 +2387,7 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
             'order_ready_for_pickup' => "Hi " . ($data['customer_name'] ?? 'Customer') . ", your order #" . ($data['order_number'] ?? '') . " is ready for pick up at " . ($data['pickup_location_name'] ?? 'our store') . ".",
             'order_proof_ready' => "Hi " . ($data['customer_name'] ?? 'Customer') . ", the design proof for order #" . ($data['order_number'] ?? '') . " is ready for your review: " . ($data['proof_url'] ?? ''),
             'order_verification_required' => "Action Required: Please complete verification for order #" . ($data['order_number'] ?? '') . " before " . ($data['deadline_date'] ?? 'deadline') . ": " . ($data['verification_url'] ?? ''),
-            'dispute_opened' => "Dispute case #" . ($data['dispute_number'] ?? '') . " for order #" . ($data['order_number'] ?? '') . " has been received and is under review.",
+            'dispute_submitted' => "Dispute case #" . ($data['dispute_number'] ?? '') . " for order #" . ($data['order_number'] ?? '') . " has been received and is under review.",
             'dispute_resolved' => "Good news! Dispute #" . ($data['dispute_number'] ?? '') . " for order #" . ($data['order_number'] ?? '') . " has been resolved.",
             default => null,
         };

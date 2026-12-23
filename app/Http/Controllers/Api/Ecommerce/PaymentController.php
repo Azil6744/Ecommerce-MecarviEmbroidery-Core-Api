@@ -3,7 +3,10 @@
 namespace App\Http\Controllers\Api\Ecommerce;
 
 use App\Http\Controllers\Controller;
+use App\Exceptions\CheckoutPaymentException;
+use App\Services\CheckoutCardPaymentService;
 use App\Services\OrderPaymentReference;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Omnipay\Omnipay;
@@ -113,6 +116,7 @@ class PaymentController extends Controller
         }
 
         $item = $query->firstOrFail();
+        \App\Support\OrderAccess::assert(request(), $item);
         $subtotal = (float) ($item->subtotal ?: $item->items->sum('total_price'));
 
         return response()->json([
@@ -143,7 +147,7 @@ class PaymentController extends Controller
                 'donation_amount' => (float) ($item->donation_amount ?? 0),
                 'packaging_amount' => (float) ($item->metadata['packaging_amount'] ?? 0),
                 'membership_plan_name' => $item->membership_plan_name,
-                'metadata' => OrderPaymentReference::hide((array) ($item->metadata ?? [])),
+                'metadata' => \App\Support\OrderAccess::customerMetadata($item->metadata),
                 'transaction_id' => ($item->order_number ? 'tx_' . strtolower(str_replace(['-', ' '], '', $item->order_number)) : null),
                 'loyalty_points_earned' => (int) ($item->loyalty_points_earned ?? 0),
                 'tip_amount' => (float) ($item->tip_amount ?? 0),
@@ -164,10 +168,13 @@ class PaymentController extends Controller
         $request->validate([
             'order_id' => 'required',
             'payment_method' => 'required|in:stripe,paypal,wallet',
-            'payment_token' => 'required_if:payment_method,stripe|string',
+            'payment_token' => ($isGiftCard ? 'required_if:payment_method,stripe|' : 'nullable|') . 'string',
         ]);
 
         if ($isGiftCard) {
+            if (! $request->user()) {
+                return response()->json(['success' => false, 'message' => 'Please sign in to pay for a gift card.'], 401);
+            }
             $order = EcommerceGiftCardOrder::findOrFail($request->order_id);
 
             if ($order->payment_status === 'paid') {
@@ -178,13 +185,25 @@ class PaymentController extends Controller
             }
         } else {
             $order = EcommerceOrder::findOrFail($request->order_id);
+            \App\Support\OrderAccess::assert($request, $order);
 
+            if (in_array(strtolower((string) $order->status), ['cancelled', 'canceled'], true)) {
+                return response()->json(['success' => false, 'message' => 'This order was cancelled and can no longer be paid.'], 422);
+            }
             // A saved payment reference means the money was really taken: never charge twice.
             if ($order->status === 'paid' || $order->payment_status === 'paid' || filled(OrderPaymentReference::get($order))) {
                 return response()->json([
                     'success' => false,
                     'message' => 'Order is already paid.'
                 ], 400);
+            }
+        }
+
+        if ($request->payment_method === 'stripe' && ! $isGiftCard && blank($request->payment_token)) {
+            try {
+                return response()->json(['success' => true, 'redirect_url' => app(CheckoutCardPaymentService::class)->startHosted($order, $this->returnSite($request, $order))]);
+            } catch (CheckoutPaymentException $e) {
+                return response()->json(['success' => false, 'message' => $e->getMessage()], $e->httpStatus);
             }
         }
 
@@ -211,8 +230,78 @@ class PaymentController extends Controller
 
             return $this->processPayPal($order, $isGiftCard);
         } else if ($request->payment_method === 'wallet') {
-            return $this->processWallet($request, $order, $isGiftCard);
+            // Two clicks at the same moment must not take the money twice.
+            $lock = Cache::lock('order-wallet-payment-' . ($isGiftCard ? 'gift-' : '') . $order->id, 60);
+            if (! $lock->get()) {
+                return response()->json(['success' => false, 'message' => 'This payment is already being processed. Please wait a moment.'], 409);
+            }
+            try {
+                $order->refresh();
+                if ($order->payment_status === 'paid' || (! $isGiftCard && in_array(strtolower((string) $order->status), ['cancelled', 'canceled'], true))) {
+                    return response()->json(['success' => false, 'message' => 'This order was already paid or cancelled.'], 400);
+                }
+
+                return $this->processWallet($request, $order, $isGiftCard);
+            } finally {
+                $lock->release();
+            }
         }
+    }
+
+    /** The customer is back from Stripe's payment page. */
+    public function stripeSuccess(Request $request)
+    {
+        $order = EcommerceOrder::findOrFail((int) $request->input('order_id'));
+        try {
+            $this->settleHosted($order, (string) $request->input('session_id'));
+        } catch (CheckoutPaymentException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], $e->httpStatus);
+        }
+
+        return response()->json(['success' => true, 'message' => 'Payment successful.', 'data' => ['order_number' => $order->order_number]]);
+    }
+
+    /** Called by the customer's return and by Stripe's webhook; whichever comes second changes nothing. */
+    public function settleHosted(EcommerceOrder $order, string $sessionId): void
+    {
+        $cards = app(CheckoutCardPaymentService::class);
+        $paid = $cards->hostedPayment($order, $sessionId);
+
+        $refund = DB::transaction(function () use ($order, $paid) {
+            $order = EcommerceOrder::whereKey($order->id)->lockForUpdate()->firstOrFail();
+            $known = OrderPaymentReference::get($order);
+            if ($known === $paid['reference']) {
+                return false;
+            }
+            if ($order->payment_status === 'paid' || $known !== '' || in_array(strtolower((string) $order->status), ['cancelled', 'canceled'], true)) {
+                return true;
+            }
+            $this->markPaid($order);
+            $order->payment_method = 'stripe';
+            OrderPaymentReference::set($order, 'stripe', $paid['reference'], (float) $order->total_amount);
+            $order->save();
+
+            return false;
+        });
+        if ($refund) {
+            $cards->undo($paid);
+            throw new CheckoutPaymentException('This order was already paid or cancelled, so this second payment is being returned to your card.', 409);
+        }
+    }
+
+    /** Where to send the customer after paying: only one of our own sites. */
+    private function returnSite(Request $request, EcommerceOrder $order): string
+    {
+        $sites = array_map(fn ($url) => rtrim((string) $url, '/'), array_filter([
+            config('services.user_panel.url'), config('services.business_panel.url'), config('services.website.url'),
+        ]));
+        $origin = rtrim((string) $request->header('Origin'), '/');
+        $local = app()->environment(['local', 'testing']) && in_array(parse_url($origin, PHP_URL_HOST), ['localhost', '127.0.0.1'], true);
+        if ($origin !== '' && ($local || in_array($origin, $sites, true))) {
+            return $origin;
+        }
+
+        return rtrim((string) config($order->user?->role === 'business' ? 'services.business_panel.url' : 'services.user_panel.url'), '/');
     }
 
     /**
@@ -416,7 +505,19 @@ class PaymentController extends Controller
             return response()->json(['success' => false, 'message' => 'This PayPal payment does not belong to this order.'], 422);
         }
 
+        // Checked before the money is taken: a cancelled or already paid order takes no second payment.
+        $lock = Cache::lock('order-paypal-payment-' . ($isGiftCard ? 'gift-' : '') . $order->id, 60);
+        if (! $lock->get()) {
+            return response()->json(['success' => false, 'message' => 'This payment is already being processed. Please wait a moment.'], 409);
+        }
         try {
+            $order->refresh();
+            if ($order->payment_status === 'paid') {
+                return response()->json(['success' => true, 'message' => 'This order is already paid.']);
+            }
+            if (! $isGiftCard && in_array(strtolower((string) $order->status), ['cancelled', 'canceled'], true)) {
+                return response()->json(['success' => false, 'message' => 'This order was cancelled, so no payment was taken.'], 422);
+            }
             $response = $this->paypalGateway->completePurchase([
                 'payer_id' => $payerId,
                 'transactionReference' => $paymentId,
@@ -463,6 +564,8 @@ class PaymentController extends Controller
                  'success' => false,
                  'message' => $e->getMessage()
               ], 500);
+        } finally {
+            $lock->release();
         }
     }
 

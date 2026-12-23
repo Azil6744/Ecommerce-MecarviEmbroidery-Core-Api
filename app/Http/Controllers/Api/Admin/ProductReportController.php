@@ -21,8 +21,8 @@ use Illuminate\Http\Request;
  */
 class ProductReportController extends Controller
 {
-    /** A product can be reported once the order that bought it is completed. */
-    private const PURCHASED_ORDER_STATUSES = ['completed', 'complete'];
+    /** A product can be reported once the customer has it (the panels offer it for these statuses). */
+    private const PURCHASED_ORDER_STATUSES = ['completed', 'complete', 'delivered', 'picked_up'];
 
     private function findReport($id): ProductReport
     {

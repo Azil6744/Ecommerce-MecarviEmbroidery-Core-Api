@@ -70,11 +70,27 @@ class SendMembershipBillingNotices extends Command
                 if ($daysLeft >= 0 && $daysLeft <= $days) {
                     $amount = (float) ($meta['renewal_price'] ?? $row['price'] ?? 0) + (float) ($meta['past_due_amount'] ?? 0);
                     if ($this->send($mail, $dry, 'customer_membership_renewal_reminder', $base + [
+                        'next_billing_date' => $next->format('M j, Y'),
+                        'amount_due' => $this->money($amount, $currency),
                         'renewal_date' => $next->format('M j, Y'),
                         'renewal_amount' => $this->money($amount, $currency),
                     ], $email)) {
                         $changes['reminder_sent_for'] = $next->toDateString();
                     }
+                }
+            }
+
+            // 1b. The card on file expires before the next charge.
+            if ($next && in_array($status, ['active', 'trialing', 'past_due', 'payment_pending'], true)
+                && ($meta['auto_renewal'] ?? true) !== false && empty($row['cancel_at_period_end'])
+                && ($meta['card_notice_for'] ?? null) !== $next->toDateString()
+                && MembershipProrationService::daysBetween($today, $next) <= 30
+                && ($card = $this->expiringCard($email, $next))) {
+                if ($this->send($mail, $dry, 'customer_membership_payment_method_required', $base + [
+                    'payment_method' => \App\Support\CustomerEmailTriggers::cardName($card->brand, $card->last4) . sprintf(' (expires %02d/%d)', $card->exp_month, $card->exp_year),
+                    'next_billing_date' => $next->format('M j, Y'),
+                ], $email)) {
+                    $changes['card_notice_for'] = $next->toDateString();
                 }
             }
 
@@ -106,7 +122,7 @@ class SendMembershipBillingNotices extends Command
 
             // 4. Membership ended (auto-renew off, max duration, trial ended).
             if (array_key_exists('end_notice_sent', $meta) && $meta['end_notice_sent'] === false) {
-                if ($this->send($mail, $dry, 'customer_membership_expire', $base + [
+                if ($this->send($mail, $dry, 'customer_membership_expired', $base + [
                     'expiry_date' => MembershipProrationService::parseDate($row['final_access_at'] ?? null)?->format('M j, Y') ?? $today->format('M j, Y'),
                 ], $email)) {
                     $changes['end_notice_sent'] = true;
@@ -171,7 +187,7 @@ class SendMembershipBillingNotices extends Command
                 'customer_membership_renewal_reminder' => 'renewal_reminder',
                 'customer_membership_subscription_renew' => 'renewal_paid',
                 'customer_membership_payment_failed' => 'payment_failed',
-                'customer_membership_expire' => 'expired',
+                'customer_membership_expired' => 'expired',
             ][$event] ?? null;
             if ($inApp) {
                 \App\Services\MembershipNotifier::notify($email, $inApp, [
@@ -187,6 +203,18 @@ class SendMembershipBillingNotices extends Command
             Log::warning("Membership notice {$event} to {$email} failed: " . $e->getMessage());
             return false;
         }
+    }
+
+    /** The member's default card, when it is no longer valid on the billing date. */
+    private function expiringCard(string $email, \Carbon\CarbonInterface $billing): ?\App\Models\EcommercePaymentMethod
+    {
+        $userId = \App\Models\User::whereRaw('LOWER(email) = ?', [strtolower($email)])->value('id');
+        $card = $userId ? \App\Models\EcommercePaymentMethod::where('user_id', $userId)->where('is_default', true)->latest('id')->first() : null;
+        if (! $card || ! $card->exp_month || ! $card->exp_year) {
+            return null;
+        }
+
+        return \Carbon\Carbon::create((int) $card->exp_year, (int) $card->exp_month, 1)->endOfMonth()->lt($billing) ? $card : null;
     }
 
     private function money(float $amount, string $currency): string

@@ -3,12 +3,25 @@
 namespace App\Http\Controllers\Api\Admin;
 
 use App\Http\Controllers\Controller;
+use App\Exceptions\OrderRuleException;
 use App\Models\EcommerceQuotation;
+use App\Services\QuotationService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Str;
 
 class AdminQuotationController extends Controller
 {
+    // Checked by extension because embroidery files (dst, emb, pes...) have no known mime type.
+    // Web pages and SVG are left out: they can carry scripts and would run on the site itself.
+    public const FILE_RULES = 'required|file|max:20480|extensions:jpg,jpeg,png,webp,gif,pdf,ai,eps,psd,tif,tiff,doc,docx,xls,xlsx,csv,txt,zip,dst,emb,pes,exp,jef,vp3,hus,xxx';
+
+    public const FILE_MESSAGES = [
+        'file.required' => 'Please choose a file.',
+        'file.max' => 'The file is too large. The limit is 20 MB.',
+        'file.uploaded' => 'The file could not be uploaded. The limit is 20 MB.',
+        'file.extensions' => 'This file type cannot be attached. Use an image, PDF, Office, zip, design or embroidery file.',
+    ];
+
     /**
      * Get all quotations
      */
@@ -21,13 +34,11 @@ class AdminQuotationController extends Controller
         }
 
         if ($request->filled('search')) {
-            $search = $request->search;
+            $search = '%' . mb_strtolower(trim((string) $request->search)) . '%';
             $query->where(function ($q) use ($search) {
-                $q->where('quote_number', 'like', "%{$search}%")
-                  ->orWhere('customer_name', 'like', "%{$search}%")
-                  ->orWhere('customer_email', 'like', "%{$search}%")
-                  ->orWhere('contact_email', 'like', "%{$search}%")
-                  ->orWhere('company_name', 'like', "%{$search}%");
+                foreach (['quote_number', 'customer_name', 'customer_email', 'contact_email', 'company_name'] as $column) {
+                    $q->orWhereRaw("LOWER({$column}) LIKE ?", [$search]);
+                }
             });
         }
 
@@ -42,7 +53,7 @@ class AdminQuotationController extends Controller
      */
     public function show(EcommerceQuotation $quotation)
     {
-        return response()->json($quotation->load('user'));
+        return response()->json($quotation->load(['product', 'user:id,name,email']));
     }
 
     /**
@@ -55,30 +66,31 @@ class AdminQuotationController extends Controller
         ]);
 
         $previous = strtolower((string) $quotation->status);
-        $status = strtolower($request->status);
+        $status = QuotationService::status($request->status);
+        if ($previous === 'accepted' && $status !== 'accepted' && ! empty($quotation->metadata['order_id'])) {
+            throw new OrderRuleException("This quote was accepted and is now order {$quotation->metadata['order_number']}. Change the order instead.");
+        }
+        if ($status === 'accepted' && $previous !== 'accepted') {
+            [$quotation] = app(QuotationService::class)->accept($quotation);
+
+            return response()->json($quotation->load(['product', 'user:id,name,email']));
+        }
 
         $meta = $quotation->metadata ?? [];
         $timeline = $meta['timeline'] ?? [];
 
         if ($previous !== $status) {
-            if (in_array($status, ['approved', 'accepted'], true)) {
-                $timeline[] = [
-                    'title' => 'Quote Accepted',
-                    'date' => now()->format('M d, Y h:i A'),
-                    'description' => 'Quote accepted (Total: $' . number_format((float) ($quotation->quote_price ?? $quotation->total_estimated), 2) . ')',
-                    'iconType' => 'accept',
-                ];
-            } elseif (in_array($status, ['declined', 'rejected'], true)) {
+            if ($status === 'declined') {
                 $timeline[] = [
                     'title' => 'Quote Declined',
-                    'date' => now()->format('M d, Y h:i A'),
+                    'date' => now()->format('M d, Y h:i A'), 'at' => now()->toIso8601String(),
                     'description' => 'Quote marked as declined',
                     'iconType' => 'decline',
                 ];
             } elseif ($status === 'revision_requested') {
                 $timeline[] = [
                     'title' => 'Revision Requested',
-                    'date' => now()->format('M d, Y h:i A'),
+                    'date' => now()->format('M d, Y h:i A'), 'at' => now()->toIso8601String(),
                     'description' => 'Revision requested on quote',
                     'iconType' => 'request',
                 ];
@@ -92,23 +104,6 @@ class AdminQuotationController extends Controller
         ]);
         $loaded = $quotation->load(['product', 'user:id,name,email']);
 
-        if ($previous !== $status && in_array($status, ['approved', 'accepted'], true)) {
-            try {
-                $email = $loaded->contact_email ?: $loaded->customer_email ?: optional($loaded->user)->email;
-                if ($email) {
-                    app(\App\Services\EmailNotificationService::class)->sendEvent('approved_qoute', [
-                        'customer_name' => $loaded->customer_name ?: 'Customer',
-                        'customer_email' => $email,
-                        'quote_number' => $loaded->quote_number,
-                        'total_amount' => '$' . number_format((float) ($loaded->quote_price ?? $loaded->total_estimated), 2),
-                        'site_name' => config('app.name', 'Mecarvi Embroidery'),
-                    ], $email);
-                }
-            } catch (\Throwable $e) {
-                \Illuminate\Support\Facades\Log::warning('Failed sending approved_qoute email: ' . $e->getMessage());
-            }
-        }
-
         return response()->json($loaded);
     }
 
@@ -118,15 +113,7 @@ class AdminQuotationController extends Controller
      */
     public function uploadAttachment(Request $request, EcommerceQuotation $quotation)
     {
-        // Checked by extension because embroidery files (dst, emb, pes...) have no known mime type.
-        // Web pages and SVG are left out: they can carry scripts and would run on the site itself.
-        $request->validate([
-            'file' => 'required|file|max:20480|extensions:jpg,jpeg,png,webp,gif,pdf,ai,eps,psd,tif,tiff,doc,docx,xls,xlsx,csv,txt,zip,dst,emb,pes,exp,jef,vp3,hus,xxx',
-        ], [
-            'file.max' => 'The file is too large. The limit is 20 MB.',
-            'file.uploaded' => 'The file could not be uploaded. The limit is 20 MB.',
-            'file.extensions' => 'This file type cannot be attached. Use an image, PDF, Office, zip, design or embroidery file.',
-        ]);
+        $request->validate(['file' => self::FILE_RULES], self::FILE_MESSAGES);
 
         $file = $request->file('file');
         $path = $file->storeAs(
@@ -156,13 +143,20 @@ class AdminQuotationController extends Controller
     public function sendQuote(Request $request, EcommerceQuotation $quotation)
     {
         $validated = $request->validate([
-            'quote_price' => 'required|numeric|min:0',
+            'quote_price' => 'required|numeric|min:0.01|max:9999999',
             'quote_details' => 'nullable|string',
-            'valid_until' => 'nullable|date',
+            'valid_until' => 'nullable|date|after_or_equal:today',
             'metadata' => 'nullable|array',
+        ], [
+            'quote_price.min' => 'Enter a price before sending the quote.',
+            'valid_until.after_or_equal' => 'The "valid until" date is in the past. Choose a later date before sending the quote.',
         ]);
+        if (! empty($quotation->metadata['order_id'])) {
+            throw new OrderRuleException("This quote was accepted and is now order {$quotation->metadata['order_number']}. Its price can no longer change.");
+        }
 
-        $meta = array_merge($quotation->metadata ?? [], $validated['metadata'] ?? []);
+        // Only the builder's own data comes from the page; history, version and the like are kept here.
+        $meta = array_merge($quotation->metadata ?? [], array_intersect_key($validated['metadata'] ?? [], ['builder_data' => 1]));
         $meta['last_quoted_at'] = now()->toIso8601String();
 
         $previousPrice = (float) ($quotation->quote_price ?? $quotation->total_estimated ?? 0);
@@ -187,8 +181,8 @@ class AdminQuotationController extends Controller
         $timeline = $meta['timeline'] ?? [];
         $timeline[] = [
             'title' => $newVersion > 1 ? ('Admin Updated Quote (v' . $newVersion . ')') : 'Admin Provided Quote',
-            'date' => now()->format('M d, Y h:i A'),
-            'description' => $validated['quote_details'] ?: ('Admin has prepared quote for $' . number_format((float) $validated['quote_price'], 2)),
+            'date' => now()->format('M d, Y h:i A'), 'at' => now()->toIso8601String(),
+            'description' => ($validated['quote_details'] ?? null) ?: ('Admin has prepared quote for $' . number_format((float) $validated['quote_price'], 2)),
             'iconType' => 'admin',
         ];
         $meta['timeline'] = $timeline;
@@ -203,6 +197,8 @@ class AdminQuotationController extends Controller
 
         if (!empty($validated['valid_until'])) {
             $updateData['valid_until'] = $validated['valid_until'];
+        } elseif (! $quotation->valid_until || $quotation->valid_until->copy()->endOfDay()->isPast()) {
+            $updateData['valid_until'] = now()->addDays(14)->toDateString();
         }
 
         $quotation->update($updateData);
@@ -232,6 +228,9 @@ class AdminQuotationController extends Controller
      */
     public function destroy(EcommerceQuotation $quotation)
     {
+        if (! empty($quotation->metadata['order_id'])) {
+            throw new OrderRuleException("This quote was accepted and is now order {$quotation->metadata['order_number']}, so it cannot be deleted.");
+        }
         $quotation->delete();
 
         return response()->json(['success' => true, 'message' => 'Quotation deleted successfully']);

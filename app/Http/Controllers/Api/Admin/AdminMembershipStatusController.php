@@ -180,7 +180,10 @@ class AdminMembershipStatusController extends Controller
             'ip_address' => $request->ip(),
         ]);
 
-        \App\Services\MembershipNotifier::notify($user?->email, 'admin_resumed', ['plan_name' => $central['plan_name'] ?? $local?->plan_name]);
+        \App\Services\MembershipNotifier::notify($user?->email ?? $central['user']['email'] ?? null, $isBanned ? 'admin_resumed' : 'reactivate', [
+            'plan_name' => $central['plan_name'] ?? $local?->plan_name,
+            'previous_status' => $status,
+        ]);
 
         return response()->json([
             'success' => true,

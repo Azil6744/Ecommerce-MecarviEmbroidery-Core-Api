@@ -36,16 +36,11 @@ class AdminDisputeController extends Controller
         }
 
         if ($request->filled('search')) {
-            $s = '%' . trim($request->string('search')->toString()) . '%';
+            $s = '%' . strtolower(trim($request->string('search')->toString())) . '%';
             $query->where(function ($q) use ($s) {
-                $q->where('dispute_number', 'like', $s)
-                    ->orWhere('order_number', 'like', $s)
-                    ->orWhere('customer_name', 'like', $s)
-                    ->orWhere('email', 'like', $s)
-                    ->orWhere('type', 'like', $s)
-                    ->orWhere('dispute_type_name', 'like', $s)
-                    ->orWhere('reason', 'like', $s)
-                    ->orWhere('description', 'like', $s);
+                foreach (['dispute_number', 'order_number', 'customer_name', 'email', 'type', 'dispute_type_name', 'reason', 'description'] as $column) {
+                    $q->orWhereRaw("LOWER({$column}) LIKE ?", [$s]);
+                }
             });
         }
 
@@ -154,6 +149,9 @@ class AdminDisputeController extends Controller
             'attachments' => $attachments ?: null,
             'is_internal' => $internal,
         ]);
+        if (! $internal) {
+            $dispute->touch();
+        }
 
         $this->cases->log(
             $dispute,

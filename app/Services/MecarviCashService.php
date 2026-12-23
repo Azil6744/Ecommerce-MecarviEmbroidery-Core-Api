@@ -404,6 +404,13 @@ class MecarviCashService
             'disabled_by' => $actor?->name ?: 'System',
         ]);
 
+        VaultEmails::status($customer, $account, false, $reason);
+        if ($credit > 0) {
+            VaultEmails::credit('store_credit_reversed', $customer, $credit, 'Store credit voided', $ref . '-SC', 0, ['reason' => $reason]);
+        }
+        if ($balance > 0) {
+            VaultEmails::cash($customer, -$balance, 'debit', $fundsAction === 'refund' ? 'Refund to your original payment method' : 'Remaining funds removed', $ref, 0, ['category' => 'adjustment', 'reason' => $reason]);
+        }
         self::log($customer, 'disabled', 'Wallet Disabled', "{$reason}. " . ($fundsAction === 'refund' ? 'Funds queued for refund.' : 'Funds voided.'), $ref, $actor);
     }
 

@@ -7,6 +7,7 @@ use App\Models\EmailNotificationLog;
 use App\Models\EmailNotificationSetting;
 use App\Models\EmailTemplate;
 use App\Services\EmailNotificationService;
+use App\Support\EmailCatalog;
 use Illuminate\Http\Request;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
@@ -24,13 +25,8 @@ class EmailNotificationController extends Controller
             'success' => true,
             'data' => [
                 'settings' => $this->emails->setting(),
-                'events' => collect(EmailNotificationService::EVENTS)->map(fn ($definition, $eventKey) => [
-                    'event_key' => $eventKey,
-                    'label' => $definition['label'],
-                    'category' => $definition['category'],
-                    'variables' => $definition['variables'],
-                ])->values(),
-                'templates' => EmailTemplate::orderBy('category')->orderBy('name')->get(),
+                'modules' => EmailCatalog::MODULES + ['other' => 'Other Emails'],
+                'templates' => $this->templateList(),
                 'recent_logs' => EmailNotificationLog::latest()->limit(20)->get(),
             ],
         ]);
@@ -86,8 +82,19 @@ class EmailNotificationController extends Controller
 
         return response()->json([
             'success' => true,
-            'data' => ['templates' => EmailTemplate::orderBy('category')->orderBy('name')->get()],
+            'data' => ['templates' => $this->templateList()],
         ]);
+    }
+
+    /** The templates in the order of the notification list; Customer and Business versions share an event key. */
+    private function templateList()
+    {
+        $order = array_flip(EmailNotificationService::templateKeys());
+
+        return EmailTemplate::whereIn('event_key', array_keys($order))->get()
+            ->sortBy(fn ($t) => $order[$t->event_key] * 2 + ($t->audience === 'business' ? 1 : 0))
+            ->each(fn ($t) => $t->setAttribute('channel', in_array($t->event_key, EmailCatalog::SMS, true) ? 'sms' : 'email'))
+            ->values();
     }
 
     public function updateTemplate(Request $request, EmailTemplate $template)
@@ -95,7 +102,6 @@ class EmailNotificationController extends Controller
         try {
             $validated = $request->validate([
                 'name' => ['sometimes', 'string', 'max:255'],
-                'event_key' => ['nullable', 'string', 'max:255'],
                 'subject' => ['nullable', 'string', 'max:255'],
                 'heading' => ['nullable', 'string', 'max:255'],
                 'body_text' => ['nullable', 'string'],
@@ -130,23 +136,12 @@ class EmailNotificationController extends Controller
 
     public function restoreTemplate(EmailTemplate $template)
     {
-        $definition = EmailNotificationService::EVENTS[$template->event_key] ?? null;
-        if (! $definition) {
+        $content = EmailNotificationService::defaultContent((string) $template->event_key, $template->audience ?: 'customer');
+        if (! $content) {
             return response()->json(['success' => false, 'message' => 'Template event is not supported.'], 422);
         }
 
-        $template->update([
-            'name' => $definition['label'],
-            'subject' => $definition['subject'],
-            'category' => $definition['category'],
-            'heading' => $definition['heading'],
-            'body_text' => $definition['body_text'],
-            'button_text' => $definition['button_text'] ?? null,
-            'button_url' => $definition['button_url'] ?? null,
-            'footer_text' => 'Mecarvi Embroidery',
-            'status' => 'published',
-            'variables' => $definition['variables'],
-        ]);
+        $template->update($content + ['footer_text' => 'Mecarvi Embroidery', 'status' => 'published']);
 
         return response()->json([
             'success' => true,
@@ -160,10 +155,15 @@ class EmailNotificationController extends Controller
         $validated = $request->validate([
             'recipient_email' => ['required', 'email', 'max:255'],
             'event_key' => ['nullable', 'string', 'max:255'],
+            'audience' => ['nullable', Rule::in(EmailCatalog::AUDIENCES)],
         ]);
+        if (in_array($validated['event_key'] ?? '', EmailCatalog::SMS, true)) {
+            return response()->json(['success' => false, 'message' => 'This template is a text message. It cannot be tested by email.'], 422);
+        }
 
         $log = $this->emails->sendTest($validated['recipient_email'], [
             'event_key' => $validated['event_key'] ?? 'order_placed',
+            'audience' => $validated['audience'] ?? 'customer',
         ]);
 
         return response()->json([
@@ -226,7 +226,11 @@ class EmailNotificationController extends Controller
             return response()->json(['success' => false, 'message' => 'Original template is missing.'], 422);
         }
 
-        $newLog = $this->emails->sendEvent($log->template->event_key ?: Str::before($log->event_key, ':'), $log->payload ?? [], $log->recipient_email);
+        if (str_contains((string) json_encode($log->payload, JSON_UNESCAPED_UNICODE), '••••••')) {
+            return response()->json(['success' => false, 'message' => 'This email contained a one-time code or link, so it cannot be sent again. Ask the customer to request a new one.'], 422);
+        }
+
+        $newLog = $this->emails->sendEvent($log->template->event_key ?: Str::before($log->event_key, ':'), $log->payload ?? [], $log->recipient_email, ['email'], true, ['audience' => $log->audience ?: 'customer', 'once' => 'retry-' . $log->id . '-' . now()->timestamp]);
 
         return response()->json([
             'success' => true,

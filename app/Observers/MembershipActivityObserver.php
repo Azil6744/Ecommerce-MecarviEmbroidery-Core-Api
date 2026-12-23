@@ -30,6 +30,8 @@ class MembershipActivityObserver
             'amount' => $activity->amount,
             'date' => $details['effective_date'] ?? $details['resumes_at'] ?? $details['access_until'] ?? $details['scheduled_for'] ?? $details['effective'] ?? null,
             'performed_by' => $activity->performed_by,
+            'reason' => $activity->action === 'banned' ? ($details['reason'] ?? null) : null,
+            'previous_status' => $activity->action === 'unbanned' ? 'banned' : null,
         ], 'activity-' . $activity->id);
     }
 }

@@ -46,7 +46,12 @@ class OrderEmailActivityNotificationsTest extends TestCase
         foreach ($expectedEvents as $eventKey) {
             $this->assertArrayHasKey($eventKey, EmailNotificationService::EVENTS, "Event {$eventKey} missing from EVENTS definition.");
             
-            $template = EmailTemplate::where('event_key', $eventKey)->first();
+            // Listed as not to be emailed to customers, so it has no template.
+            if (in_array($eventKey, \App\Support\EmailCatalog::NOT_EMAILED, true)) {
+                continue;
+            }
+            // Older names (e.g. dispute_opened) use the template of the name that replaced them.
+            $template = EmailTemplate::where('event_key', \App\Support\EmailCatalog::ALIASES[$eventKey] ?? $eventKey)->first();
             $this->assertNotNull($template, "Email template for {$eventKey} was not seeded in the database.");
             $this->assertEquals('published', $template->status);
             $this->assertNotEmpty($template->subject);
@@ -169,7 +174,7 @@ class OrderEmailActivityNotificationsTest extends TestCase
 
         $this->assertNotEmpty($results);
         $this->assertInstanceOf(EmailNotificationLog::class, $results[0]);
-        $this->assertEquals('dispute_opened', $results[0]->event_key);
+        $this->assertEquals('dispute_submitted', $results[0]->event_key);
         $this->assertEquals('dispute-customer@example.com', $results[0]->recipient_email);
         $this->assertStringContainsString('DSP-TEST-998877', $results[0]->subject);
 

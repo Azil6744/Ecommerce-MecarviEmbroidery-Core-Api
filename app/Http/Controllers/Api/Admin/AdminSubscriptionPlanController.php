@@ -219,7 +219,9 @@ class AdminSubscriptionPlanController extends Controller
 
         $validated = $this->validated($request, true, $plan->id);
 
+        $before = $plan->toArray();
         $plan->update($validated);
+        \App\Services\ProgramChangeEmails::planUpdated($plan->fresh(), $before);
         $synced = $this->syncMembersToPlan($plan->fresh());
 
         return response()->json([

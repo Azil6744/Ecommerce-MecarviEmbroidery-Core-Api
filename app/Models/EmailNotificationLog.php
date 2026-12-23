@@ -19,6 +19,11 @@ class EmailNotificationLog extends Model
         'error_message',
         'payload',
         'sent_at',
+        'audience',
+        'module',
+        'related_type',
+        'related_id',
+        'dedupe_key',
     ];
 
     protected $casts = [

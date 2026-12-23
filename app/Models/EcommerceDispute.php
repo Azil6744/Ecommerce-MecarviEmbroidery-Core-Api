@@ -93,6 +93,54 @@ class EcommerceDispute extends Model
         'resolution_updated_at' => 'datetime',
     ];
 
+    /** Case fields only our team sees: never part of a customer response. */
+    private const STAFF_ONLY = ['admin_notes', 'resolution_notes', 'resolution_files', 'resolved_by'];
+
+    /** All a guest gets from the public "track a dispute" lookup. */
+    private const GUEST_VISIBLE = [
+        'dispute_number', 'order_number', 'type', 'dispute_type_name', 'reason', 'status', 'amount', 'created_at', 'updated_at',
+    ];
+
+    /**
+     * Disputes of a signed-in customer: filed on the account, filed as a guest under the account's email,
+     * or filed as a guest about one of the account's orders.
+     */
+    public function scopeOwnedBy($query, User $user)
+    {
+        return $query->where(function ($q) use ($user) {
+            $q->where('user_id', $user->id)
+                ->orWhere(fn ($g) => $g->whereNull('user_id')->where(function ($w) use ($user) {
+                    $w->whereIn('order_number', EcommerceOrder::where('user_id', $user->id)->whereNotNull('order_number')->select('order_number'));
+                    if ($user->email) {
+                        $w->orWhereRaw('LOWER(email) = ?', [strtolower($user->email)]);
+                    }
+                }));
+        });
+    }
+
+    /** Same rule as the list, so every dispute a customer sees can also be opened. Guests need the filing email. */
+    public function isAccessibleTo(?User $user, ?string $guestEmail = null): bool
+    {
+        if ($user) {
+            return static::query()->whereKey($this->id)->ownedBy($user)->exists();
+        }
+
+        return $guestEmail && $this->email && strtolower(trim($guestEmail)) === strtolower($this->email);
+    }
+
+    /** Strips what the reader may not see before the dispute is sent to a customer or guest. */
+    public function forCustomer(bool $guest = false): static
+    {
+        if ($guest) {
+            return $this->setVisible(self::GUEST_VISIBLE);
+        }
+        if ($this->relationLoaded('order') && $this->order) {
+            $this->order->setVisible(['id', 'order_number', 'order_date', 'created_at', 'status', 'total_amount', 'items']);
+        }
+
+        return $this->makeHidden(self::STAFF_ONLY);
+    }
+
     public function user()
     {
         return $this->belongsTo(User::class);

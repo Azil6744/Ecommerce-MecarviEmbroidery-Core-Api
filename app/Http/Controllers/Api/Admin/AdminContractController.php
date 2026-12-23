@@ -15,9 +15,8 @@ use App\Services\AdminFormOptions;
 use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Carbon;
+use App\Support\CustomerEmailTriggers;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
@@ -884,7 +883,7 @@ class AdminContractController extends Controller
     }
 
     /** Active contracts whose end date has passed become expired (logged once, as a system event). */
-    private function syncExpiry(): void
+    public function syncExpiry(): void
     {
         Contract::query()->where('status', 'active')->whereNotNull('end_date')->whereDate('end_date', '<', Carbon::today())->get()
             ->each(function (Contract $c) {
@@ -1122,19 +1121,9 @@ class AdminContractController extends Controller
         if (! $request->boolean('notify_client') || ! $email) {
             return;
         }
-        $provider = e($c->provider['company'] ?? 'Mecarvi Embroidery');
-        $name = e($c->client['contact'] ?? '');
-        $html = "<p>Hello {$name},</p><p>{$provider} has " . ($event === 'created' ? 'prepared a new contract' : 'updated your contract') . ' for ' . e($c->clientName()) . '.</p>'
-            . '<ul><li><b>Contract No:</b> ' . e($c->number) . '</li><li><b>Contract Type:</b> ' . e($c->contract_type) . '</li><li><b>Contract Value:</b> ' . $this->money($c->value) . '</li>'
-            . '<li><b>Payment Terms:</b> ' . e($c->payment_terms) . '</li><li><b>Contract Period:</b> ' . $this->date($c->start_date) . ' – ' . $this->date($c->end_date) . '</li></ul>'
-            . "<p>Please contact us if you have any questions.</p><p>{$provider}</p>";
-        try {
-            Mail::send([], [], fn ($m) => $m->to($email)->subject("Contract {$c->number} – {$provider}")->html($html));
-            $c->log('contract', 'client_notified', 'Client Notified', "Contract notice emailed to {$email}.", true);
-        } catch (\Throwable $e) {
-            Log::warning('Contract client notification failed', ['contract' => $c->id, 'error' => $e->getMessage()]);
-            $c->log('contract', 'client_notify_failed', 'Client Notification Failed', "The email to {$email} could not be sent.", true);
-        }
+        // A new contract that is already active was signed on paper; any other new one still has to be signed.
+        $key = $event !== 'created' ? 'contract_revised' : ($c->status === 'active' ? 'contract_signed' : 'contract_ready');
+        CustomerEmailTriggers::contract($key, $c);
     }
 
     private function nextNumber(): string

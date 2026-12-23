@@ -74,10 +74,26 @@ class AdminReturnController extends Controller
         try {
             return $step($return->fresh(['order.items.product', 'user']));
         } catch (ReturnRefundException $e) {
+            if ($e->errorCode === 'payout_failed' && $e->status === 502 && $return->order) {
+                $this->refundFailed($return->fresh(['order', 'user']), request('refund_method'), request('approved_amount', request('amount')));
+            }
+
             return response()->json(['success' => false, 'code' => $e->errorCode, 'message' => $e->getMessage()], $e->status);
         } finally {
             $lock->release();
         }
+    }
+
+    /** The money could not be sent: the customer hears it once per day at most, whatever the admin tries next. */
+    private function refundFailed(EcommerceReturn $return, $method, $amount): void
+    {
+        \App\Services\EmailNotificationService::queue('order_refund_failed', [
+            'customer_name' => $return->customer_name ?: $return->user?->name,
+            'order_number' => $return->order_number,
+            'return_number' => $return->return_number,
+            'amount' => is_numeric($amount) && $amount > 0 ? '$' . number_format((float) $amount, 2) : null,
+            'refund_method' => is_string($method) ? ucwords(str_replace('_', ' ', $method)) : null,
+        ], $return->user?->email ?: $return->order?->customer_email, ['about' => $return->order, 'once' => 'return-' . $return->id . '-' . now()->toDateString()]);
     }
 
     /**
@@ -1272,6 +1288,17 @@ class AdminReturnController extends Controller
             'refunded_at' => now(),
         ]);
 
+        // The refund of a cancelled order is now sent: the order says so too.
+        if ($return->claim_type === 'order_cancellation' && $return->order) {
+            $cancelled = $return->order->fresh();
+            $back = $approvedAmount + (float) (((array) $cancelled->metadata)['wallet_restored_amount'] ?? 0);
+            $cancelled->update([
+                'payment_status' => $back >= (float) $cancelled->total_amount - 0.009 ? 'refunded' : 'partially_refunded',
+                'metadata' => array_merge((array) $cancelled->metadata, ['refund_status' => 'Refunded']),
+            ]);
+            $return->unsetRelation('order');
+        }
+
         // Reverse earned loyalty points on refund and restore redeemed points
         if ($return->user_id && $return->order) {
             try {
@@ -1291,8 +1318,7 @@ class AdminReturnController extends Controller
 
         // The refund email has its own template; the panel is always told.
         $refundNotice = ReturnNotificationService::send($return, 'refunded', "Refund issued for {$return->return_number}", 'We refunded $' . number_format($approvedAmount, 2) . " ({$refundMethod}).", false);
-        if (true) {
-            try {
+        try {
                 $email = optional($return->user)->email ?: optional($return->order)->customer_email;
                 if ($email) {
                     $service = app(\App\Services\EmailNotificationService::class);
@@ -1300,14 +1326,15 @@ class AdminReturnController extends Controller
                         'customer_name' => $return->customer_name ?: optional($return->user)->name ?: 'Customer',
                         'customer_email' => $email,
                         'order_number' => $return->order_number,
+                        'return_number' => $return->return_number,
                         'amount' => '$' . number_format($approvedAmount, 2),
-                        'site_name' => config('app.name', 'Mecarvi Embroidery'),
+                        'refund_method' => ucwords(str_replace('_', ' ', $refundMethod)),
+                        'refund_date' => now()->format('M j, Y'),
                     ];
-                    $service->sendEvent('customer_refund', $payload, $email);
+                    $service->sendEvent('order_refunded', $payload, $email, null, true, ['about' => $return->order, 'once' => 'return-' . $return->id]);
                 }
-            } catch (\Throwable $e) {
-                \Illuminate\Support\Facades\Log::warning('Failed sending return refund emails: ' . $e->getMessage());
-            }
+        } catch (\Throwable $e) {
+            \Illuminate\Support\Facades\Log::warning('Failed sending return refund emails: ' . $e->getMessage());
         }
 
         $this->appendAuditLog($return, 'refund_approved', [

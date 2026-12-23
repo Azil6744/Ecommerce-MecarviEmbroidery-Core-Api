@@ -277,11 +277,13 @@ class ReplacementOrderService
         }
         $notify = app(ReplacementNotificationService::class);
 
-        if (in_array($status, ['delivered', 'completed'], true)) {
+        if (in_array($status, ['delivered', 'picked_up', 'completed'], true)) {
             $old = $request->status;
             $request->update(['status' => EcommerceReplacement::STATUS_COMPLETED, 'completed_at' => now()]);
             $request->recordAudit('completed', ['status' => $old], ['status' => $request->status, 'order_status' => $status]);
-            $notify->notifyCustomer($request, 'completed', "Replacement {$request->request_number} Completed", 'Your order replacement has been completed.');
+            $pickup = (bool) $order->pickup_location_id;
+            $notify->notifyCustomer($request, $pickup ? 'picked_up' : 'delivered', "Replacement {$request->request_number} Completed",
+                $pickup ? 'Your replacement was picked up. Your order replacement has been completed.' : 'Your replacement was delivered. Your order replacement has been completed.');
 
             return;
         }

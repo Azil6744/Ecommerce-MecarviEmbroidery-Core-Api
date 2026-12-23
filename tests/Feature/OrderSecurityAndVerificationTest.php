@@ -299,13 +299,16 @@ class OrderSecurityAndVerificationTest extends TestCase
     {
         $customer = $this->user('customer');
         $product = \App\Models\Product::create(['name' => 'Cap', 'sku' => 'CAP-1', 'description' => 'x', 'price' => 20, 'is_active' => true, 'is_digital' => false, 'product_type' => 'physical', 'stock_quantity' => 10, 'attributes' => []]);
-        $order = $this->order($customer, 'delivered', ['delivered_at' => now()->subDay()]);
+        $order = $this->order($customer, 'shipped');
         $item = $order->items()->first();
         $item->update(['product_id' => $product->id, 'product_sku' => 'CAP-1']);
         $line = [['order_item_id' => $item->id, 'quantity' => 1]];
+        // One product cannot be returned and replaced at the same time.
+        $other = $order->items()->create(['product_id' => $product->id, 'product_name' => 'Cap', 'product_sku' => 'CAP-1', 'quantity' => 1, 'unit_price' => 20, 'total_price' => 20]);
+        $second = [['order_item_id' => $other->id, 'quantity' => 1]];
         $try = fn () => [
             'return' => $this->actAs($customer)->postJson('/api/ecommerce/returns', ['order_id' => $order->id, 'reason' => 'Wrong size', 'return_items' => $line])->status(),
-            'replacement' => $this->actAs($customer)->postJson('/api/ecommerce/replacements', ['order_id' => $order->id, 'reason' => 'Wrong size received', 'description' => 'x', 'items' => $line])->status(),
+            'replacement' => $this->actAs($customer)->postJson('/api/ecommerce/replacements', ['order_id' => $order->id, 'reason' => 'Wrong size received', 'description' => 'x', 'items' => $second])->status(),
             'review' => $this->actAs($customer)->postJson('/api/ecommerce/reviews', ['product_id' => $product->id, 'rating' => 5, 'comment' => 'Great cap, fits well.'])->status(),
             'report' => $this->actAs($customer)->postJson('/api/v1/product-reports', ['product_id' => $product->id, 'reason' => 'misleading_description', 'comment' => 'The colour is not as shown.'])->status(),
         ];
@@ -313,7 +316,8 @@ class OrderSecurityAndVerificationTest extends TestCase
         $this->assertSame(['return' => 422, 'replacement' => 422, 'review' => 403, 'report' => 403], $try());
         $this->assertFalse($this->actAs($customer)->getJson("/api/ecommerce/orders/{$order->id}")->json('data.can_return'));
 
-        $order->update(['status' => 'completed']);
+        // Delivered counts too: the customer has the products.
+        $order->update(['status' => 'delivered', 'delivered_at' => now()->subDay()]);
         $done = $try();
         foreach ($done as $what => $code) {
             $this->assertContains($code, [200, 201], $what);
@@ -359,7 +363,7 @@ class OrderSecurityAndVerificationTest extends TestCase
         $cap = $make('Cap', 'CAP-9');
         $polo = $make('Polo', 'POLO-9');
         $other = $make('Towel', 'TOW-9');
-        $order = $this->order($customer, 'delivered');
+        $order = $this->order($customer, 'shipped');
         $order->items()->first()->update(['product_id' => $cap->id, 'product_sku' => 'CAP-9']);
         $order->items()->create(['product_id' => $polo->id, 'product_name' => 'Polo', 'product_sku' => 'POLO-9', 'quantity' => 1, 'unit_price' => 20, 'total_price' => 20]);
         $url = '/api/ecommerce/order-reviews/' . $order->order_number;

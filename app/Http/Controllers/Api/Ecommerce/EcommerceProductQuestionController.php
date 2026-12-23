@@ -331,7 +331,7 @@ class EcommerceProductQuestionController extends Controller
     }
 
     /** Statuses of orders that count as a purchase (same rule as reviews / product reports). */
-    private const PURCHASED_ORDER_STATUSES = ['completed', 'complete'];
+    private const PURCHASED_ORDER_STATUSES = ['completed', 'complete', 'delivered', 'picked_up'];
 
     /**
      * Admin listing: flag each question whose asker bought the product (a completed order with
@@ -878,27 +878,7 @@ class EcommerceProductQuestionController extends Controller
             ], (int) $question->product_id);
         }
 
-        if ($role === 'admin' && ! empty($question->customer_email)) {
-            try {
-                $emailService = app(\App\Services\EmailNotificationService::class);
-                $productName = $question->product ? $question->product->name : 'your product inquiry';
-                $payload = [
-                    'customer_name' => $question->customer_name ?: 'Customer',
-                    'customer_email' => $question->customer_email,
-                    'product_name' => $productName,
-                    'question' => $question->question,
-                    'answer' => $reply->content,
-                    'reply' => $reply->content,
-                    'site_name' => config('app.name', 'Mecarvi Embroidery'),
-                ];
-
-                $emailService->sendEvent('customer_product_question', $payload, $question->customer_email);
-                $emailService->sendEvent('customer_product_question_reply', $payload, $question->customer_email);
-            } catch (\Throwable $e) {
-                Log::warning('Failed to send product question reply email to customer: ' . $e->getMessage());
-            }
-        }
-
+        // The customer who asked is emailed by CustomerEmailTriggers.
         $adminView = $this->isAdminRequest($request);
         $updatedQuestion = EcommerceProductQuestion::with($this->relations($adminView, $user))->find($id);
 

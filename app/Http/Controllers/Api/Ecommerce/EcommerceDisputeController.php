@@ -25,8 +25,9 @@ class EcommerceDisputeController extends Controller
             $query->where('status', $request->string('status'));
         }
 
-        if ($request->filled('order_number')) {
-            $query->where('order_number', 'like', '%' . $request->string('order_number') . '%');
+        // The public "track a dispute" box sends what was typed as both values: an order or a dispute number.
+        if ($request->filled('order_number') && $request->input('order_number') !== $request->input('search')) {
+            $query->whereRaw('LOWER(order_number) LIKE ?', ['%' . strtolower($request->input('order_number')) . '%']);
         }
 
         if ($request->filled('dispute_type_id')) {
@@ -35,13 +36,11 @@ class EcommerceDisputeController extends Controller
 
         if ($request->filled('search')) {
             $search = $request->string('search')->toString();
-            $query->where(function ($q) use ($search) {
-                $q->where('dispute_number', 'like', "%{$search}%")
-                    ->orWhere('order_number', 'like', "%{$search}%")
-                    ->orWhere('customer_name', 'like', "%{$search}%")
-                    ->orWhere('type', 'like', "%{$search}%")
-                    ->orWhere('dispute_type_name', 'like', "%{$search}%")
-                    ->orWhere('description', 'like', "%{$search}%");
+            $like = '%' . strtolower($search) . '%';
+            $query->where(function ($q) use ($like) {
+                foreach (['dispute_number', 'order_number', 'customer_name', 'type', 'dispute_type_name', 'description'] as $column) {
+                    $q->orWhereRaw("LOWER({$column}) LIKE ?", [$like]);
+                }
             });
         }
 
@@ -49,18 +48,7 @@ class EcommerceDisputeController extends Controller
 
         if (!$isAdmin) {
             if ($user) {
-                $userOrderNumbers = EcommerceOrder::where('user_id', $user->id)->pluck('order_number')->filter()->toArray();
-                $query->where(function ($q) use ($user, $userOrderNumbers) {
-                    $q->where('user_id', $user->id);
-                    if (!empty($user->email)) {
-                        $q->orWhere('email', $user->email);
-                    }
-                    if (!empty($userOrderNumbers)) {
-                        $q->orWhere(function ($orderQ) use ($userOrderNumbers) {
-                            $orderQ->whereNull('user_id')->whereIn('order_number', $userOrderNumbers);
-                        });
-                    }
-                });
+                $query->ownedBy($user);
             } else {
                 // Public lookup: exact order number or dispute number only (no fuzzy search),
                 // so guests cannot enumerate other customers' disputes.
@@ -73,7 +61,7 @@ class EcommerceDisputeController extends Controller
                 }
 
                 $query->where(function ($q) use ($lookup) {
-                    $q->where('order_number', $lookup)->orWhere('dispute_number', $lookup);
+                    $q->whereRaw('LOWER(order_number) = ?', [strtolower($lookup)])->orWhereRaw('LOWER(dispute_number) = ?', [strtolower($lookup)]);
                 });
             }
         }
@@ -81,9 +69,9 @@ class EcommerceDisputeController extends Controller
         $perPage = max(1, min((int) $request->input('per_page', 15), 100));
         $data = $query->paginate($perPage);
 
-        if (!$isAdmin && !$user) {
-            // Guests never receive contact details or internal fields.
-            $data->getCollection()->each->makeHidden(['email', 'phone', 'admin_notes', 'user_id']);
+        if (!$isAdmin) {
+            // Customers never receive internal case fields; guests only get the status summary.
+            $data->getCollection()->each->forCustomer(!$user);
         }
 
         return response()->json(['success' => true, 'data' => $data]);
@@ -117,6 +105,20 @@ class EcommerceDisputeController extends Controller
             'evidence.*' => ['file', 'mimes:jpg,jpeg,png,webp,pdf,mp4,mov', 'max:20480'],
         ]);
 
+        // Files uploaded in answer to a question follow the same rules as evidence files.
+        $questionFiles = array_filter($request->allFiles(), fn ($key) => (bool) preg_match('/^(question_file_|qfile_)/', (string) $key), ARRAY_FILTER_USE_KEY);
+        $fileRules = [];
+        foreach ($questionFiles as $key => $files) {
+            $fileRules[is_array($files) ? "{$key}.*" : $key] = ['file', 'mimes:jpg,jpeg,png,webp,pdf,mp4,mov', 'max:20480'];
+            if (is_array($files)) {
+                $fileRules[$key] = ['array', 'max:10'];
+            }
+        }
+        $request->validate($fileRules, [
+            '*.mimes' => 'Upload a JPG, PNG, PDF or MP4 file.',
+            '*.*.mimes' => 'Upload JPG, PNG, PDF or MP4 files.',
+        ]);
+
         $user = $request->user();
         $isStaff = $this->isStaff($request);
 
@@ -137,6 +139,23 @@ class EcommerceDisputeController extends Controller
                 'success' => false,
                 'message' => 'This order does not belong to your account.',
             ], 403);
+        }
+
+        // Guests (and accounts the order was not placed with) must know the email the order was placed with.
+        if (!$isStaff && $linkedOrder && (!$user || !$linkedOrder->user_id)) {
+            $orderEmails = array_filter(array_map(fn ($e) => strtolower(trim((string) $e)), [$linkedOrder->customer_email, $linkedOrder->user?->email]));
+            $given = strtolower(trim((string) ($user?->email ?: ($validated['email'] ?? ''))));
+            if ($orderEmails && !in_array($given, $orderEmails, true)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'The email does not match this order. Use the email the order was placed with.',
+                ], 422);
+            }
+        }
+
+        // The disputed amount can never be more than the order itself.
+        if (!$isStaff && $linkedOrder && isset($validated['amount'])) {
+            $validated['amount'] = min((float) $validated['amount'], (float) $linkedOrder->total_amount);
         }
 
         // Only staff can set a dispute status; new disputes always start as Open.
@@ -174,24 +193,19 @@ class EcommerceDisputeController extends Controller
             $answers = [];
         }
 
-        // Handle question file uploads
-        foreach ($request->allFiles() as $fileKey => $uploadedFile) {
-            if (str_starts_with($fileKey, 'question_file_') || str_starts_with($fileKey, 'qfile_')) {
-                $fieldKey = preg_replace('/^(question_file_|qfile_)/', '', $fileKey);
-                if (is_array($uploadedFile)) {
-                    $paths = [];
-                    foreach ($uploadedFile as $f) {
-                        $paths[] = Storage::url($f->store('disputes/evidence', 'public'));
-                    }
-                    $answers[$fieldKey] = $paths;
-                } else {
-                    $answers[$fieldKey] = Storage::url($uploadedFile->store('disputes/evidence', 'public'));
-                }
-            }
+        // Question uploads stay with their answer and are also evidence, so our team sees them on the case.
+        $evidenceFiles = [];
+        foreach ($questionFiles as $fileKey => $uploadedFile) {
+            $fieldKey = preg_replace('/^(question_file_|qfile_)/', '', $fileKey);
+            $paths = array_map(
+                fn ($f) => Storage::url($f->store('disputes/evidence', 'public')),
+                array_values(is_array($uploadedFile) ? $uploadedFile : [$uploadedFile])
+            );
+            $answers[$fieldKey] = is_array($uploadedFile) ? $paths : $paths[0];
+            $evidenceFiles = array_merge($evidenceFiles, $paths);
         }
 
         // General evidence files
-        $evidenceFiles = [];
         if ($request->hasFile('evidence')) {
             foreach ($request->file('evidence') as $file) {
                 $evidenceFiles[] = Storage::url($file->store('disputes/evidence', 'public'));
@@ -201,6 +215,7 @@ class EcommerceDisputeController extends Controller
         $description = $validated['description'] ?? '';
         if (empty($description) && !empty($answers)) {
             // Build a human-readable description summary from answers
+            $labels = isset($typeModel) && $typeModel ? $typeModel->questions()->pluck('label', 'field_key') : collect();
             $lines = [];
             foreach ($answers as $k => $v) {
                 if (is_array($v)) {
@@ -210,7 +225,7 @@ class EcommerceDisputeController extends Controller
                 } elseif (is_string($v) && (str_starts_with($v, '/storage') || str_starts_with($v, 'http'))) {
                     $v = '[Attached file]';
                 }
-                $lines[] = ucfirst(str_replace('_', ' ', $k)) . ': ' . $v;
+                $lines[] = rtrim((string) ($labels[$k] ?? ucfirst(str_replace('_', ' ', $k))), ': ') . ': ' . $v;
             }
             $description = implode("\n", $lines);
         }
@@ -281,7 +296,7 @@ class EcommerceDisputeController extends Controller
             'success' => true,
             'message' => 'Dispute submitted successfully.',
             'data' => [
-                'dispute' => $item->load(['disputeType.questions', 'order.items']),
+                'dispute' => $this->present($request, $item->load(['disputeType.questions', 'order.items'])),
                 'reference' => $item->dispute_number,
             ],
         ], 201);
@@ -301,7 +316,7 @@ class EcommerceDisputeController extends Controller
 
         return response()->json([
             'success' => true,
-            'data' => $item->load(['disputeType.questions', 'order.items']),
+            'data' => $this->present($request, $item->load(['disputeType.questions', 'order.items'])),
         ]);
     }
 
@@ -372,7 +387,7 @@ class EcommerceDisputeController extends Controller
         return response()->json([
             'success' => true,
             'message' => 'Dispute updated successfully.',
-            'data' => $item->fresh(['order.items', 'disputeType.questions']),
+            'data' => $this->present($request, $item->fresh(['order.items', 'disputeType.questions'])),
         ]);
     }
 
@@ -414,29 +429,12 @@ class EcommerceDisputeController extends Controller
 
     private function canAccess(Request $request, EcommerceDispute $item): bool
     {
-        if ($this->isStaff($request)) {
-            return true;
-        }
+        return $this->isStaff($request) || $item->isAccessibleTo($request->user(), $request->input('email'));
+    }
 
-        $user = $request->user();
-
-        if ($user) {
-            if ($item->user_id && (int) $user->id === (int) $item->user_id) {
-                return true;
-            }
-            // Disputes without a user_id (filed as guest) belong to the account owning the order.
-            if (!$item->user_id && $item->order_number) {
-                return EcommerceOrder::where('user_id', $user->id)
-                    ->where('order_number', $item->order_number)
-                    ->exists();
-            }
-            return false;
-        }
-
-        // Guests must present the dispute number plus the email the dispute was filed under.
-        return $request->filled('email')
-            && $item->email
-            && strtolower((string) $request->input('email')) === strtolower((string) $item->email);
+    private function present(Request $request, EcommerceDispute $item): EcommerceDispute
+    {
+        return $this->isStaff($request) ? $item : $item->forCustomer(!$request->user());
     }
 
     private function generateDisputeNumber(): string

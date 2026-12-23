@@ -108,6 +108,21 @@ class GiftCardPanelService
         ];
     }
 
+    /** Emails the receipt of a purchase to its buyer. */
+    public static function sendReceipt(User $user, string $ref): array
+    {
+        [$order, $card] = self::resolve($user, $ref);
+        $row = self::buildRow($user, $order, $card);
+        if (! $row['is_buyer'] && ! ($card && (int) $card->user_id === (int) $user->id)) {
+            throw new \RuntimeException('Only the buyer can get the receipt of this gift card.');
+        }
+        if (! \App\Support\GiftCardMailer::sendReceipt((string) $user->email, $row, $user->name)) {
+            throw new \RuntimeException('The receipt could not be sent. Please try again later.');
+        }
+
+        return ['email' => $user->email];
+    }
+
     public static function details(User $user, string $ref): array
     {
         [$order, $card] = self::resolve($user, $ref);
@@ -653,12 +668,13 @@ class GiftCardPanelService
         $rawCode = $card?->code;
         $code = null;
         if ($rawCode) {
-            $code = ($isOwner || $isBuyer) ? $rawCode : self::maskCode($rawCode);
+            // The code is money: once gifted, only its holder sees it, not the buyer.
+            $code = $isOwner ? $rawCode : self::maskCode($rawCode);
         }
 
         $expiresAt = $card?->expires_at
             ? $card->expires_at->copy()->endOfDay()
-            : ($order && $status === 'pending' ? ($order->paid_at ?? $order->created_at)?->copy()->addYear() : null);
+            : ($order && $status === 'pending' ? GiftCardPurchaseRules::expiryDate($order->paid_at ?? $order->created_at) : null);
         $purchasedAt = $order?->paid_at ?? $order?->created_at ?? $card?->purchased_at ?? $card?->created_at;
 
         $issued = $card !== null;
@@ -676,6 +692,7 @@ class GiftCardPanelService
             'card_id' => $card?->id,
             'order_number' => $order?->order_number ?? ($card ? 'GC-' . str_pad((string) $card->id, 6, '0', STR_PAD_LEFT) : null),
             'type' => $type,
+            'message' => $order?->personal_message ?? $card?->message,
             'amount' => round($amount, 2),
             'balance' => round($balance, 2),
             'redeemed_amount' => $issued ? round(self::redeemedAmount($card), 2) : 0.0,
@@ -685,10 +702,11 @@ class GiftCardPanelService
             'purchased_at' => optional($purchasedAt)->toIso8601String(),
             'expires_at' => optional($expiresAt)->toDateString(),
             'code' => $code,
-            'code_raw' => ($isOwner || $isBuyer) ? $rawCode : null,
+            'code_raw' => $isOwner ? $rawCode : null,
             'buyer' => $buyer,
             'recipient' => $recipient,
-            'flagged_reason' => $card?->flagged_reason ?? $order?->flagged_reason,
+            // Fraud signals are for admins only.
+            'flagged_reason' => $admin ? ($card?->flagged_reason ?? $order?->flagged_reason) : null,
             'flagged_at' => optional($order?->created_at ?? $card?->created_at)->toIso8601String(),
             'audience' => $isBusiness ? 'business' : 'customer',
             'is_buyer' => (bool) $isBuyer,
@@ -700,12 +718,12 @@ class GiftCardPanelService
                 // (/admin/gift-card-orders/{id}/decline, /admin/gift-cards/{id}/void-reverse),
                 // so a panel user can never decline, void or reverse, even their own purchase.
                 // In the admin panel (admin mode) these are the admin's actions.
-                'approve' => $admin && $order !== null && $status === 'pending' && $order->payment_status === 'paid',
-                'decline' => $admin && $order !== null && $status === 'pending',
-                'void' => $admin && $issued && $liveCard,
+                'approve' => $admin && $order !== null && ! $issued && $status === 'pending' && $order->payment_status === 'paid',
+                'decline' => $admin && $order !== null && ! $issued && $status === 'pending',
+                'void' => $admin && $issued && ($liveCard || $status === 'pending'),
                 'reverse' => $admin && $unusedPurchase,
-                'deactivate' => $issued && $liveCard && ($isBuyer || $isOwner),
-                'reactivate' => $issued && $status === 'deactivated' && ($isBuyer || $isOwner)
+                'deactivate' => $admin && $issued && $liveCard,
+                'reactivate' => $admin && $issued && $status === 'deactivated'
                     && ! ($card->expires_at && $card->expires_at->copy()->endOfDay()->isPast()) && (float) $card->current_balance > 0,
             ],
             'sort_at' => optional($purchasedAt)->getTimestamp() ?? 0,
@@ -747,7 +765,10 @@ class GiftCardPanelService
         if (in_array($s, ['pending', 'scheduled'], true)) {
             return 'pending';
         }
-        if ($s === 'expired' || ($card->expires_at && $card->expires_at->copy()->endOfDay()->isPast())) {
+        if ($s === 'expired') {
+            return 'expired'; // the expiry job also empties the balance: that is not a redemption
+        }
+        if (($card->expires_at && $card->expires_at->copy()->endOfDay()->isPast())) {
             return (float) $card->current_balance <= 0 ? 'redeemed' : 'expired';
         }
         if ((float) $card->current_balance <= 0 || in_array($s, ['redeemed', 'fully used'], true)) {
@@ -760,12 +781,20 @@ class GiftCardPanelService
         return 'active';
     }
 
-    private static function redeemedAmount(EcommerceGiftCard $card): float
+    public static function redeemedAmount(EcommerceGiftCard $card): float
     {
-        // Void and Reversal both zero the balance without it being spent, so neither counts as redeemed.
-        $voided = (float) $card->transactions()->whereIn('transaction_type', ['Void', 'Reversal'])->sum(DB::raw('ABS(amount)'));
+        // What the ledger says was spent, less what a refund put back. Voids, reversals and expiry also empty
+        // a card, but nobody spent that money. Old cards without a ledger use the balance difference.
+        $ledger = $card->transactions()->get(['transaction_type', 'amount']);
+        if ($ledger->isEmpty()) {
+            return in_array(strtolower((string) $card->status), ['voided', 'cancelled', 'expired'], true)
+                ? 0.0
+                : max((float) $card->initial_balance - (float) $card->current_balance, 0);
+        }
+        $spent = $ledger->whereIn('transaction_type', ['Redemption', 'Debit'])->sum(fn ($t) => abs((float) $t->amount));
+        $returned = $ledger->where('transaction_type', 'Refund')->sum(fn ($t) => abs((float) $t->amount));
 
-        return max((float) $card->initial_balance - (float) $card->current_balance - $voided, 0);
+        return max(round($spent - $returned, 2), 0);
     }
 
     // ------------------------------------------------------------------

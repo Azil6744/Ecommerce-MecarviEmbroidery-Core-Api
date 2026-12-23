@@ -37,6 +37,9 @@ class InternalNotificationController extends Controller
             return response()->json(['success' => true, 'recorded' => false]);
         }
 
+        if ($validated['success']) {
+            \App\Services\AccountEmails::signedIn($user, $validated['ip'] ?? null, $validated['user_agent'] ?? null);
+        }
         \App\Services\LoginHistoryRecorder::record(
             $user,
             $validated['ip'] ?? null,
@@ -47,6 +50,46 @@ class InternalNotificationController extends Controller
         );
 
         return response()->json(['success' => true, 'recorded' => true]);
+    }
+
+    /**
+     * Account and security emails of Central / Business Auth (codes, password reset, lockout, profile
+     * changes), so they use the templates edited in the admin. "sent" is false when the email did not
+     * go out; the caller then sends its own copy.
+     */
+    public function accountEmail(Request $request)
+    {
+        $secret = (string) config('services.internal_notifications.secret');
+        if ($secret === '' || ! hash_equals($secret, (string) $request->header('X-Internal-Notification-Secret'))) {
+            return response()->json(['success' => false, 'message' => 'Unauthorized.'], 401);
+        }
+        $validated = $request->validate([
+            'event' => ['required', \Illuminate\Validation\Rule::in(array_merge(\App\Services\AccountEmails::FROM_SIGN_IN, ['account_phone_otp']))],
+            'email' => ['required_unless:event,account_phone_otp', 'nullable', 'email', 'max:255'],
+            'name' => ['nullable', 'string', 'max:255'],
+            'audience' => ['nullable', 'in:customer,business'],
+            'ip' => ['nullable', 'string', 'max:64'],
+            'user_agent' => ['nullable', 'string', 'max:2000'],
+            'data' => ['nullable', 'array', 'max:20'],
+            'data.*' => ['nullable', 'string', 'max:2000'],
+        ]);
+        $data = array_filter(['customer_name' => $validated['name'] ?? null] + ($validated['data'] ?? []), fn ($v) => filled($v))
+            + \App\Services\AccountEmails::context($validated['ip'] ?? null, $validated['user_agent'] ?? null);
+        $audience = $validated['audience'] ?? 'customer';
+
+        // The phone code goes out by text message, from the caller: only its wording comes from here.
+        if ($validated['event'] === 'account_phone_otp') {
+            return response()->json(['success' => true, 'sent' => false, 'text' => $this->emails->smsText('account_phone_otp', $data, $audience)]);
+        }
+
+        $code = $data['verification_code'] ?? $data['reset_url'] ?? null;
+        $logs = $this->emails->sendEvent($validated['event'], $data, $validated['email'], ['email'], true, array_filter([
+            'audience' => $audience,
+            // The same change can reach us from two services; a code or link is always a new email.
+            'dedupe' => $code ? hash('sha256', $code) : 'account',
+        ]));
+
+        return response()->json(['success' => true, 'sent' => collect($logs)->contains(fn ($log) => $log?->recipient_type === 'customer' && $log->status === 'sent')]);
     }
 
     public function riskSync(Request $request)
@@ -97,13 +140,16 @@ class InternalNotificationController extends Controller
             'name' => ['required', 'string', 'max:255'],
             'email' => ['required', 'email', 'max:255'],
             'site_name' => ['nullable', 'string', 'max:255'],
+            'audience' => ['nullable', 'in:customer,business'],
         ]);
+        $audience = $validated['audience'] ?? null;
 
         $logs = $this->emails->sendEvent('user_registered', [
+            'account_type' => $audience ? ($audience === 'business' ? 'Business' : 'Personal') : null,
             'customer_name' => $validated['name'],
             'customer_email' => $validated['email'],
             'site_name' => $validated['site_name'] ?? config('app.name', 'Mecarvi Embroidery'),
-        ], $validated['email']);
+        ], $validated['email'], null, true, array_filter(['audience' => $audience]));
 
         return response()->json([
             'success' => true,

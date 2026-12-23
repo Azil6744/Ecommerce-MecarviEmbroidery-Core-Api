@@ -18,6 +18,7 @@ class ReturnCustomerView
             'return_status' => $r->return_status,
             'return_status_detail' => $r->return_status_detail,
             'reason' => $r->reason,
+            'decline_reason' => $r->decline_reason,
             'resolution' => $r->resolution,
             'refund_amount' => (float) $r->refund_amount,
             'approved_amount' => (float) $r->approved_amount,

@@ -65,9 +65,8 @@ class VariableSettingController extends Controller
     public function staffOptions(Request $request)
     {
         $staff = \App\Models\User::where(function ($q) {
-            $q->where('role', '!=', 'customer')
-              ->orWhereNotNull('department')
-              ->orWhereNotNull('job_title')
+            // Business customers can have a job title too, so only the role or a staff ID counts.
+            $q->whereNotIn('role', ['customer', 'business', 'business_owner', 'business_user', 'company', 'seller', 'user'])
               ->orWhereNotNull('staff_id');
         })
         ->select('id', 'name', 'email', 'role', 'department', 'job_title', 'staff_id', 'avatar')

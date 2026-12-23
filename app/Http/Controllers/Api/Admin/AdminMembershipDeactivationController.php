@@ -234,7 +234,7 @@ class AdminMembershipDeactivationController extends Controller
             'date' => $effective->toDateString(),
         ]);
         if ($refundAmount > 0) {
-            \App\Services\MembershipNotifier::notify($customerEmail, 'refund', ['plan_name' => $planName, 'amount' => $refundAmount]);
+            \App\Services\MembershipNotifier::notify($customerEmail, 'refund', ['plan_name' => $planName, 'amount' => $refundAmount, 'refund_method' => 'wallet', 'refund_reference' => $refundReference]);
         }
 
         return response()->json([

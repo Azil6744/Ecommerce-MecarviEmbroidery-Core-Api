@@ -55,7 +55,7 @@ class CheckoutController extends Controller
         }
         try {
             if ($placed = EcommerceOrder::with('items.product')->find(Cache::get($key))) {
-                return response()->json(['success' => true, 'message' => 'Order placed successfully.', 'order' => $placed, 'data' => $placed], 201);
+                return response()->json(['success' => true, 'message' => 'Order placed successfully.', 'order' => $placed, 'data' => $placed, 'access_key' => \App\Support\OrderAccess::key($placed)], 201);
             }
             $response = $this->placeOrder($request);
             if ($response->getStatusCode() === 201) {
@@ -161,6 +161,10 @@ class CheckoutController extends Controller
                 if ($emailFromRequest !== '') {
                     $user = \App\Models\User::whereRaw('LOWER(email) = ?', [$emailFromRequest])->first();
                 }
+            }
+
+            if (! $user && blank($validated['customer_email'] ?? null)) {
+                return response()->json(['success' => false, 'message' => 'Please sign in or enter your email address to place your order.'], 422);
             }
 
             $cartItems = $cart?->items ?? collect();
@@ -372,7 +376,7 @@ class CheckoutController extends Controller
 
             // "Priority Order Processing" in the member's plan: recorded on the order so staff can
             // see it in the order's membership benefits and handle it first.
-            $memberPerks = MembershipBenefitService::perksFor($user);
+            $memberPerks = MembershipBenefitService::perksFor($request->user());
             if ($memberPerks['priority_processing']) {
                 $membershipBenefits['membership_benefit_usage'][] = [
                     'label' => 'Priority Order Processing',
@@ -385,7 +389,8 @@ class CheckoutController extends Controller
             // Resolve Shipping and Billing Addresses for location-based taxes and checkout
             $shippingAddress = null;
             if (!empty($validated['shipping_address_id']) && is_numeric($validated['shipping_address_id'])) {
-                $shippingAddress = $this->addressForUser($user?->id, $validated['shipping_address_id']);
+                // Saved addresses, points and membership perks need a real sign-in: a typed email proves nothing.
+                $shippingAddress = $this->addressForUser($request->user()?->id, $validated['shipping_address_id']);
             }
             if (!$shippingAddress && !empty($validated['guest_shipping_address'])) {
                 $shippingAddress = $validated['guest_shipping_address'];
@@ -394,13 +399,13 @@ class CheckoutController extends Controller
                 $shippingAddress = $validated['shipping_address'];
             }
 
-            if ($user && $shippingAddress) {
+            if ($request->user() && $shippingAddress) {
                 $this->saveAddressForUserIfMissing($user, $shippingAddress);
             }
 
             $billingAddress = null;
             if (!empty($validated['billing_address_id'])) {
-                $billingAddress = $this->addressForUser($user?->id, $validated['billing_address_id']);
+                $billingAddress = $this->addressForUser($request->user()?->id, $validated['billing_address_id']);
             } else if (!empty($validated['guest_billing_address'])) {
                 $billingAddress = $validated['guest_billing_address'];
             } else if (!empty($validated['guest_shipping_address'])) {
@@ -571,7 +576,7 @@ class CheckoutController extends Controller
 
             // If user is redeeming points, validate through the shared loyalty engine rules
             if ($pointsRedeemed > 0) {
-                if (! $user) {
+                if (! $request->user()) {
                     DB::rollBack();
                     return response()->json(['success' => false, 'message' => 'Please sign in to use loyalty points.'], 401);
                 }
@@ -718,8 +723,8 @@ class CheckoutController extends Controller
 
             $orderData = [
                 'user_id' => $user?->id,
-                'customer_name' => $user?->name ?? $validated['customer_name'] ?? 'Guest Customer',
-                'customer_email' => $user?->email ?? $validated['customer_email'] ?? 'guest@example.com',
+                'customer_name' => $request->user()?->name ?? $validated['customer_name'] ?? 'Guest Customer',
+                'customer_email' => $user?->email ?? $validated['customer_email'],
                 'status' => 'pending',
                 // Only real money makes an order paid (below); what the browser says never counts.
                 'payment_status' => $totalAmount <= 0 ? 'paid' : 'unpaid',
@@ -845,7 +850,7 @@ class CheckoutController extends Controller
             }
 
             if (!empty($donationsList)) {
-                $donorName = $user ? $user->name : ($order->customer_name ?? 'Guest Customer');
+                $donorName = $request->user() ? $request->user()->name : ($order->customer_name ?? 'Guest Customer');
                 $donorEmail = $user ? $user->email : ($order->customer_email ?? 'guest@example.com');
 
                 $pmBrand = 'Visa';
@@ -912,7 +917,8 @@ class CheckoutController extends Controller
                         'payment_method_brand' => $pmBrand,
                         'payment_method_details' => $pmDetails,
                         'payment_method_email' => $user ? $user->email : null,
-                        'status' => 'Completed',
+                        // Counts for the charity once the order is paid (EcommerceOrder does that).
+                        'status' => $order->payment_status === 'paid' ? 'Completed' : 'Pending',
                     ]);
                 }
             }
@@ -1078,7 +1084,7 @@ class CheckoutController extends Controller
             if (strtolower($validated['payment_method'] ?? '') === 'wallet') {
                 // Only the signed-in customer's own wallet, never one matched by a typed email.
                 if (! $request->user()) {
-                    throw new \Exception('Authentication required to pay with wallet. Please log in to your account or choose another payment method.');
+                    throw new CheckoutPaymentException('Please sign in to pay with your wallet, or choose another payment method.', 401);
                 }
 
                 // If there's an outstanding balance and it wasn't fully paid by gift cards
@@ -1114,7 +1120,7 @@ class CheckoutController extends Controller
                     );
 
                     if (!$debitSuccess) {
-                        throw new \Exception('Failed to deduct payment from your wallet. Please try again.');
+                        throw new \RuntimeException('Failed to deduct payment from your wallet. Please try again.');
                     }
 
                     $this->walletDebit = [$user->id, $walletAmount, $order->order_number];
@@ -1185,15 +1191,6 @@ class CheckoutController extends Controller
                 $emailService->sendOrderEvent('order_placed', $order->fresh('items.product'));
                 $emailService->sendOrderEvent('new_order', $order->fresh('items.product'));
 
-                if ($pointsRedeemed > 0 && $order->customer_email) {
-                    $emailService->sendEvent('loyalty_point_redemption', [
-                        'customer_name' => $order->customer_name ?: 'Customer',
-                        'customer_email' => $order->customer_email,
-                        'points_redeemed' => $pointsRedeemed,
-                        'reward_description' => "Redeemed {$pointsRedeemed} points on Order #{$order->order_number}",
-                        'site_name' => config('app.name', 'Mecarvi Embroidery'),
-                    ], $order->customer_email);
-                }
             } catch (\Throwable $e) {
                 \Log::warning('Email notification failed: ' . $e->getMessage());
             }
@@ -1203,6 +1200,8 @@ class CheckoutController extends Controller
                 'message' => 'Order placed successfully.',
                 'order' => $order->load('items.product'),
                 'data' => $order->load('items.product'),
+                // Lets a guest open this one order again (see OrderAccess).
+                'access_key' => \App\Support\OrderAccess::key($order),
                 'redirect_url' => $paypalRedirect,
             ], 201);
 
@@ -1230,7 +1229,7 @@ class CheckoutController extends Controller
             ]);
             return response()->json([
                 'success' => false,
-                'message' => 'Failed to process checkout: ' . $e->getMessage()
+                'message' => config('app.debug') ? 'Failed to process checkout: ' . $e->getMessage() : 'Your order could not be placed. Nothing was charged. Please try again or contact us.',
             ], 500);
         }
     }
@@ -1302,7 +1301,7 @@ class CheckoutController extends Controller
         }
 
         $groups = array_values(array_filter((array) ($validated['shipping_groups'] ?? []), 'is_array'));
-        $address = is_numeric($validated['shipping_address_id'] ?? null) ? $this->addressForUser($user?->id, $validated['shipping_address_id']) : null;
+        $address = is_numeric($validated['shipping_address_id'] ?? null) ? $this->addressForUser($request->user()?->id, $validated['shipping_address_id']) : null;
         $address ??= $validated['guest_shipping_address'] ?? null;
         $expected = 0.0;
         $standard = true;

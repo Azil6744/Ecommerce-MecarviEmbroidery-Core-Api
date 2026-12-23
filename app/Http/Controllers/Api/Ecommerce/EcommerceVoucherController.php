@@ -476,40 +476,7 @@ class EcommerceVoucherController extends Controller
 
     private function syncExpired(): void
     {
-        $settings = EcommerceVoucherSetting::current();
-        $today = Carbon::now($settings['timezone'] ?? 'UTC')->toDateString();
-
-        // Process scheduled voids whose date has arrived
-        $scheduled = EcommerceVoucher::query()
-            ->where('status', EcommerceVoucher::STATUS_ACTIVE)
-            ->whereNotNull('scheduled_void_at')
-            ->whereDate('scheduled_void_at', '<=', $today)
-            ->get();
-
-        foreach ($scheduled as $v) {
-            $cancelRemaining = ! empty($settings['cancel_remaining_on_void']);
-            $v->update([
-                'status' => EcommerceVoucher::STATUS_VOIDED,
-                'balance' => $cancelRemaining ? 0 : $v->balance,
-            ]);
-            EcommerceVoucherLog::create([
-                'voucher_id' => $v->id,
-                'log_type' => 'activity',
-                'action' => 'Voucher Voided',
-                'details' => 'Scheduled void executed' . ($v->void_reason ? ': ' . $v->void_reason : ''),
-                'performed_by' => 'System',
-            ]);
-        }
-
-        if (empty($settings['auto_expire'])) {
-            return;
-        }
-
-        EcommerceVoucher::query()
-            ->where('status', EcommerceVoucher::STATUS_ACTIVE)
-            ->whereNotNull('expires_at')
-            ->whereDate('expires_at', '<', $today)
-            ->update(['status' => EcommerceVoucher::STATUS_EXPIRED]);
+        \App\Services\VoucherService::syncExpired();
     }
 
     private function stats($query): array

@@ -22,15 +22,15 @@ class DisputeCaseService
     public const FILE_MAX_KB = 10240;
     public const MAX_FILES = 5;
 
-    /** Customer email sent when a case moves to a status (no email for internal ones such as Escalated). */
+    /** Customer email sent when a case moves to a status (none for routine internal ones). */
     private const STATUS_EMAIL = [
-        'Under Review' => 'dispute_under_review',
-        'Awaiting Customer Response' => 'dispute_awaiting_response',
-        'Resolution In Progress' => 'dispute_under_review',
+        'Open' => 'dispute_reopened',
+        'Awaiting Customer Response' => 'dispute_info_required',
+        'Escalated' => 'dispute_escalated',
         'Resolved' => 'dispute_resolved',
-        'Denied' => 'dispute_closed',
+        'Denied' => 'dispute_denied',
         'Completed' => 'dispute_closed',
-        'Cancelled' => 'dispute_closed',
+        'Cancelled' => 'dispute_cancelled',
     ];
 
     private const STATUS_TEXT = [
@@ -111,35 +111,137 @@ class DisputeCaseService
             }
         }
 
-        if ($key = self::STATUS_EMAIL[$status] ?? null) {
-            $this->notify($dispute, $key, $customerNote ?: (self::STATUS_TEXT[$status] ?? 'Case status updated.'));
+        $closed = array_merge(['Resolved'], EcommerceDispute::FINAL_STATUSES);
+        $key = self::STATUS_EMAIL[$status] ?? null;
+        // Leaving a closed status for a working one is a reopened case; "Open" from another open status is routine.
+        if (in_array($previous, $closed, true) && ! in_array($status, $closed, true) && $status !== 'Escalated') {
+            $key = 'dispute_reopened';
+        } elseif ($status === 'Open') {
+            $key = null;
+        }
+        if ($key) {
+            // Closing right after the decision was sent does not need a second email.
+            $this->notify($dispute, $key, $customerNote, [], $key === 'dispute_closed' ? ['unless_sent' => ['dispute_resolved', 'dispute_denied']] : []);
         }
 
         return true;
     }
 
     /** Sends a dispute email; a "Notification Sent" entry is logged when it actually went out. */
-    public function notify(EcommerceDispute $dispute, string $eventKey, ?string $note = null): void
+    public function notify(EcommerceDispute $dispute, string $eventKey, ?string $note = null, array $extra = [], array $options = []): void
     {
+        $this->notifyPanel($dispute, $eventKey, $options['once'] ?? null);
+
         try {
             $results = app(EmailNotificationService::class)->sendDisputeEvent($eventKey, $dispute, [
-                'notes' => $note ?: 'Case status updated.',
-                'resolution_notes' => $note ?: 'The dispute has been reviewed.',
-            ]);
+                'notes' => (string) $note,
+                'resolution_notes' => (string) $note,
+            ] + $extra, $options + ['activity' => false]);
             $sent = collect(is_array($results) ? $results : [$results])
                 ->contains(fn ($r) => is_object($r) && ($r->status ?? null) === 'sent');
             if ($sent) {
                 $what = match ($eventKey) {
                     'dispute_resolved' => 'Resolution confirmation sent to customer.',
                     'dispute_closed' => 'Dispute closure notice sent to customer.',
-                    'dispute_awaiting_response' => 'Request for more information sent to customer.',
-                    'dispute_opened' => 'Dispute confirmation sent to customer.',
+                    'dispute_info_required' => 'Request for more information sent to customer.',
+                    'dispute_response' => 'Reply sent to customer.',
+                    'dispute_response_reminder' => 'Response reminder sent to customer.',
+                    'dispute_opened', 'dispute_submitted' => 'Dispute confirmation sent to customer.',
                     default => 'Status update sent to customer.',
                 };
                 $this->log($dispute, 'notification', 'Notification Sent', $what);
             }
         } catch (\Throwable $e) {
             Log::error("Dispute notification [{$eventKey}] failed: " . $e->getMessage());
+        }
+    }
+
+    /* ─── customer view ────────────────────────────────────── */
+
+    /** One message as the customer sees it: plain text and file links, no internal fields. */
+    public function customerMessage(EcommerceDisputeMessage $m): array
+    {
+        $files = is_array($m->attachments) ? $m->attachments : ConversationMessageContent::legacyAttachments($m->body);
+
+        return [
+            'id' => $m->id,
+            'sender_type' => $m->sender_type,
+            'sender_name' => $m->sender_name,
+            'body' => ConversationMessageContent::plain($m->body),
+            'attachments' => array_values(array_map(fn ($f) => [
+                'name' => $f['name'] ?? 'File',
+                'size' => $f['size'] ?? null,
+                'type' => $f['type'] ?? null,
+                // Relative, so the customer's own site serves it.
+                'url' => ! empty($f['path']) ? '/storage/' . $f['path'] : ($f['url'] ?? null),
+            ], $files)),
+            'created_at' => optional($m->created_at)->toIso8601String(),
+        ];
+    }
+
+    /**
+     * The customer's conversation. Once a case is decided, the decision our team wrote for the customer
+     * is part of it (built from the saved resolution, so later edits show and nothing is stored twice).
+     */
+    public function customerThread(EcommerceDispute $dispute, iterable $messages): array
+    {
+        $rows = collect($messages)->map(fn ($m) => $this->customerMessage($m));
+
+        if ($dispute->resolution_type && in_array($dispute->status, ['Resolved', 'Denied', 'Completed'], true)) {
+            $facts = $dispute->resolution_type;
+            if ((float) $dispute->resolution_amount > 0) {
+                $facts .= ' - $' . number_format((float) $dispute->resolution_amount, 2);
+                $facts .= $dispute->refund_method ? " ({$dispute->refund_method})" : '';
+            }
+            $rows->push([
+                'id' => 'resolution',
+                'sender_type' => EcommerceDisputeMessage::SENDER_ADMIN,
+                'sender_name' => 'Mecarvi Support',
+                'body' => trim("Resolution: {$facts}\n" . $dispute->resolution_message),
+                'attachments' => [],
+                'created_at' => optional($dispute->resolution_updated_at ?: $dispute->updated_at)->toIso8601String(),
+            ]);
+        }
+
+        return $rows->sortBy(fn ($r) => strtotime((string) $r['created_at']))->values()->all();
+    }
+
+    /** What the customer reads in their panel's notification list. */
+    private const PANEL_TEXT = [
+        'dispute_response' => ['New reply to your dispute', 'Our team replied to dispute %s.'],
+        'dispute_response_reminder' => ['Your dispute is waiting for you', 'We are still waiting for your answer on dispute %s.'],
+        'dispute_info_required' => ['More information needed', 'We need more information from you for dispute %s.'],
+        'dispute_escalated' => ['Dispute escalated', 'Dispute %s was passed to a senior member of our team.'],
+        'dispute_resolved' => ['Dispute resolved', 'A decision was made on dispute %s.'],
+        'dispute_denied' => ['Dispute denied', 'We reviewed dispute %s and could not approve it.'],
+        'dispute_closed' => ['Dispute closed', 'Dispute %s is now closed.'],
+        'dispute_cancelled' => ['Dispute cancelled', 'Dispute %s was cancelled.'],
+        'dispute_reopened' => ['Dispute reopened', 'Dispute %s is open again.'],
+    ];
+
+    private function notifyPanel(EcommerceDispute $dispute, string $eventKey, ?string $once = null): void
+    {
+        $userId = $dispute->user_id ?: $dispute->order?->user_id;
+        if (! $userId || ! isset(self::PANEL_TEXT[$eventKey])) {
+            return;
+        }
+        try {
+            $row = [
+                'user_id' => $userId,
+                'category' => 'disputes',
+                'type' => $eventKey,
+                'title' => self::PANEL_TEXT[$eventKey][0],
+                'body' => sprintf(self::PANEL_TEXT[$eventKey][1], $dispute->dispute_number),
+                'link' => '/order-disputes?dispute_number=' . urlencode($dispute->dispute_number),
+                'data' => ['dispute_id' => $dispute->id, 'dispute_number' => $dispute->dispute_number, 'status' => $dispute->status],
+            ];
+            if ($once) {
+                \App\Models\UserNotification::firstOrCreate(['dedupe_key' => "dispute-{$dispute->id}-{$eventKey}-{$once}"], $row);
+            } else {
+                \App\Models\UserNotification::create($row);
+            }
+        } catch (\Throwable $e) {
+            Log::warning('Dispute panel notification failed: ' . $e->getMessage());
         }
     }
 
@@ -258,7 +360,7 @@ class DisputeCaseService
         $reason = $d->reason
             ?: $this->answer($answers, ['reason', 'issue_type', 'issue', 'problem'])
             ?: (($d->type && $d->type !== $typeName) ? $d->type : null)
-            ?: $d->expected_resolution;
+            ?: ($d->expected_resolution === 'Not specified' ? null : $d->expected_resolution);
 
         $transactionId = $d->transaction_id;
         if (! $transactionId && $order) {

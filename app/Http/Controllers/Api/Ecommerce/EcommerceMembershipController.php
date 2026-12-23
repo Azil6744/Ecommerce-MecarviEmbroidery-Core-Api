@@ -449,15 +449,15 @@ class EcommerceMembershipController extends Controller
                         'customer_email' => $user->email,
                         'membership_plan' => $payload['plan_name'] ?? 'Essentials Plan',
                         'next_billing_date' => \Carbon\Carbon::parse($payload['next_billing_date'] ?? now()->addDays(30))->format('M j, Y'),
-                        'new_tier' => $payload['plan_name'] ?? 'Essentials Member',
+                        'amount' => '$' . number_format((float) ($payload['amount_paid'] ?? $payload['price'] ?? 0), 2),
+                        'billing_cycle' => $payload['billing_cycle'] ?? null,
                         'site_name' => config('app.name', 'Mecarvi Embroidery'),
                     ];
 
                     if ($isRenew) {
                         $service->sendEvent('customer_membership_subscription_renew', $emailPayload, $user->email);
                     } else {
-                        $service->sendEvent('customer_membership_subscription', $emailPayload, $user->email);
-                        $service->sendEvent('customer_tier_upgradation', $emailPayload, $user->email);
+                        \App\Services\EmailNotificationService::queue('customer_membership_subscription', $emailPayload, $user->email); // after the membership is saved, so its ID is known
                     }
                 } catch (\Throwable $e) {
                     Log::warning('Membership email notification failed: ' . $e->getMessage());

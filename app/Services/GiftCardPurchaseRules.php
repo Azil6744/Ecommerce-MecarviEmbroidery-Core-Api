@@ -19,6 +19,18 @@ class GiftCardPurchaseRules
         return (new EcommerceGiftCardController())->currentSettings();
     }
 
+    /** When a card bought at this moment expires (Gift Cards Settings), or null when it does not (yet). */
+    public static function expiryDate(?\DateTimeInterface $purchasedAt = null): ?\Illuminate\Support\Carbon
+    {
+        $s = self::settings();
+        if (! $s['expiry_enabled'] || $s['expiry_type'] === 'Date of First Use') {
+            return null; // "first use" starts counting in GiftCardRedemptionService
+        }
+        $from = $s['expiry_type'] === 'Date of Purchase' && $purchasedAt ? \Illuminate\Support\Carbon::instance($purchasedAt) : now();
+
+        return $from->copy()->addMonths((int) $s['expiry_months']);
+    }
+
     /** The subset the storefront / panels need to build the purchase form. */
     public static function publicSettings(): array
     {

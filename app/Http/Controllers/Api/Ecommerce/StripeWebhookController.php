@@ -29,6 +29,7 @@ class StripeWebhookController extends Controller
         'charge.refunded',
         'charge.dispute.created',
         'charge.dispute.closed',
+        'checkout.session.completed',
     ];
 
     /** A claim older than this is considered abandoned and may be retried. */
@@ -101,6 +102,7 @@ class StripeWebhookController extends Controller
                 'invoice.payment_succeeded', 'invoice.paid' => $this->handlePaymentSucceeded($object, $eventId),
                 'invoice.payment_failed' => $this->handlePaymentFailed($object, $eventId),
                 'customer.subscription.deleted' => $this->handleSubscriptionDeleted($object, $eventId),
+                'checkout.session.completed' => $this->handleOrderPaid($object),
                 'charge.refunded' => $this->handleChargeRefunded($object),
                 'charge.dispute.created', 'charge.dispute.closed' => $this->handleDispute($object, $type),
             };
@@ -116,6 +118,29 @@ class StripeWebhookController extends Controller
     }
 
     // ─── Handlers (return a short note, or throw to have Stripe retry) ─────────
+
+    /** An order paid on Stripe's page, also when the customer closed it before coming back to us. */
+    private function handleOrderPaid(array $session): ?string
+    {
+        if (($session['metadata']['purpose'] ?? null) !== 'order_payment') {
+            return 'Not an order payment.';
+        }
+        $order = \App\Models\EcommerceOrder::find((int) ($session['metadata']['order_id'] ?? 0));
+        if (! $order) {
+            return 'Order not found.';
+        }
+        try {
+            app(PaymentController::class)->settleHosted($order, (string) ($session['id'] ?? ''));
+        } catch (\App\Exceptions\CheckoutPaymentException $e) {
+            if ($e->httpStatus >= 500) {
+                throw $e; // Stripe did not answer: try again later
+            }
+
+            return $e->getMessage();
+        }
+
+        return null;
+    }
 
     private function handlePaymentSucceeded(array $invoice, string $eventId): ?string
     {
@@ -174,6 +199,7 @@ class StripeWebhookController extends Controller
         \App\Services\MembershipNotifier::notify($membership['user']['email'] ?? null, 'payment_failed', [
             'plan_name' => $membership['plan_name'] ?? null,
             'amount' => isset($invoice['amount_due']) ? round($invoice['amount_due'] / 100, 2) : null,
+            'failure_reason' => $invoice['last_finalization_error']['message'] ?? null,
         ], 'stripe-' . $eventId);
 
         return null;
@@ -218,7 +244,7 @@ class StripeWebhookController extends Controller
             'refund_amount' => $refunded,
         ]);
 
-        \App\Services\MembershipNotifier::notify($membership['user']['email'] ?? null, 'refund', ['plan_name' => $membership['plan_name'] ?? null, 'amount' => $refunded], 'refund-' . ($charge['id'] ?? '') . '-' . (int) ($charge['amount_refunded'] ?? 0));
+        \App\Services\MembershipNotifier::notify($membership['user']['email'] ?? null, 'refund', ['plan_name' => $membership['plan_name'] ?? null, 'amount' => $refunded, 'refund_reference' => $charge['id'] ?? null, 'refund_method' => isset($charge['payment_method_details']['card']['last4']) ? \App\Support\CustomerEmailTriggers::cardName($charge['payment_method_details']['card']['brand'] ?? null, $charge['payment_method_details']['card']['last4']) : null], 'refund-' . ($charge['id'] ?? '') . '-' . (int) ($charge['amount_refunded'] ?? 0));
 
         return null;
     }

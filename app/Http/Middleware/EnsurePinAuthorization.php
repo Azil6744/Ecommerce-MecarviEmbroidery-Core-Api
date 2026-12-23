@@ -29,6 +29,11 @@ class EnsurePinAuthorization
             }
         }
 
+        // A guest has no account and no PIN; the order's own key is checked instead, and a wallet needs a sign-in.
+        if ($category === 'checkout_payment' && ! $request->user() && strtolower((string) $request->input('payment_method')) !== 'wallet') {
+            return $next($request);
+        }
+
         $token = $request->header('X-Pin-Authorization')
             ?: $request->input('pin_authorization_token');
 

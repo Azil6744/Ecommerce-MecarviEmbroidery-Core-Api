@@ -508,17 +508,9 @@ class AdminMecarviCashController extends Controller
         $this->saveInternalNote($user, $actor, $data['internal_note'] ?? null, "Store credit {$ref}");
 
         if (! empty($data['notify_customer'] ?? true) && $user->email) {
-            try {
-                app(\App\Services\EmailNotificationService::class)->sendEvent('store_credit_issued', [
-                    'customer_name' => $user->name,
-                    'customer_email' => $user->email,
-                    'amount' => '$' . number_format($amount, 2),
-                    'new_balance' => '$' . number_format((float) Cash::account($user)->store_credit_balance, 2),
-                    'site_name' => config('app.name', 'Mecarvi Embroidery'),
-                ], $user->email);
-            } catch (\Throwable $e) {
-                \Log::warning('Store credit email failed: ' . $e->getMessage());
-            }
+            \App\Services\VaultEmails::credit('store_credit_issued', $user, $amount, $data['reason'], $ref, (float) Cash::account($user)->store_credit_balance, [
+                'expiry_date' => $data['validity'] === 'date' ? \App\Support\CustomerEmailTriggers::day($data['expires_at']) : null,
+            ]);
         }
 
         return $this->done($user, 'Store credit issued.', $ref);
@@ -625,11 +617,15 @@ class AdminMecarviCashController extends Controller
         $user = $this->resolveUser($id);
         $account = Cash::account($user);
 
+        $wasDisabled = $account->status !== 'active';
         $account->update([
             'status' => 'active', 'disable_reason' => null, 'disable_description' => null,
             'disable_effective_at' => null, 'disable_funds_action' => null, 'disabled_at' => null, 'disabled_by' => null,
         ]);
         Cash::log($user, 'enabled', 'Wallet Enabled', 'Wallet re-enabled by admin.', null, $request->user());
+        if ($wasDisabled) {
+            \App\Services\VaultEmails::status($user, $account, true);
+        }
 
         return $this->done($user, 'Wallet enabled.', null);
     }

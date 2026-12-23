@@ -63,6 +63,7 @@ class ProductCustomizationController extends Controller
 
     public function updateDraft(Request $request, ProductCustomizationDraft $draft)
     {
+        $this->ensureOwnsDraft($request, $draft);
         $validated = $request->validate([
             'quantity' => ['nullable', 'integer', 'min:1'],
             'selected_options' => ['nullable', 'array'],
@@ -90,6 +91,7 @@ class ProductCustomizationController extends Controller
 
     public function uploadFile(Request $request, ProductCustomizationDraft $draft)
     {
+        $this->ensureOwnsDraft($request, $draft);
         $request->validate([
             'file' => ['required', 'file', 'mimes:jpg,jpeg,png,pdf,ai,eps,webp', 'max:10240'],
             'file_type' => ['nullable', 'string', 'max:50'],
@@ -114,6 +116,7 @@ class ProductCustomizationController extends Controller
 
     public function submitOrder(Request $request, ProductCustomizationDraft $draft)
     {
+        $this->ensureOwnsDraft($request, $draft);
         $validated = $request->validate([
             'customer_name' => ['required', 'string', 'max:255'],
             'customer_email' => ['required', 'email', 'max:255'],
@@ -229,6 +232,7 @@ class ProductCustomizationController extends Controller
 
     public function submitQuote(Request $request, ProductCustomizationDraft $draft)
     {
+        $this->ensureOwnsDraft($request, $draft);
         $validated = $request->validate([
             'customer_name' => ['required', 'string', 'max:255'],
             'customer_email' => ['required', 'email', 'max:255'],
@@ -259,13 +263,16 @@ class ProductCustomizationController extends Controller
 
         $draft->update(['status' => 'submitted']);
 
-        app(EmailNotificationService::class)->sendEvent('quote_submitted', [
+        $emailData = [
             'customer_name' => $quote->customer_name,
             'customer_email' => $quote->customer_email ?: $quote->contact_email,
             'quote_number' => $quote->quote_number,
             'quote_total' => '$' . number_format((float) $quote->total_estimated, 2),
             'site_name' => config('app.name', 'Mecarvi Embroidery'),
-        ], $quote->customer_email ?: $quote->contact_email);
+        ];
+        foreach (['quote_submitted', 'customer_qoute_request'] as $event) { // the customer, then our team
+            app(EmailNotificationService::class)->sendEvent($event, $emailData, $emailData['customer_email']);
+        }
 
         return response()->json([
             'success' => true,
@@ -585,10 +592,25 @@ class ProductCustomizationController extends Controller
         ];
     }
 
+    /** Draft numbers can be guessed, so only the customer or guest browser that made a draft may use it. */
+    private function ensureOwnsDraft(Request $request, ProductCustomizationDraft $draft): void
+    {
+        $owns = $draft->user_id !== null
+            ? (int) $draft->user_id === (int) $request->user()?->id
+            : hash_equals((string) $draft->session_id, (string) $this->guestSession($request)) && $draft->session_id;
+
+        abort_unless($owns, 404, 'Customization draft not found.');
+    }
+
+    private function guestSession(Request $request): ?string
+    {
+        return $request->header('X-Session-ID')
+            ?: $request->header('X-Guest-Session-ID')
+            ?: $request->header('X-Guest-Session');
+    }
+
     private function sessionId(Request $request): string
     {
-        return $request->header('X-Session-Id')
-            ?: $request->header('X-Guest-Session')
-            ?: (string) Str::uuid();
+        return $this->guestSession($request) ?: (string) Str::uuid();
     }
 }

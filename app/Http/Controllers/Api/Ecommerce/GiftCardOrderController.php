@@ -25,7 +25,7 @@ class GiftCardOrderController extends Controller
             'recipient_email' => 'required_if:delivery_method,digital|nullable|email|max:255',
             'personal_message' => 'nullable|string',
             'giftcard_amount' => 'required|numeric|min:0.01',
-            'delivery_date' => 'nullable|date',
+            'delivery_date' => 'nullable|date|after_or_equal:yesterday',
             'delivery_method' => 'nullable|string|in:digital,physical',
             'recipient_phone' => 'nullable|string|max:50',
             'address_line1' => 'required_if:delivery_method,physical|nullable|string|max:255',
@@ -101,9 +101,16 @@ class GiftCardOrderController extends Controller
     /**
      * Show a gift card order.
      */
-    public function show($id)
+    public function show(Request $request, $id)
     {
-        $order = EcommerceGiftCardOrder::findOrFail($id);
+        // Orders hold names, emails and addresses: only the buyer may open one.
+        $user = $request->user();
+        $order = EcommerceGiftCardOrder::whereKey($id)->first();
+        $isBuyer = $order && $user && ((int) $order->customer_id === (int) $user->id
+            || ($user->email && strtolower((string) $order->buyer_email) === strtolower($user->email)));
+        if (! $isBuyer) {
+            return response()->json(['success' => false, 'message' => 'Gift card order not found.'], 404);
+        }
 
         return response()->json([
             'success' => true,
@@ -179,6 +186,14 @@ class GiftCardOrderController extends Controller
         }
         if ($order->customer_id && $user && (int) $order->customer_id !== (int) $user->id) {
             return response()->json(['success' => false, 'message' => 'This gift card order belongs to another account.'], 403);
+        }
+        if ($order->payment_status !== 'pending' || in_array($order->order_status, ['Cancelled', 'Declined', 'Refunded'], true)) {
+            return response()->json(['success' => false, 'message' => 'This gift card order can no longer be paid.'], 422);
+        }
+        // Checked again here: several unpaid orders must not get around the daily limit.
+        $ruleError = \App\Services\GiftCardPurchaseRules::check((string) ($order->delivery_method ?: 'digital'), (float) $order->giftcard_amount, $user, $order->buyer_email);
+        if ($ruleError) {
+            return response()->json(['success' => false, 'message' => $ruleError], 422);
         }
 
         $paymentReference = null;
@@ -290,9 +305,23 @@ class GiftCardOrderController extends Controller
             'pending'
         );
 
+        // Gift Cards Settings > manual approval off: issue at once, unless the order was flagged for review.
+        $issued = false;
+        if (! \App\Services\GiftCardPurchaseRules::settings()['require_manual_approval'] && ! $order->flagged_reason) {
+            try {
+                \App\Services\GiftCardIssueService::issue($order->fresh(), null, $request->ip(), false);
+                $issued = true;
+            } catch (\Throwable $e) {
+                Log::error("Gift card order {$order->id} is paid but could not be issued automatically: " . $e->getMessage());
+            }
+        }
+
         return response()->json([
             'success' => true,
-            'message' => 'Payment processed successfully. Your gift card order has been submitted to admin for issuance.',
+            'issued' => $issued,
+            'message' => $issued
+                ? 'Payment processed successfully. Your gift card is ready.'
+                : 'Payment processed successfully. Your gift card order has been submitted to admin for issuance.',
             'data' => $order->fresh(),
         ]);
     }

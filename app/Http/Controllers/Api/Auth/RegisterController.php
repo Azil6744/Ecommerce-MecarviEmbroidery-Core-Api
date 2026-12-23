@@ -135,6 +135,7 @@ class RegisterController extends Controller
             try {
                 $emailService = app(\App\Services\EmailNotificationService::class);
                 $emailService->sendEvent('user_registered', [
+                    'account_type' => \App\Services\LoyaltyService::isBusinessUser($user) ? 'Business' : 'Personal',
                     'customer_name' => $user->name,
                     'customer_email' => $user->email,
                     'site_name' => config('app.name', 'Mecarvi Embroidery'),

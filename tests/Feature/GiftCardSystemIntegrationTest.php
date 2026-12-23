@@ -194,7 +194,7 @@ class GiftCardSystemIntegrationTest extends TestCase
             ]);
 
         $response->assertOk();
-        $this->assertSame($recipient->id, $response->json('data.user_id'));
+        $this->assertSame($recipient->id, (int) $giftCard->fresh()->user_id);
         $this->assertSame('recipient@example.com', $response->json('data.recipient_email'));
 
         // Verify transfer table

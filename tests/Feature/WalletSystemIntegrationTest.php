@@ -175,7 +175,7 @@ class WalletSystemIntegrationTest extends TestCase
                 ],
             ]);
 
-        $checkoutResponse->assertStatus(500);
+        $checkoutResponse->assertStatus(422);
         $this->assertStringContainsString('Insufficient wallet balance', $checkoutResponse->json('message'));
     }
 

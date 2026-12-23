@@ -161,10 +161,9 @@ class LoginController extends Controller
                 app(\App\Services\EmailNotificationService::class)->sendEvent('forgot_password', [
                     'customer_name' => $user->name,
                     'customer_email' => $user->email,
-                    'reset_link' => $resetUrl,
-                    'expiry_minutes' => 60,
-                    'site_name' => config('app.name', 'Mecarvi Embroidery'),
-                ], $user->email);
+                    'reset_url' => $resetUrl,
+                    'expires_in' => '60 minutes',
+                ] + \App\Services\AccountEmails::context($request->ip(), $request->userAgent()), $user->email);
             } catch (\Throwable $e) {
                 \Illuminate\Support\Facades\Log::warning('Forgot password email failed: ' . $e->getMessage());
             }

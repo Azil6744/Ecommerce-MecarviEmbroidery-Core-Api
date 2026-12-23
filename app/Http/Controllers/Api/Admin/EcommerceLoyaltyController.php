@@ -93,7 +93,7 @@ class EcommerceLoyaltyController extends Controller
             $payload = $request->all();
             $merged = array_merge($currentSettings, $payload);
 
-            $siteSetting->loyalty_settings = $merged;
+            $siteSetting->loyalty_settings = json_encode($merged);
             $siteSetting->save();
 
             return response()->json([

@@ -81,8 +81,9 @@ Route::prefix('ecommerce')->group(function () {
     Route::post('/order-submissions', [\App\Http\Controllers\Api\Ecommerce\PublicOrderSubmissionController::class, 'store'])
         ->middleware('central.auth:optional');
     Route::post('/quotations', [\App\Http\Controllers\Api\Ecommerce\EcommerceQuotationController::class, 'store'])
-        ->middleware('central.auth:optional');
-    Route::post('/support-tickets', [\App\Http\Controllers\Api\Ecommerce\EcommerceTicketController::class, 'publicStore']);
+        ->middleware(['central.auth:optional', 'throttle:15,1']);
+    Route::post('/support-tickets', [\App\Http\Controllers\Api\Ecommerce\EcommerceTicketController::class, 'publicStore'])
+        ->middleware(['central.auth:optional', 'throttle:10,1']);
     Route::get('/reviews', [\App\Http\Controllers\Api\Ecommerce\EcommerceReviewController::class, 'index'])
         ->middleware('central.auth:optional');
     // Writing a review needs a signed-in customer (reviews are linked to the account).
@@ -118,12 +119,18 @@ Route::prefix('ecommerce')->group(function () {
     Route::post('/product-questions/{question}/report', [\App\Http\Controllers\Api\Ecommerce\EcommerceProductQuestionController::class, 'report'])
         ->middleware('central.auth')->whereNumber('question');
     Route::get('/wishlist/shared/{token}', [\App\Http\Controllers\Api\Ecommerce\WishlistController::class, 'shared']);
-    Route::get('/payment/orders/{order}', [\App\Http\Controllers\Api\Ecommerce\PaymentController::class, 'showOrder']);
+    // Only the owner or the guest who placed the order (see OrderAccess).
+    Route::get('/payment/orders/{order}', [\App\Http\Controllers\Api\Ecommerce\PaymentController::class, 'showOrder'])
+        ->middleware('central.auth:optional');
     // Central's billing job → charge a member's saved card (shared-secret header, no user session).
     Route::post('/internal/memberships/charge-card', [\App\Http\Controllers\Api\Ecommerce\MembershipCardController::class, 'chargeForRenewal']);
     Route::post('/webhooks/stripe', [\App\Http\Controllers\Api\Ecommerce\StripeWebhookController::class, 'handle']);
-    Route::post('/payment/process', [\App\Http\Controllers\Api\Ecommerce\PaymentController::class, 'process']);
-    Route::match(['get', 'post'], '/payment/paypal/success', [\App\Http\Controllers\Api\Ecommerce\PaymentController::class, 'paypalSuccess']);
+    Route::post('/payment/process', [\App\Http\Controllers\Api\Ecommerce\PaymentController::class, 'process'])
+        ->middleware(['central.auth:optional', 'pin.verified:checkout_payment']);
+    Route::post('/payment/stripe/success', [\App\Http\Controllers\Api\Ecommerce\PaymentController::class, 'stripeSuccess'])->middleware('throttle:30,1');
+    // Guests come back from PayPal too; the payment is only accepted for the order it was started for.
+    Route::match(['get', 'post'], '/payment/paypal/success', [\App\Http\Controllers\Api\Ecommerce\PaymentController::class, 'paypalSuccess'])
+        ->middleware(['central.auth:optional', 'throttle:30,1']);
     Route::post('/shipping/calculate-rates', [\App\Http\Controllers\Api\Admin\AdminShippingManagerController::class, 'calculateRates'])
         ->middleware('central.auth:optional');
     Route::get('/disputes', [\App\Http\Controllers\Api\Ecommerce\EcommerceDisputeController::class, 'index'])
@@ -150,7 +157,7 @@ Route::prefix('ecommerce')->group(function () {
     // Gift card purchase options from Admin → Gift Cards Settings (public: the storefront and panels read it)
     Route::get('/gift-card-settings', [\App\Http\Controllers\Api\Ecommerce\EcommerceGiftCardController::class, 'publicSettings']);
     Route::post('/gift-cards/validate', [\App\Http\Controllers\Api\Ecommerce\EcommerceGiftCardController::class, 'validateCode'])
-        ->middleware('central.auth:optional');
+        ->middleware(['central.auth:optional', 'throttle:30,1']);
 
     // Vouchers (signed-in customer / business user's own vouchers)
     Route::get('/vouchers', [\App\Http\Controllers\Api\Ecommerce\EcommerceVoucherController::class, 'myVouchers'])
@@ -166,11 +173,6 @@ Route::prefix('ecommerce')->group(function () {
     Route::post('/wallet/add-funds', [\App\Http\Controllers\Api\Ecommerce\EcommerceWalletTransactionController::class, 'addFunds'])
         ->middleware('central.auth:optional');
     Route::post('/wallet/deposit', [\App\Http\Controllers\Api\Ecommerce\EcommerceWalletTransactionController::class, 'addFunds'])
-        ->middleware('central.auth:optional');
-    // Order tracking & show are optional-auth so guests can look up their orders
-    Route::get('/orders/stats', [\App\Http\Controllers\Api\Ecommerce\EcommerceOrderController::class, 'stats'])
-        ->middleware('central.auth:optional');
-    Route::get('/orders/{order}', [\App\Http\Controllers\Api\Ecommerce\EcommerceOrderController::class, 'show'])
         ->middleware('central.auth:optional');
 
     // Order Verifications (Customer Routes)
@@ -231,9 +233,6 @@ Route::prefix('ecommerce')->group(function () {
         Route::delete('/compare-products/{productId}', [\App\Http\Controllers\Api\Ecommerce\CompareProductController::class, 'destroy']);
 
         // Checkout, Payments & Orders
-        Route::post('/payment/process', [\App\Http\Controllers\Api\Ecommerce\PaymentController::class, 'process'])
-            ->middleware('pin.verified:checkout_payment');
-        Route::match(['get', 'post'], '/payment/paypal/success', [\App\Http\Controllers\Api\Ecommerce\PaymentController::class, 'paypalSuccess']);
         Route::match(['get', 'post'], '/payment/paypal/cancel', [\App\Http\Controllers\Api\Ecommerce\PaymentController::class, 'paypalCancel']);
         
         Route::get('/orders/stats', [\App\Http\Controllers\Api\Ecommerce\EcommerceOrderController::class, 'stats']);
@@ -301,7 +300,8 @@ Route::prefix('ecommerce')->group(function () {
             ->middleware('real.signin');
         Route::apiResource('disputes', \App\Http\Controllers\Api\Ecommerce\EcommerceDisputeController::class)
             ->except(['index', 'store']);
-        Route::apiResource('tickets', \App\Http\Controllers\Api\Ecommerce\EcommerceTicketController::class);
+        Route::apiResource('tickets', \App\Http\Controllers\Api\Ecommerce\EcommerceTicketController::class)
+            ->except(['destroy']);
 
         // Team seats on business memberships
         Route::get('membership-team', [\App\Http\Controllers\Api\Ecommerce\MembershipTeamController::class, 'show']);
@@ -350,7 +350,9 @@ Route::prefix('ecommerce')->group(function () {
         Route::post('/gift-card-panel/{ref}/toggle-active', [\App\Http\Controllers\Api\Ecommerce\GiftCardPanelController::class, 'toggleActive'])->where('ref', '[oc]\d+');
         Route::post('/gift-card-panel/{ref}/notes', [\App\Http\Controllers\Api\Ecommerce\GiftCardPanelController::class, 'addNote'])->where('ref', '[oc]\d+');
         Route::post('/gift-cards/{id}/transfer',[\App\Http\Controllers\Api\Ecommerce\EcommerceGiftCardController::class, 'transfer']);
-        Route::apiResource('gift-cards', \App\Http\Controllers\Api\Ecommerce\EcommerceGiftCardController::class);
+        Route::post('/gift-card-panel/{ref}/receipt', [\App\Http\Controllers\Api\Ecommerce\GiftCardPanelController::class, 'receipt'])->where('ref', '[oc]\d+')->middleware('throttle:5,1');
+        // Customers only read their cards. Issuing and editing are admin actions (/admin/gift-cards).
+        Route::apiResource('gift-cards', \App\Http\Controllers\Api\Ecommerce\EcommerceGiftCardController::class)->only(['index', 'show']);
         Route::apiResource('reviews', \App\Http\Controllers\Api\Ecommerce\EcommerceReviewController::class)
             ->except(['index', 'store']);
         Route::get('affiliates/my/referrals', [\App\Http\Controllers\Api\Ecommerce\EcommerceAffiliateController::class, 'myReferrals']);
@@ -556,10 +558,12 @@ Route::prefix('ecommerce')->group(function () {
         // Support Tickets Management
         Route::get('/admin/tickets', [\App\Http\Controllers\Api\Admin\AdminTicketController::class, 'index']);
         Route::post('/admin/tickets', [\App\Http\Controllers\Api\Admin\AdminTicketController::class, 'store']);
+        Route::get('/admin/tickets/agents', [\App\Http\Controllers\Api\Admin\AdminTicketController::class, 'agents']);
         Route::get('/admin/tickets/{ticket}', [\App\Http\Controllers\Api\Admin\AdminTicketController::class, 'show']);
         Route::put('/admin/tickets/{ticket}', [\App\Http\Controllers\Api\Admin\AdminTicketController::class, 'update']);
         Route::put('/admin/tickets/{ticket}/status', [\App\Http\Controllers\Api\Admin\AdminTicketController::class, 'updateStatus']);
         Route::post('/admin/tickets/{ticket}/reply', [\App\Http\Controllers\Api\Admin\AdminTicketController::class, 'addReply']);
+        Route::post('/admin/tickets/{ticket}/attachments', [\App\Http\Controllers\Api\Admin\AdminTicketController::class, 'uploadAttachment']);
         Route::post('/admin/tickets/{ticket}/notes', [\App\Http\Controllers\Api\Admin\AdminTicketController::class, 'addNote']);
         Route::post('/admin/tickets/{ticket}/close', [\App\Http\Controllers\Api\Admin\AdminTicketController::class, 'close']);
 

@@ -11,7 +11,6 @@ use App\Models\EcommerceGiftCardTransfer;
 use App\Models\User;
 use App\Support\GiftCardMailer;
 use Illuminate\Support\Carbon;
-use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\DB;
 
 class EcommerceGiftCardController extends Controller
@@ -21,29 +20,7 @@ class EcommerceGiftCardController extends Controller
         $query = EcommerceGiftCard::with(['order:id,order_number,total_amount,status,order_date', 'user:id,name,email']);
 
         if (! $this->isAdminGiftCardRequest($request)) {
-            $user = $request->user();
-            if ($user && Schema::hasColumn((new EcommerceGiftCard)->getTable(), 'user_id')) {
-                $query->where(function ($q) use ($user) {
-                    $q->where('user_id', $user->id);
-                    if (Schema::hasColumn((new EcommerceGiftCard)->getTable(), 'buyer_user_id')) {
-                        $q->orWhere('buyer_user_id', $user->id);
-                    }
-                    if ($user->email) {
-                        $email = strtolower(trim($user->email));
-                        if (Schema::hasColumn((new EcommerceGiftCard)->getTable(), 'buyer_email')) {
-                            $q->orWhereRaw('LOWER(buyer_email) = ?', [$email]);
-                        }
-                        if (Schema::hasColumn((new EcommerceGiftCard)->getTable(), 'owner_email')) {
-                            $q->orWhereRaw('LOWER(owner_email) = ?', [$email]);
-                        }
-                        if (Schema::hasColumn((new EcommerceGiftCard)->getTable(), 'recipient_email')) {
-                            $q->orWhereRaw('LOWER(recipient_email) = ?', [$email]);
-                        }
-                    }
-                });
-            } else {
-                $query->whereRaw('1 = 0');
-            }
+            $this->onlyOwnCards($query, $request->user());
         }
 
         if ($request->filled('status')) {
@@ -51,12 +28,20 @@ class EcommerceGiftCardController extends Controller
         }
 
         if ($request->filled('search')) {
-            $search = trim((string) $request->search);
-            $query->where(function ($q) use ($search) {
-                $q->where('code', 'like', "%{$search}%")
-                    ->orWhere('recipient_name', 'like', "%{$search}%")
-                    ->orWhere('recipient_email', 'like', "%{$search}%")
-                    ->orWhere('sender_name', 'like', "%{$search}%");
+            $user = $request->user();
+            $needle = '%' . addcslashes(mb_strtolower(trim((string) $request->search)), '%_\\') . '%';
+            $admin = $this->isAdminGiftCardRequest($request);
+            $query->where(function ($q) use ($needle, $admin, $user) {
+                // A buyer must not be able to find out the code of a card given away.
+                $q->where(function ($c) use ($needle, $admin, $user) {
+                    $c->whereRaw('LOWER(code) LIKE ?', [$needle]);
+                    if (! $admin) {
+                        $c->where(fn ($o) => $this->ownedBy($o, $user));
+                    }
+                });
+                foreach (['recipient_name', 'recipient_email', 'sender_name'] as $column) {
+                    $q->orWhereRaw("LOWER({$column}) LIKE ?", [$needle]);
+                }
             });
         }
 
@@ -447,8 +432,9 @@ class EcommerceGiftCardController extends Controller
             return response()->json(['success' => false, 'message' => 'Unauthenticated.'], 401);
         }
 
+        $request->merge(['recipient_email' => strtolower(trim((string) $request->recipient_email))]);
         $giftCard = EcommerceGiftCard::where('id', $id)
-            ->where('user_id', $user->id)
+            ->where(fn ($q) => $this->ownedBy($q, $user))
             ->firstOrFail();
 
         if (\App\Services\GiftCardRedemptionService::blockedReason($giftCard) !== null) { // same rules as checkout (also scheduled / pending)
@@ -472,7 +458,7 @@ class EcommerceGiftCardController extends Controller
             ], 400);
         }
 
-        if (strtolower($request->recipient_email) === strtolower($user->email)) {
+        if ($request->recipient_email === strtolower(trim((string) $user->email))) {
             return response()->json([
                 'success' => false,
                 'message' => 'You cannot transfer a gift card to yourself.'
@@ -480,7 +466,12 @@ class EcommerceGiftCardController extends Controller
         }
 
         return DB::transaction(function () use ($giftCard, $request, $user) {
-            $recipientUser = User::where('email', $request->recipient_email)->first();
+            // Re-read under a lock: a checkout or a second transfer may have just used the card.
+            $giftCard = EcommerceGiftCard::whereKey($giftCard->id)->where(fn ($q) => $this->ownedBy($q, $user))->lockForUpdate()->first();
+            if (! $giftCard || \App\Services\GiftCardRedemptionService::blockedReason($giftCard) !== null) {
+                return response()->json(['success' => false, 'message' => 'This gift card changed. Please refresh and try again.'], 409);
+            }
+            $recipientUser = User::whereRaw('LOWER(email) = ?', [$request->recipient_email])->first();
             $newOwnerId = $recipientUser?->id;
             
             $oldOwnerId = $giftCard->user_id;
@@ -540,7 +531,7 @@ class EcommerceGiftCardController extends Controller
             return response()->json([
                 'success' => true,
                 'message' => 'Gift card transferred successfully.',
-                'data' => $this->giftCardPayload($giftCard->fresh())
+                'data' => ['id' => $giftCard->id, 'recipient_email' => $recipientEmail],
             ]);
         });
     }
@@ -578,7 +569,9 @@ class EcommerceGiftCardController extends Controller
         return response()->json([
             'success' => true,
             'message' => 'Gift card code is valid.',
-            'data' => $this->giftCardPayload($giftCard),
+            // What one order may take from this card (Gift Cards Settings: maximum single redemption).
+            'data' => $this->giftCardPayload($giftCard, true) + ['max_redeemable' => ($maxSingle = (float) ($this->currentSettings()['max_single_redemption'] ?? 0)) > 0
+                ? min($maxSingle, (float) $giftCard->current_balance) : (float) $giftCard->current_balance],
         ]);
     }
 
@@ -808,18 +801,33 @@ class EcommerceGiftCardController extends Controller
         $query = EcommerceGiftCard::query();
 
         if (! $this->isAdminGiftCardRequest($request)) {
-            $user = $request->user();
-            if (Schema::hasColumn((new EcommerceGiftCard)->getTable(), 'user_id')) {
-                $query->where(function ($q) use ($user) {
-                    $q->where('user_id', $user?->id);
-                    if (Schema::hasColumn((new EcommerceGiftCard)->getTable(), 'buyer_user_id')) {
-                        $q->orWhere('buyer_user_id', $user?->id);
-                    }
-                });
-            }
+            $this->onlyOwnCards($query, $request->user());
         }
 
         return $query->findOrFail($id);
+    }
+
+    /** Cards the user holds: theirs by account, or sent to their email before they had one. */
+    private function ownedBy($query, ?User $user)
+    {
+        $email = strtolower(trim((string) $user?->email));
+
+        return $query->where('user_id', $user?->id ?? 0)
+            ->when($email !== '', fn ($q) => $q
+                ->orWhereRaw('LOWER(owner_email) = ?', [$email])
+                ->orWhereRaw('LOWER(recipient_email) = ?', [$email]));
+    }
+
+    /** Cards the user holds or bought. */
+    private function onlyOwnCards($query, ?User $user): void
+    {
+        $email = strtolower(trim((string) $user?->email));
+        $query->where(function ($q) use ($user, $email) {
+            $this->ownedBy($q, $user)->orWhere('buyer_user_id', $user?->id ?? 0);
+            if ($email !== '') {
+                $q->orWhereRaw('LOWER(buyer_email) = ?', [$email]);
+            }
+        });
     }
 
     private function isAdminGiftCardRequest(Request $request): bool
@@ -872,64 +880,100 @@ class EcommerceGiftCardController extends Controller
     {
         $normalized = strtolower(trim((string) $status));
         $normalized = str_replace('_', ' ', $normalized);
+        $normalized = $normalized === 'deactivated' ? 'disabled' : $normalized;
         return in_array($normalized, ['active', 'delivered', 'redeemed', 'expired', 'scheduled', 'cancelled', 'pending', 'disabled', 'partially used', 'partially redeemed', 'fully used', 'voided'], true)
             ? $normalized
             : 'active';
     }
 
-    private function giftCardPayload(EcommerceGiftCard $giftCard): array
+    /**
+     * What this viewer may see of a card. Admin: everything. Holder: their card with its code. Buyer: the
+     * purchase, with the code hidden. $byCode (balance check): the balance and usage of the typed code,
+     * without anyone's name, email, address or orders unless the card is the viewer's own.
+     */
+    private function giftCardPayload(EcommerceGiftCard $giftCard, bool $byCode = false): array
     {
-        $initial = (float) $giftCard->initial_balance;
-        $current = (float) $giftCard->current_balance;
-        $redeemed = max($initial - $current, 0);
+        $user = request()->user();
+        $admin = $this->isAdminGiftCardRequest(request());
+        $email = strtolower(trim((string) $user?->email));
 
-        $request = request();
-        $user = $request->user();
-        
-        $isOwner = false;
-        if ($user) {
-            $isOwner = ($giftCard->user_id && $giftCard->user_id === $user->id) ||
-                       ($giftCard->recipient_email && strtolower($giftCard->recipient_email) === strtolower($user->email));
-        }
+        $isOwner = $admin || ($user && (
+            ($giftCard->user_id && (int) $giftCard->user_id === (int) $user->id)
+            || ($email !== '' && in_array($email, [strtolower((string) $giftCard->owner_email), strtolower((string) $giftCard->recipient_email)], true))
+        ));
+        $isBuyer = $user && (((int) $giftCard->buyer_user_id === (int) $user->id)
+            || ($email !== '' && strtolower((string) $giftCard->buyer_email) === $email));
+        $known = $isOwner || $isBuyer;
 
-        if ($request->filled('code') && $request->code === $giftCard->code) {
-            $isOwner = true;
-        }
-        
-        if ($this->isAdminGiftCardRequest($request)) {
-            $isOwner = true;
-        }
+        $purchase = $this->purchaseOrder($giftCard);
+        $order = $purchase ? [
+            'id' => $purchase->id,
+            'order_number' => $purchase->order_number,
+            'total_amount' => $purchase->giftcard_amount,
+            'status' => $purchase->order_status,
+            'order_date' => optional($purchase->paid_at ?? $purchase->created_at)->toIso8601String(),
+        ] : ($admin && $giftCard->issue_type !== 'Purchased' ? $giftCard->order?->only(['id', 'order_number', 'total_amount', 'status', 'order_date']) : null);
 
-        $code = $isOwner ? $giftCard->code : '••••-••••-••••';
-
-        return [
+        $payload = [
             'id' => $giftCard->id,
+            'code' => $isOwner || $byCode ? $giftCard->code : '••••-••••-••••',
+            'initial_balance' => (float) $giftCard->initial_balance,
+            'current_balance' => (float) $giftCard->current_balance,
+            'redeemed_amount' => round(\App\Services\GiftCardPanelService::redeemedAmount($giftCard), 2),
+            'status' => $this->normalizeStatus($giftCard->status),
+            'expires_at' => $giftCard->expires_at?->toDateString(),
+            'delivery_type' => $giftCard->delivery_type,
+            'giftcard_type' => $giftCard->giftcard_type ?? (strtolower((string) $giftCard->delivery_type) === 'physical' ? 'physical' : 'egift'),
+            'currency' => $giftCard->currency ?? 'USD',
+            'design_theme' => $giftCard->design_theme,
+            'allow_partial_redemption' => (bool) $giftCard->allow_partial_redemption,
+            'redeemed_at' => $giftCard->redeemed_at?->toIso8601String(),
+            'transactions' => $giftCard->transactions()->with('order:id,order_number,user_id')->latest()->get()->map(function ($tx) use ($admin, $known, $user) {
+                // An order is only named to the person who placed it.
+                $ownOrder = $admin || ($user && $tx->order && (int) $tx->order->user_id === (int) $user->id);
+
+                return [
+                    'id' => $tx->id,
+                    'transaction_type' => $tx->transaction_type,
+                    'amount' => (float) $tx->amount,
+                    'notes' => $ownOrder || ($known && ! $tx->order_id) ? $tx->notes : null,
+                    'order_id' => $ownOrder ? $tx->order_id : null,
+                    'order_number' => $ownOrder ? $tx->order?->order_number : null,
+                    'created_at' => $tx->created_at?->toIso8601String(),
+                ];
+            })->toArray(),
+        ];
+        if (! $known) {
+            return $payload;
+        }
+
+        $payload += [
             'user_id' => $giftCard->user_id,
             'order_id' => $giftCard->order_id,
-            'order_number' => $giftCard->order?->order_number,
-            'code' => $code,
+            'order_number' => $order['order_number'] ?? null,
+            'order' => $order,
             'recipient_name' => $giftCard->recipient_name,
             'recipient_email' => $giftCard->recipient_email,
             'recipient_phone' => $giftCard->recipient_phone,
+            'owner_email' => $giftCard->owner_email,
             'sender_name' => $giftCard->sender_name,
-            'initial_balance' => $initial,
-            'current_balance' => $current,
-            'redeemed_amount' => round($redeemed, 2),
-            'status' => $this->normalizeStatus($giftCard->status),
-            'expires_at' => $giftCard->expires_at ? $giftCard->expires_at->toDateString() : null,
-            'delivery_type' => $giftCard->delivery_type,
+            'buyer_user_id' => $giftCard->buyer_user_id,
+            'buyer_name' => $giftCard->buyer_name,
+            'buyer_email' => $giftCard->buyer_email,
             'message' => $giftCard->message,
-            'scheduled_for' => $giftCard->scheduled_for ? $giftCard->scheduled_for->toIso8601String() : null,
-            'purchased_at' => ($giftCard->purchased_at ?? $giftCard->created_at) ? ($giftCard->purchased_at ?? $giftCard->created_at)->toIso8601String() : null,
-            'redeemed_at' => $giftCard->redeemed_at ? $giftCard->redeemed_at->toIso8601String() : null,
-            'currency' => $giftCard->currency ?? 'USD',
-            'design_theme' => $giftCard->design_theme,
-            'allow_partial_redemption' => (bool)$giftCard->allow_partial_redemption,
-            'restrict_first_redemption' => (bool)$giftCard->restrict_first_redemption,
-            'notify_on_redemption' => (bool)$giftCard->notify_on_redemption,
-            // Internal notes are for authorized admins only, never the card holder.
-            'internal_notes' => $this->isAdminGiftCardRequest($request) ? $giftCard->internal_notes : null,
-            'giftcard_type' => $giftCard->giftcard_type ?? (strtolower((string) $giftCard->delivery_type) === 'physical' ? 'physical' : 'egift'),
+            'scheduled_for' => $giftCard->scheduled_for?->toIso8601String(),
+            'purchased_at' => ($giftCard->purchased_at ?? $giftCard->created_at)?->toIso8601String(),
+            'created_at' => $giftCard->created_at?->toIso8601String(),
+            'updated_at' => $giftCard->updated_at?->toIso8601String(),
+        ];
+        if (! $admin) {
+            return $payload;
+        }
+
+        return $payload + [
+            'restrict_first_redemption' => (bool) $giftCard->restrict_first_redemption,
+            'notify_on_redemption' => (bool) $giftCard->notify_on_redemption,
+            'internal_notes' => $giftCard->internal_notes,
             'issuance_type' => $giftCard->issuance_type,
             'issue_type' => $giftCard->issue_type,
             'expiration_policy' => $giftCard->expiration_policy,
@@ -947,22 +991,23 @@ class EcommerceGiftCardController extends Controller
                 'state' => $giftCard->shipping_state,
                 'zip' => $giftCard->shipping_zip,
             ] : null,
-            'created_at' => optional($giftCard->created_at)?->toIso8601String(),
-            'updated_at' => optional($giftCard->updated_at)?->toIso8601String(),
             'user' => $giftCard->relationLoaded('user') ? $giftCard->user : null,
-            'order' => $giftCard->relationLoaded('order') ? $giftCard->order : null,
-            'transactions' => $giftCard->transactions()->with('order:id,order_number')->latest()->get()->map(function ($tx) {
-                return [
-                    'id' => $tx->id,
-                    'transaction_type' => $tx->transaction_type,
-                    'amount' => (float) $tx->amount,
-                    'notes' => $tx->notes,
-                    'order_id' => $tx->order_id,
-                    'order_number' => $tx->order?->order_number,
-                    'created_at' => optional($tx->created_at)?->toIso8601String(),
-                ];
-            })->toArray(),
         ];
+    }
+
+    /**
+     * The gift card order a purchased card came from. order_id can also hold a storefront order's id,
+     * so the buyer has to match too.
+     */
+    private function purchaseOrder(EcommerceGiftCard $giftCard): ?\App\Models\EcommerceGiftCardOrder
+    {
+        if (! $giftCard->order_id || $giftCard->issue_type !== 'Purchased' || ! $giftCard->buyer_email) {
+            return null;
+        }
+
+        return \App\Models\EcommerceGiftCardOrder::whereKey($giftCard->order_id)
+            ->whereRaw('LOWER(buyer_email) = ?', [strtolower($giftCard->buyer_email)])
+            ->first();
     }
 
     /**

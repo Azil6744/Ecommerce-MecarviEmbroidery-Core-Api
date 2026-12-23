@@ -274,11 +274,11 @@ class AdminFinancialTransactionController extends Controller
                 'source_id' => $quotation->id,
                 'reference' => $quotation->quote_number,
                 'type' => 'Quotation',
-                'direction' => strtolower($quotation->status) === 'accepted' ? 'incoming' : 'neutral',
+                'direction' => strtolower($quotation->status) === 'accepted' && empty($quotation->metadata['order_id']) ? 'incoming' : 'neutral', // its order counts instead
                 'customer_name' => $quotation->customer_name ?: optional($quotation->user)->name,
                 'customer_email' => $quotation->contact_email ?: optional($quotation->user)->email,
                 'description' => $quotation->company_name ?: 'Estimated quote',
-                'amount' => $quotation->total_estimated,
+                'amount' => $quotation->quote_price ?? $quotation->total_estimated,
                 'status' => $quotation->status,
                 'date' => $quotation->created_at,
             ]);

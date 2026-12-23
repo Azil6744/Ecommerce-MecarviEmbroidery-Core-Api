@@ -24,6 +24,7 @@ class OrderReplacementWorkflowTest extends TestCase
     {
         parent::setUp();
         Mail::fake();
+        \Illuminate\Support\Facades\Http::fake(fn () => \Illuminate\Support\Facades\Http::response([], 500)); // never the running sign-in service
         \Illuminate\Support\Facades\Storage::fake('public');
     }
 
@@ -495,7 +496,7 @@ class OrderReplacementWorkflowTest extends TestCase
         $this->assertSame('completed', $rep->fresh()->status);
         $this->admin($admin, $id, 'decline', ['decline_reason' => 'x'])->assertStatus(422);
 
-        foreach (['submitted', 'awaiting_product_return', 'return_tracking_received', 'return_received', 'in_production', 'quality_control', 'shipped', 'completed'] as $event) {
+        foreach (['submitted', 'awaiting_product_return', 'return_tracking_received', 'return_received', 'in_production', 'quality_control', 'shipped', 'delivered'] as $event) {
             $this->assertTrue(\App\Models\UserNotification::where('user_id', $customer->id)->where('type', "replacement_{$event}")->exists(), $event);
             $log = \App\Models\EmailNotificationLog::where('event_key', "customer_replacement_{$event}")->first();
             $this->assertNotNull($log, "email {$event}");

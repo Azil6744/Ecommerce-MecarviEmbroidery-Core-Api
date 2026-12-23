@@ -80,6 +80,15 @@ return [
         ),
     ],
 
+    'business_panel' => [
+        'url' => env(
+            'BUSINESS_PANEL_URL',
+            in_array(env('APP_ENV', 'production'), ['local', 'testing'])
+                ? 'http://localhost:3002'
+                : 'https://business.mecarvi.com'
+        ),
+    ],
+
     // Delivered orders become "completed" this many days after delivery.
     'orders' => [
         'auto_complete_days' => (int) env('ORDER_AUTO_COMPLETE_DAYS', 3),

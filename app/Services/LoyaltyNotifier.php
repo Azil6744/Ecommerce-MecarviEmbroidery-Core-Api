@@ -34,7 +34,7 @@ class LoyaltyNotifier
                 'reward_reference' => self::reference($data['order_number'] ?? null),
             ], $data);
 
-            app(EmailNotificationService::class)->sendEvent($event, $payload, $user->email);
+            app(EmailNotificationService::class)->sendEvent($event, $payload, $user->email, null, true, ['about' => $user]);
         } catch (\Throwable $e) {
             Log::warning("LoyaltyNotifier ({$event}) failed: " . $e->getMessage());
         }

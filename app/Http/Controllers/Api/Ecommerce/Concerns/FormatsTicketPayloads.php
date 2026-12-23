@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\Ecommerce\Concerns;
 use App\Models\EcommerceTicket;
 use App\Models\EcommerceTicketAttachment;
 use App\Models\EcommerceTicketNote;
+use App\Services\SupportTicketService;
 use Illuminate\Support\Facades\Storage;
 
 trait FormatsTicketPayloads
@@ -29,6 +30,8 @@ trait FormatsTicketPayloads
 
     protected function ticketPayload(EcommerceTicket $ticket, bool $detailed = false): array
     {
+        $staff = $this->includeInternalTicketNotes();
+        $status = SupportTicketService::status($ticket->status) ?: 'open';
         $ticket->loadMissing(['user:id,name,email', 'product:id,name,sku']);
 
         $payload = [
@@ -36,6 +39,7 @@ trait FormatsTicketPayloads
             'ticket_number' => $ticket->ticket_number,
             'customer_name' => $ticket->customer_name ?: $ticket->user?->name,
             'user' => $ticket->user ? [
+                'id' => $ticket->user->id,
                 'name' => $ticket->user->name,
                 'email' => $ticket->user->email,
             ] : null,
@@ -48,31 +52,36 @@ trait FormatsTicketPayloads
             'subject' => $ticket->subject,
             'title' => $ticket->subject,
             'message' => $ticket->message,
-            'category' => $ticket->category,
-            'priority' => str((string) ($ticket->priority ?: 'normal'))->replace('_', ' ')->title()->toString(),
-            'status' => str((string) ($ticket->status ?: 'open'))->replace('_', ' ')->title()->toString(),
-            'status_key' => strtolower(str_replace([' ', '-'], '_', (string) ($ticket->status ?: 'open'))),
-            'assigned_to' => $ticket->metadata['assigned_to'] ?? null,
+            'category' => $ticket->category !== null && $ticket->category === strtolower($ticket->category)
+                ? SupportTicketService::label($ticket->category)
+                : $ticket->category,
+            'priority' => SupportTicketService::label(SupportTicketService::priority($ticket->priority) ?: 'normal'),
+            'status' => SupportTicketService::label($status),
+            'status_key' => $status,
+            'assigned_to' => $staff ? ($ticket->metadata['assigned_to'] ?? null) : null,
+            'health_score' => SupportTicketService::health($ticket),
             'is_urgent' => (bool) $ticket->is_urgent,
             'contact_email' => $ticket->contact_email,
             'contact_phone' => $ticket->contact_phone,
             'preferred_contact_method' => $ticket->preferred_contact_method,
             'created_at' => optional($ticket->created_at)->toISOString(),
             'updated_at' => optional($ticket->updated_at)->toISOString(),
+            'last_customer_reply_at' => optional($ticket->last_customer_reply_at)->toISOString(),
+            'last_staff_reply_at' => optional($ticket->last_staff_reply_at)->toISOString(),
             'closed_at' => optional($ticket->closed_at)->toISOString(),
             'messages_count' => (int) ($ticket->replies_count ?? $ticket->replies?->count() ?? 0),
             'attachments_count' => (int) ($ticket->attachments_count ?? $ticket->attachments?->count() ?? 0),
         ];
 
         if ($detailed) {
-            $payload['replies'] = $ticket->replies->map(fn ($reply) => [
+            $payload['replies'] = $ticket->replies->sortBy('id')->map(fn ($reply) => [
                 'id' => $reply->id,
                 'message' => $reply->message,
                 'admin_reply' => (bool) $reply->admin_reply,
                 'created_at' => optional($reply->created_at)->toISOString(),
                 'user' => $reply->user ? [
                     'name' => $reply->user->name,
-                    'email' => $reply->user->email,
+                    'email' => $staff || ! $reply->admin_reply ? $reply->user->email : null,
                 ] : null,
                 'attachments' => $reply->replyAttachments->map(fn ($attachment) => $this->attachmentPayload($attachment)),
             ])->values();
@@ -80,10 +89,10 @@ trait FormatsTicketPayloads
             
             $activities = $ticket->activities;
             if (! $this->includeInternalTicketNotes()) {
-                $activities = $activities->filter(fn ($activity) => ! in_array($activity->type, ['note_added', 'internal_note'], true));
+                $activities = $activities->filter(fn ($activity) => ! in_array($activity->type, ['note_added', 'internal_note', 'assigned', 'email_sent'], true));
             }
 
-            $payload['activities'] = $activities->sortByDesc('created_at')->map(fn ($activity) => [
+            $payload['activities'] = $activities->sortByDesc('id')->map(fn ($activity) => [
                 'id' => $activity->id,
                 'type' => $activity->type,
                 'title' => $activity->title,
@@ -91,7 +100,7 @@ trait FormatsTicketPayloads
                 'created_at' => optional($activity->created_at)->toISOString(),
                 'user' => $activity->user ? [
                     'name' => $activity->user->name,
-                    'email' => $activity->user->email,
+                    'email' => $staff || $activity->user_id === $ticket->user_id ? $activity->user->email : null,
                 ] : null,
             ])->values();
 
@@ -99,7 +108,7 @@ trait FormatsTicketPayloads
                 $notes = $ticket->notes;
 
                 $payload['notes'] = $notes
-                    ->sortByDesc('created_at')
+                    ->sortByDesc('id')
                     ->map(fn ($note) => $this->notePayload($note))
                     ->values();
             }

@@ -764,9 +764,11 @@ class UserController extends Controller
                 return response()->json(['success' => false, 'message' => 'Customer not found.'], 404);
             }
 
+            $statusBefore = $customer->banned_at ? 'banned' : ($customer->deactivated_at ? 'deactivated' : 'active');
             $customer->banned_at = $validated['status'] === 'banned' ? Carbon::now() : null;
             $customer->deactivated_at = $validated['status'] === 'deactivated' ? Carbon::now() : null;
             $customer->save();
+            \App\Services\AccountEmails::statusChanged($customer, $statusBefore, $validated['status'], $request->input('reason'));
 
             // Forward status update to Central Auth
             try {

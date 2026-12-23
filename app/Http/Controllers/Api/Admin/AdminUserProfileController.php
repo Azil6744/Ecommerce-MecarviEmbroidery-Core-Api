@@ -296,6 +296,8 @@ class AdminUserProfileController extends Controller
             $changedFields = [];
             $beforeValues = [];
             $afterValues = [];
+            $before = $user->only(['name', 'email', 'phone', 'dob', 'business_name']);
+            $statusBefore = $user->banned_at ? 'banned' : ($user->deactivated_at ? 'deactivated' : 'active');
 
             foreach ($validated as $key => $value) {
                 if ($key === 'password') {
@@ -342,6 +344,11 @@ class AdminUserProfileController extends Controller
             }
 
             $user->save();
+            \App\Services\AccountEmails::profileChanged($user, $before);
+            \App\Services\AccountEmails::statusChanged($user, $statusBefore, $user->banned_at ? 'banned' : ($user->deactivated_at ? 'deactivated' : 'active'), $request->input('reason'));
+            if (! empty($validated['password'])) {
+                \App\Services\AccountEmails::send('account_password_changed', $user);
+            }
 
             // Record admin audit log if any fields changed
             if (!empty($changedFields)) {
@@ -1271,7 +1278,11 @@ class AdminUserProfileController extends Controller
             $balance = \App\Services\LoyaltyService::getOrCreateBalance($user);
             $balance->is_locked = in_array($newStatus, ['suspended', 'inactive', 'deactivated']) || !empty($validated['freeze_points']);
             $balance->locked_reason = $balance->is_locked ? $reason : null;
+            $lockChanged = $balance->isDirty('is_locked');
             $balance->save();
+            if ($lockChanged) {
+                \App\Services\LoyaltyService::notifyLock($user, $balance);
+            }
 
             $admin = $request->user();
             try {
@@ -1452,7 +1463,7 @@ class AdminUserProfileController extends Controller
                     'description' => $tkt->message,
                     'status' => strtoupper(str_replace('_', ' ', $tkt->status)),
                     'statusColor' => $statusColor,
-                    'priority' => ucfirst($tkt->priority ?: 'Medium'),
+                    'priority' => \App\Services\SupportTicketService::label(\App\Services\SupportTicketService::priority($tkt->priority) ?: 'normal'),
                     'category' => $tkt->category ?: 'General Support',
                     'createdDate' => $tkt->created_at ? $tkt->created_at->format('M d, Y • h:i A') : '',
                     'lastReply' => $tkt->updated_at ? $tkt->updated_at->diffForHumans() : '',
@@ -1465,7 +1476,7 @@ class AdminUserProfileController extends Controller
             $keyOf = function ($row) {
                 $s = str_replace([' ', '-'], '_', strtolower((string) ($row['status_key'] ?? '')));
                 if (in_array($s, ['resolved', 'closed'], true)) return 'resolved';
-                if ($s === 'in_progress') return 'in_progress';
+                if (in_array($s, ['in_progress', 'waiting_customer'], true)) return 'in_progress';
                 return 'open';
             };
             $stats = [
@@ -1510,29 +1521,26 @@ class AdminUserProfileController extends Controller
             }
 
             $validated = $request->validate([
-                'message' => 'required|string',
+                'message' => 'required|string|max:10000',
                 'status' => 'nullable|string',
             ]);
 
-            $admin = $request->user();
-            $reply = EcommerceTicketReply::create([
-                'ecommerce_ticket_id' => $ticket->id,
-                'user_id' => $admin ? $admin->id : 1,
-                'admin_reply' => true,
-                'message' => $validated['message'],
-            ]);
-
-            if (!empty($validated['status'])) {
-                $ticket->status = strtolower($validated['status']);
-            }
-            $ticket->last_staff_reply_at = Carbon::now();
-            $ticket->touch();
+            // Same rules, emails and history as a reply from the Support Tickets page.
+            $reply = app(\App\Services\SupportTicketService::class)->staffReply(
+                $ticket,
+                $request->user(),
+                $validated['message'],
+                [],
+                \App\Services\SupportTicketService::status($validated['status'] ?? null)
+            );
 
             return response()->json([
                 'success' => true,
                 'message' => 'Reply posted successfully',
                 'data' => $reply,
             ]);
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            throw $e;
         } catch (\Throwable $e) {
             return response()->json(['success' => false, 'message' => $e->getMessage()], 500);
         }

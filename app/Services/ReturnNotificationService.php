@@ -35,16 +35,18 @@ class ReturnNotificationService
         $address = $return->user?->email ?: $return->order?->customer_email;
         if ($email && $address) {
             try {
-                $logs = app(EmailNotificationService::class)->sendEvent("customer_return_{$event}", [
+                $logs = app(EmailNotificationService::class)->sendEvent('customer_return_' . (['cancellation_requested' => 'under_review', 'cancellation_declined' => 'approved'][$event] ?? $event), [
                     'customer_name' => $return->customer_name ?: $return->user?->name ?: 'Customer',
                     'customer_email' => $address,
                     'order_number' => $return->order_number,
                     'return_number' => $return->return_number,
                     'request_type' => $direct ? 'Refund claim' : 'Return',
+                    'rma_number' => $return->rma_number,
+                    'return_deadline' => $return->return_window_deadline ? \App\Support\CustomerEmailTriggers::day($return->return_window_deadline) : null,
                     'title' => $title,
                     'message' => $body,
                     'return_url' => rtrim((string) config('services.user_panel.url'), '/') . ($direct ? '/refunds' : '/order-returns'),
-                ], $address);
+                ], $address, null, true, ['about' => $return->order]);
                 $result['email'] = (string) ($logs[0]->status ?? 'sent');
             } catch (\Throwable $e) {
                 $result['email'] = 'failed';

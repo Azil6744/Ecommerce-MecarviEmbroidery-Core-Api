@@ -61,7 +61,10 @@ class OrderPaymentReferenceTest extends TestCase
     {
         $this->realStripeKeys();
 
-        return $this->controller('stripeGateway', $reference)->process(Request::create('/', 'POST', ['order_id' => $order->id, 'payment_method' => 'stripe', 'payment_token' => 'tok_1']));
+        $request = Request::create('/', 'POST', ['order_id' => $order->id, 'payment_method' => 'stripe', 'payment_token' => 'tok_1']);
+        $request->headers->set(\App\Support\OrderAccess::HEADER, \App\Support\OrderAccess::key($order));
+
+        return $this->controller('stripeGateway', $reference)->process($request);
     }
 
     private function realStripeKeys(): void
@@ -128,7 +131,9 @@ class OrderPaymentReferenceTest extends TestCase
     public function test_payment_ids_are_not_shown_to_the_public(): void
     {
         $order = $this->order(['metadata' => ['charge_id' => 'ch_secret', 'packaging_mode' => 'together']]);
-        $body = $this->getJson("/api/ecommerce/payment/orders/{$order->order_number}")->assertOk()->getContent();
+        $url = "/api/ecommerce/payment/orders/{$order->order_number}";
+        $this->getJson($url)->assertNotFound();
+        $body = $this->getJson($url, [\App\Support\OrderAccess::HEADER => \App\Support\OrderAccess::key($order)])->assertOk()->getContent();
         $this->assertStringNotContainsString('ch_secret', $body);
         $this->assertStringContainsString('together', $body);
     }

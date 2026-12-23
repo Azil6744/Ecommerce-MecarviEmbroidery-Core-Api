@@ -20,6 +20,9 @@ class EcommerceOrderController extends Controller
     /** Until production starts. An order on hold for verification keeps the address it was checked with. */
     private const ADDRESS_EDITABLE_STATUSES = OrderStatus::BEFORE_PRODUCTION;
 
+    /** The customer has the order. */
+    private const DONE_STATUSES = ['completed', 'delivered', 'picked_up'];
+
     public function index(Request $request)
     {
         $user = $request->user();
@@ -54,7 +57,7 @@ class EcommerceOrderController extends Controller
             if ($status === 'processing') {
                 $query->whereIn('status', array_merge(array_values(array_diff(OrderStatus::BEFORE_PRODUCTION, ['pending', 'payment_pending'])), OrderStatus::PRODUCTION, [OrderStatus::PREPARING, OrderStatus::READY_FOR_PICKUP, OrderStatus::ON_HOLD, 'on_hold_awaiting_return']));
             } elseif ($status === 'completed') {
-                $query->whereIn('status', ['completed', 'delivered']);
+                $query->whereIn('status', self::DONE_STATUSES);
             } elseif ($status === 'shipped') {
                 $query->whereIn('status', ['shipped', 'in_transit', 'out_for_delivery', 'delivery_exception', 'returned_to_sender', 'partially_fulfilled']);
             } elseif ($status === 'pending') {
@@ -125,7 +128,8 @@ class EcommerceOrderController extends Controller
         }
 
         $completedCount = 0;
-        foreach (['completed', 'delivered', 'picked_up', 'shipped', 'in_transit', 'out_for_delivery', 'delivery_exception', 'partially_fulfilled'] as $st) {
+        // The same orders the Completed card lists when it is clicked.
+        foreach (self::DONE_STATUSES as $st) {
             $completedCount += (int) ($statusCounts[$st] ?? 0);
         }
 
@@ -150,43 +154,7 @@ class EcommerceOrderController extends Controller
 
     public function show(Request $request, $id)
     {
-        $query = EcommerceOrder::with(['items.product', 'proofs', 'verifications', 'statusEvents']);
-        
-        $raw = trim((string) $id);
-        $clean = ltrim($raw, '#');
-
-        if (is_numeric($clean)) {
-            $query->where(function ($q) use ($clean, $raw) {
-                $q->where('id', (int) $clean)
-                  ->orWhere('order_number', $raw)
-                  ->orWhere('order_number', $clean)
-                  ->orWhere('order_number', '#' . $clean);
-            });
-        } else {
-            $query->where(function ($q) use ($clean, $raw) {
-                $q->where('order_number', $raw)
-                  ->orWhere('order_number', $clean)
-                  ->orWhere('order_number', '#' . $clean)
-                  ->orWhereRaw('LOWER(order_number) = ?', [strtolower($clean)])
-                  ->orWhereRaw('LOWER(order_number) = ?', [strtolower($raw)]);
-            });
-        }
-
-        $user = $request->user();
-        if (! ($user && method_exists($user, 'isSuperAdmin') && $user->isSuperAdmin()) && Schema::hasColumn((new EcommerceOrder)->getTable(), 'user_id')) {
-            if ($user) {
-                $userEmail = strtolower(trim((string) ($user->email ?? '')));
-                $query->where(function ($q) use ($user, $userEmail) {
-                    $q->where('user_id', $user->id);
-                    if ($userEmail !== '') {
-                        $q->orWhere(fn ($guest) => $guest->whereNull('user_id')->whereRaw('LOWER(customer_email) = ?', [$userEmail]));
-                    }
-                });
-            }
-            // Guest (unauthenticated): no user_id filter — order_number in URL is the access control
-        }
-        
-        $item = $query->firstOrFail();
+        $item = $this->resolveOrderForUser($request, $id);
 
         return response()->json(['success' => true, 'data' => $this->orderPayload($item)]);
     }
@@ -297,94 +265,23 @@ class EcommerceOrderController extends Controller
     {
         $order = $this->resolveOrderForUser($request, $id);
 
-        if ($order->is_replacement) {
-            return response()->json([
-                'success' => false,
-                'message' => 'A replacement order cannot be cancelled here. Please contact us about your replacement request.',
-            ], 422);
-        }
-
-        if (! in_array(strtolower($order->status), self::CANCELABLE_STATUSES, true)) {
-            return response()->json([
-                'success' => false,
-                'message' => 'This order can no longer be cancelled from the customer panel.',
-            ], 422);
-        }
-
-        $reason = $request->input('reason') ?: 'Changed my mind';
-        $details = $request->input('details');
-
-        $metadata = is_array($order->metadata) ? $order->metadata : [];
-        $metadata['cancellation_reason'] = $reason;
-        if ($details) {
-            $metadata['cancellation_details'] = $details;
-        }
-        $metadata['cancelled_at'] = now()->toIso8601String();
-        $metadata['refund_status'] = 'Refund Initiated';
-        $metadata['refund_amount'] = (float) ($order->total_amount ?? 0);
-
-        if (empty($metadata['stock_restored'])) {
-            foreach ($order->items()->get() as $orderItem) {
-                if ($orderItem->product_id) {
-                    $prod = \App\Models\Product::find($orderItem->product_id);
-                    if ($prod && !$prod->is_digital && strtolower((string) $prod->product_type) !== 'quotation' && $prod->stock_quantity !== null) {
-                        $newStock = (int) $prod->stock_quantity + max(0, (int) $orderItem->quantity);
-                        $attrs = is_array($prod->attributes) ? $prod->attributes : [];
-                        if (array_key_exists('stockQuantity', $attrs)) {
-                            $attrs['stockQuantity'] = (string) $newStock;
-                        }
-                        $prod->forceFill(['stock_quantity' => $newStock, 'attributes' => $attrs])->save();
-                    }
-                }
-            }
-            $metadata['stock_restored'] = true;
-        }
-
-        $order->update([
-            'status' => 'cancelled',
-            'metadata' => $metadata,
+        $data = $request->validate([
+            'reason' => ['nullable', 'string', 'max:255'],
+            'details' => ['nullable', 'string', 'max:2000'],
         ]);
+        $result = app(\App\Services\OrderStatusChangeService::class)->customerCancel(
+            $order,
+            $request->user(),
+            trim((string) ($data['reason'] ?? '')) ?: 'Changed my mind',
+            trim((string) ($data['details'] ?? '')) ?: null
+        );
 
-        // Gift card / voucher share goes back to the same gift card / voucher, never to the wallet.
-        \App\Services\OrderTenderRefundService::restoreAll($order, 'order cancelled by customer', $request->user()?->id, $request->user()?->name ?? 'Customer');
-        $order->refresh();
-        $metadata = is_array($order->metadata) ? $order->metadata : $metadata;
-
-        // Mecarvi Cash Settings → "Automatically Restore Wallet Payments"
-        if (($restored = \App\Services\MecarviCashService::restoreOrderWalletPayment($order, 'Order cancelled by customer')) > 0) {
-            $metadata['refund_status'] = 'Refunded to Wallet';
-            $metadata['wallet_restored_amount'] = $restored;
-            $order->update(['metadata' => $metadata]);
-        }
-
-        // Reverse earned/pending points and restore redeemed points
-        \App\Services\LoyaltyService::reverseOrderPoints($order, null, 'Customer cancelled order');
-        \App\Services\LoyaltyService::restoreRedeemedPoints($order, 'Restored redeemed points due to order cancellation');
-
-        // Mark associated donations and split ledger rows as refunded/cancelled
-        \App\Models\Donation::where('order_id', $order->order_number)
-            ->where('status', '!=', 'Refunded')
-            ->update([
-                'status' => 'Refunded',
-                'reversed_by' => $request->user()?->name ?? 'Customer',
-                'reversed_at' => now(),
-                'refund_reason' => 'Order cancelled by customer: ' . $reason,
-            ]);
-        $order->transactions()->update(['status' => 'refunded']);
-
-        $order->statusEvents()->create([
-            'user_id' => $request->user()->id,
-            'status' => 'cancelled',
-            'label' => 'Order cancelled: ' . $reason,
-            'note' => $details,
-        ]);
-
-        app(EmailNotificationService::class)->sendOrderEvent('order_cancelled', $order->fresh('items'));
+        app(EmailNotificationService::class)->sendOrderEvent('order_cancelled', $result->fresh('items'));
 
         return response()->json([
             'success' => true,
             'message' => 'Order cancelled successfully.',
-            'data' => $this->orderPayload($order->fresh(['items.product', 'proofs', 'verifications', 'statusEvents'])),
+            'data' => $this->orderPayload($result->fresh(['items.product', 'proofs', 'verifications', 'statusEvents'])),
         ]);
     }
 
@@ -418,6 +315,10 @@ class EcommerceOrderController extends Controller
             ], 422);
         }
 
+        if (! $order->items->contains(fn ($i) => $i->product_id && $i->product?->is_active)) {
+            return response()->json(['success' => false, 'message' => 'The products of this order are no longer available.'], 422);
+        }
+
         $cart = DB::transaction(function () use ($request, $order) {
             $cart = EcommerceCart::firstOrCreate(
                 ['user_id' => $request->user()->id, 'status' => 'active'],
@@ -425,7 +326,8 @@ class EcommerceOrderController extends Controller
             );
 
             foreach ($order->items()->with('product')->get() as $orderItem) {
-                if (! $orderItem->product_id) {
+                // Products that were removed or switched off can no longer be bought.
+                if (! $orderItem->product_id || ! $orderItem->product || ! $orderItem->product->is_active) {
                     continue;
                 }
 
@@ -477,34 +379,15 @@ class EcommerceOrderController extends Controller
 
     public function tip(Request $request, $id)
     {
-        $validated = $request->validate([
-            'tip_amount' => ['required', 'numeric', 'min:0.5'],
-        ]);
+        // Nothing here takes a payment, so a tip added afterwards would raise the paid (and refundable) total for free.
+        $this->resolveOrderForUser($request, $id);
 
-        $order = $this->resolveOrderForUser($request, $id);
-        if (! in_array(strtolower($order->status), ['completed', 'delivered'], true)) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Tips can only be added after the order is completed.',
-            ], 422);
-        }
-
-        $tipAmount = round((float) $validated['tip_amount'], 2);
-        $order->forceFill([
-            'tip_amount' => round(((float) ($order->tip_amount ?? 0)) + $tipAmount, 2),
-            'total_amount' => round(((float) $order->total_amount) + $tipAmount, 2),
-        ])->save();
-        $order->logActivity('tip_added', 'Tip Added', 'The customer added a $' . number_format($tipAmount, 2) . ' tip.');
-
-        return response()->json([
-            'success' => true,
-            'message' => 'Tip added successfully.',
-            'data' => $this->orderPayload($order->fresh(['items.product', 'proofs', 'verifications', 'statusEvents'])),
-        ]);
+        return response()->json(['success' => false, 'message' => 'A tip can only be added when you place the order.'], 422);
     }
 
     private function resolveOrderForUser(Request $request, $id): EcommerceOrder
     {
+        abort_unless($request->user(), 401, 'Please sign in to see this order.');
         $query = EcommerceOrder::with(['items.product', 'proofs', 'verifications', 'statusEvents']);
 
         $raw = trim((string) $id);
@@ -628,7 +511,6 @@ class EcommerceOrderController extends Controller
             
             $prod = $item->product;
             $prodName = $item->product_name ?: optional($prod)->name ?: 'Embroidered Product';
-            $lowerName = strtolower($prodName);
             
             $img = null;
             if ($prod) {
@@ -663,31 +545,23 @@ class EcommerceOrderController extends Controller
                         $img = '/' . $img;
                     }
                 }
-            } else {
-                if (str_contains($lowerName, 'cap') || str_contains($lowerName, 'hat')) $img = '/images/products/cap_black.jpg';
-                elseif (str_contains($lowerName, 'hoodie')) $img = '/images/products/hoodie_green.jpg';
-                elseif (str_contains($lowerName, 'tote') || str_contains($lowerName, 'bag')) $img = '/images/products/tote_natural.jpg';
-                else $img = '/images/products/polo_navy.jpg';
             }
 
-            $color = $options['color'] ?? $options['Color'] ?? $options['product_color'] ?? (is_array($options['product_colors'] ?? null) ? ($options['product_colors'][0] ?? 'Black') : 'Black');
-            if (is_array($color)) {
-                $color = reset($color) ?: 'Black';
-            }
+            // Only what was really chosen: an option nobody picked stays empty.
+            $chosen = function (array $keys) use ($options) {
+                foreach ($keys as $key) {
+                    $value = $options[$key] ?? null;
+                    $value = is_array($value) ? reset($value) : $value;
+                    if (is_scalar($value) && trim((string) $value) !== '') {
+                        return trim((string) $value);
+                    }
+                }
 
-            $size = $options['size'] ?? $options['Size'] ?? $options['size_label'] ?? (str_contains($lowerName, 'cap') || str_contains($lowerName, 'tote') ? null : 'L');
-            if (is_array($size)) {
-                $size = reset($size) ?: 'L';
-            }
-
-            $decoration = $options['decoration'] ?? $options['Decoration'] ?? $options['embroidery_type'] ?? $options['placement'] ?? (
-                str_contains($lowerName, 'cap') ? 'Front 3D Puff' :
-                (str_contains($lowerName, 'hoodie') ? 'Full Front' :
-                (str_contains($lowerName, 'tote') ? 'Center' : 'Left Chest'))
-            );
-            if (is_array($decoration)) {
-                $decoration = reset($decoration) ?: 'Standard';
-            }
+                return null;
+            };
+            $color = $chosen(['color', 'Color', 'product_color', 'product_colors']);
+            $size = $chosen(['size', 'Size', 'size_label']);
+            $decoration = $chosen(['decoration', 'Decoration', 'embroidery_type', 'placement']);
 
             $returnedQty = (int) ($returnedQtyByItem[$item->id] ?? 0);
 
@@ -699,12 +573,12 @@ class EcommerceOrderController extends Controller
                 'id' => $item->id,
                 'product_id' => $item->product_id,
                 'product_name' => $prodName,
-                'product_sku' => $item->product_sku ?: optional($prod)->sku ?: 'EMB-PROD',
+                'product_sku' => $item->product_sku ?: optional($prod)->sku ?: '',
                 'variant' => (string) $variantStr,
                 'options' => $options,
-                'color' => (string) $color,
-                'size' => $size !== null ? (string) $size : null,
-                'decoration' => (string) $decoration,
+                'color' => $color,
+                'size' => $size,
+                'decoration' => $decoration,
                 'quantity' => (int) $item->quantity,
                 'returned_qty' => $returnedQty,
                 'replaced_qty' => $replacedQty,
@@ -757,6 +631,10 @@ class EcommerceOrderController extends Controller
             ];
         });
 
+        $returnUntil = self::returnUntil($order);
+        $refund = self::cancellationRefund($order);
+        $wasPaid = in_array(strtolower((string) $order->payment_status), ['paid', 'partially_refunded', 'refunded'], true);
+
         return [
             'id' => $order->id,
             'order_number' => $order->order_number,
@@ -771,7 +649,7 @@ class EcommerceOrderController extends Controller
             'payment_status_label' => OrderStatus::paymentLabel($order->payment_status),
             'after_sales_status' => $order->after_sales_status,
             'after_sales_label' => OrderStatus::afterSalesLabel($order->after_sales_status),
-            'payment_status' => ucfirst($order->payment_status ?: 'paid'),
+            'payment_status' => ucfirst($order->payment_status ?: 'unpaid'),
             // Replacement and complimentary orders cannot be returned or replaced again.
             'is_replacement' => (bool) $order->is_replacement || strtolower((string) $order->payment_status) === 'complimentary',
             'payment_method' => $order->payment_method ?: 'Credit Card',
@@ -806,7 +684,8 @@ class EcommerceOrderController extends Controller
             ])->values(),
             'total_amount' => (float) ($order->total_amount ?? round(max(0, $subtotal + ($order->shipping_amount ?? 0) - ($order->discount_amount ?? 0)), 2)),
             'loyalty_points_earned' => (int) ($order->loyalty_points_earned ?? 0),
-            'return_eligible_until' => optional($order->created_at ? $order->created_at->addDays(14) : now()->addDays(14))->format('M d, Y'),
+            'return_eligible_until' => $returnUntil?->format('M d, Y'),
+            'return_days_left' => $returnUntil ? max(0, (int) ceil(now()->diffInHours($returnUntil, false) / 24)) : null,
             'shipping_address' => $shippingAddress,
             'billing_address' => $billingAddress,
             'tracking_carrier' => $order->tracking_carrier,
@@ -823,7 +702,7 @@ class EcommerceOrderController extends Controller
             'delivered_at' => optional($order->delivered_at)->toIso8601String(),
             ...self::trackingDetails($order),
             'notes' => $order->notes,
-            'metadata' => is_array($order->metadata) ? array_diff_key($order->metadata, array_flip(['admin_notes', 'internal_notes', 'charge_id', 'transaction_id', 'payment_intent_id', 'quality_control', 'qc_history'])) : $order->metadata,
+            'metadata' => \App\Support\OrderAccess::customerMetadata($order->metadata),
             'packaging_option' => is_array($order->metadata) && isset($order->metadata['packaging_option']) ? $order->metadata['packaging_option'] : 'Standard Packaging',
             'packaging_mode' => is_array($order->metadata) && isset($order->metadata['packaging_mode']) ? $order->metadata['packaging_mode'] : 'together',
             'packaging_style' => is_array($order->metadata) && isset($order->metadata['packaging_style']) ? $order->metadata['packaging_style'] : 'standard',
@@ -836,14 +715,18 @@ class EcommerceOrderController extends Controller
             'gift_message' => is_array($order->metadata) ? ($order->metadata['gift_message'] ?? ($order->metadata['gift_details']['special_message'] ?? ($order->metadata['gift_details']['message'] ?? null))) : null,
             'card_orientation' => is_array($order->metadata) ? ($order->metadata['card_orientation'] ?? ($order->metadata['gift_details']['card_orientation'] ?? 'horizontal')) : 'horizontal',
             'additional_instructions' => is_array($order->metadata) ? ($order->metadata['additional_instructions'] ?? ($order->metadata['gift_details']['additional_instructions'] ?? null)) : null,
-            'order_date' => optional($order->order_date ?: $order->created_at)->toIso8601String(),
+            // order_date has no time and would show as the day before in the US.
+            'order_date' => optional($order->created_at ?: $order->order_date)->toIso8601String(),
             'created_at' => optional($order->created_at)->toIso8601String(),
             'updated_at' => optional($order->updated_at)->toIso8601String(),
             'payment_type' => is_array($order->metadata) && isset($order->metadata['payment_type']) ? $order->metadata['payment_type'] : ($order->payment_method ?: 'Credit Card'),
             'card_brand' => is_array($order->metadata) && isset($order->metadata['card_brand']) ? $order->metadata['card_brand'] : null,
             'card_last_four' => is_array($order->metadata) && isset($order->metadata['card_last_four']) ? $order->metadata['card_last_four'] : null,
             'card_expires' => is_array($order->metadata) && isset($order->metadata['card_expires']) ? $order->metadata['card_expires'] : null,
-            'payment_date' => is_array($order->metadata) && isset($order->metadata['payment_date']) ? $order->metadata['payment_date'] : (optional($order->created_at ?: $order->order_date)->format('M d, Y h:i A')),
+            // The panels show times in the customer's own timezone.
+            'payment_at' => $wasPaid && ! isset(((array) $order->metadata)['payment_date']) ? optional($order->created_at ?: $order->order_date)->toIso8601String() : null,
+            'payment_date' => is_array($order->metadata) && isset($order->metadata['payment_date']) ? $order->metadata['payment_date'] : ($wasPaid ? optional($order->created_at ?: $order->order_date)->format('M d, Y h:i A') : null),
+            'amount_paid' => $wasPaid ? (float) $order->total_amount : (float) (((array) $order->metadata)['wallet_amount'] ?? 0),
             'items' => $items,
             'proofs' => $proofs,
             // The logo / artwork the customer uploaded with each item when ordering.
@@ -880,7 +763,7 @@ class EcommerceOrderController extends Controller
             'returns' => $order->returns->map(fn ($r) => \App\Services\ReturnCustomerView::summary($r))->values(),
             'active_return' => ($latest = $order->returns->sortByDesc('id')->first()) ? \App\Services\ReturnCustomerView::summary($latest) : null,
             'timeline' => (function () use ($order) {
-                $placedAt = optional($order->order_date ?: $order->created_at)->copy();
+                $placedAt = optional($order->created_at ?: $order->order_date)->copy();
                 $eventsByStatus = $order->statusEvents->keyBy(fn($e) => strtolower((string) $e->status));
                 $statusLower = strtolower((string) $order->status);
                 $paymentDone = in_array($statusLower, array_merge(['confirmed'], OrderStatus::PRODUCTION, OrderStatus::FULFILLMENT, ['delivered', 'completed']), true)
@@ -889,8 +772,8 @@ class EcommerceOrderController extends Controller
                 $shippedDone = in_array($statusLower, ['shipped', 'in_transit', 'out_for_delivery', 'delivery_exception', 'partially_fulfilled', 'picked_up', 'delivered', 'completed'], true);
                 $deliveredDone = in_array($statusLower, ['delivered', 'picked_up', 'completed'], true);
 
-                $confirmedAt = optional($eventsByStatus->get('confirmed')?->created_at)->copy() ?? ($paymentDone ? $placedAt : null);
-                $prodAt = optional($eventsByStatus->get('in_production')?->created_at ?? $eventsByStatus->get('processing')?->created_at)->copy() ?? ($prodDone ? $placedAt : null);
+                $confirmedAt = optional($eventsByStatus->get('confirmed')?->created_at)->copy() ?? (strtolower((string) $order->payment_status) === 'paid' ? $placedAt : null);
+                $prodAt = optional($eventsByStatus->get('in_production')?->created_at ?? $eventsByStatus->get('processing')?->created_at)->copy();
                 $shippedAt = optional($order->shipped_at ?? $eventsByStatus->get('shipped')?->created_at)->copy();
                 $deliveredAt = optional($order->delivered_at ?? $eventsByStatus->get('delivered')?->created_at ?? $eventsByStatus->get('completed')?->created_at)->copy();
 
@@ -901,6 +784,7 @@ class EcommerceOrderController extends Controller
                         'date' => $placedAt?->format('M d, Y'),
                         'time' => $placedAt?->format('h:i A'),
                         'timestamp' => $placedAt?->format('M d, Y h:i A'),
+                        'at' => $placedAt?->toIso8601String(),
                         'completed' => true,
                     ],
                     [
@@ -909,6 +793,7 @@ class EcommerceOrderController extends Controller
                         'date' => $paymentDone ? $confirmedAt?->format('M d, Y') : null,
                         'time' => $paymentDone ? $confirmedAt?->format('h:i A') : null,
                         'timestamp' => $paymentDone ? $confirmedAt?->format('M d, Y h:i A') : null,
+                        'at' => $paymentDone ? $confirmedAt?->toIso8601String() : null,
                         'completed' => $paymentDone,
                     ],
                     [
@@ -917,6 +802,7 @@ class EcommerceOrderController extends Controller
                         'date' => $prodDone ? $prodAt?->format('M d, Y') : null,
                         'time' => $prodDone ? $prodAt?->format('h:i A') : null,
                         'timestamp' => $prodDone ? $prodAt?->format('M d, Y h:i A') : null,
+                        'at' => $prodDone ? $prodAt?->toIso8601String() : null,
                         'completed' => $prodDone,
                     ],
                     [
@@ -925,6 +811,7 @@ class EcommerceOrderController extends Controller
                         'date' => $shippedDone ? $shippedAt?->format('M d, Y') : null,
                         'time' => $shippedDone ? $shippedAt?->format('h:i A') : null,
                         'timestamp' => $shippedDone ? $shippedAt?->format('M d, Y h:i A') : null,
+                        'at' => $shippedDone ? $shippedAt?->toIso8601String() : null,
                         'completed' => $shippedDone,
                     ],
                     [
@@ -933,43 +820,65 @@ class EcommerceOrderController extends Controller
                         'date' => $deliveredDone ? $deliveredAt?->format('M d, Y') : null,
                         'time' => $deliveredDone ? $deliveredAt?->format('h:i A') : null,
                         'timestamp' => $deliveredDone ? $deliveredAt?->format('M d, Y h:i A') : null,
+                        'at' => $deliveredDone ? $deliveredAt?->toIso8601String() : null,
                         'completed' => $deliveredDone,
                     ],
                 ];
             })(),
             'can_cancel' => ! $order->is_replacement && in_array(strtolower($order->status), self::CANCELABLE_STATUSES, true),
-            'can_return' => ! $order->is_replacement && strtolower((string) $order->payment_status) !== 'complimentary' && in_array(strtolower((string) $order->status), ['completed', 'delivered', 'picked_up'], true),
+            'can_return' => ! $returnUntil?->isPast() && ! $order->is_replacement && strtolower((string) $order->payment_status) !== 'complimentary' && in_array(strtolower((string) $order->status), ['completed', 'delivered', 'picked_up'], true),
             'can_dispute' => ! in_array(strtolower($order->status), ['cancelled', 'refunded'], true),
             'can_reorder' => $items->isNotEmpty(),
             'cancellation_reason' => is_array($order->metadata) && isset($order->metadata['cancellation_reason'])
                 ? $order->metadata['cancellation_reason']
-                : ($order->status === 'cancelled' ? 'Changed my mind' : null),
+                : null,
             'cancellation_details' => is_array($order->metadata) && isset($order->metadata['cancellation_details'])
                 ? $order->metadata['cancellation_details']
                 : null,
             'cancelled_at' => is_array($order->metadata) && isset($order->metadata['cancelled_at'])
                 ? $order->metadata['cancelled_at']
                 : ($order->status === 'cancelled' ? optional($order->updated_at)->toIso8601String() : null),
-            'refund_status' => is_array($order->metadata) && isset($order->metadata['refund_status'])
-                ? $order->metadata['refund_status']
-                : ($order->status === 'cancelled' ? 'Refund Initiated' : null),
-            'refund_amount' => (float) (is_array($order->metadata) && isset($order->metadata['refund_amount'])
-                ? $order->metadata['refund_amount']
-                : ($order->total_amount ?? 0)),
+            'refund_status' => $refund['status'],
+            'refund_amount' => $refund['amount'],
             // Where a cancellation refund goes, as the Cancel Order popup shows it.
-            'refund_to' => (function () use ($order) {
-                $meta = is_array($order->metadata) ? $order->metadata : [];
-                if (! empty($meta['wallet_restored_amount'])) {
-                    return 'Mecarvi Cash wallet';
-                }
-                $last4 = $meta['card_last_four'] ?? $meta['card_last4'] ?? null;
-                if ($last4) {
-                    return trim(($meta['card_brand'] ?? 'Card') . ' ending in ' . $last4);
-                }
-                return $order->payment_method ?: 'Original payment method';
-            })(),
+            'refund_to' => $refund['to'],
             'invoice_url' => url('/api/ecommerce/orders/' . $order->id . '/invoice'),
         ];
+    }
+
+    /** Last day a return can be asked for: the return window of the settings, counted from the delivery. */
+    private static function returnUntil(EcommerceOrder $order): ?\Illuminate\Support\Carbon
+    {
+        if (! in_array(strtolower((string) $order->status), self::DONE_STATUSES, true)) {
+            return null;
+        }
+        $from = $order->delivered_at ?? $order->statusEvents->whereIn('status', ['delivered', 'completed'])->sortBy('created_at')->first()?->created_at;
+
+        return $from ? \Illuminate\Support\Carbon::parse($from)->addDays((int) \App\Services\ReturnSettingsService::get()['returnWindowDays']) : null;
+    }
+
+    /** What really happens with the money of a cancelled order. @return array{status: ?string, amount: float, to: string} */
+    private static function cancellationRefund(EcommerceOrder $order): array
+    {
+        $meta = is_array($order->metadata) ? $order->metadata : [];
+        $last4 = $meta['card_last_four'] ?? $meta['card_last4'] ?? null;
+        $to = $meta['refund_to'] ?? ($last4 ? trim(($meta['card_brand'] ?? 'Card') . ' ending in ' . $last4) : ($order->payment_method ?: 'Original payment method'));
+        if (! in_array(strtolower((string) $order->status), ['cancelled', 'refunded'], true)) {
+            return ['status' => $meta['refund_status'] ?? null, 'amount' => (float) ($meta['refund_amount'] ?? $order->total_amount), 'to' => $to];
+        }
+
+        $record = $order->returns->where('claim_type', 'order_cancellation')->sortByDesc('id')->first();
+        $amount = (float) ($meta['refund_amount'] ?? $record?->refund_amount ?? 0);
+        $done = strtolower((string) $order->payment_status) === 'refunded';
+        $status = match (true) {
+            in_array(strtolower((string) $record?->status), ['refunded', 'completed'], true) => 'Refunded',
+            in_array(strtolower((string) $record?->status), ['declined', 'rejected', 'cancelled'], true) => 'Refund Declined',
+            isset($meta['refund_status']) => $meta['refund_status'],
+            $done => 'Refunded',
+            default => 'No Refund',
+        };
+
+        return ['status' => $status, 'amount' => $done && $amount <= 0 ? (float) $order->total_amount : $amount, 'to' => $to];
     }
 
     /**

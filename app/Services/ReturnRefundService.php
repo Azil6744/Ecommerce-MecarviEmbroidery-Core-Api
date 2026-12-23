@@ -162,7 +162,9 @@ class ReturnRefundService
                     ->sum(DB::raw('COALESCE(approved_amount, refund_amount, 0)'));
             // A cancelled order that was already paid back has nothing left to refund.
             $meta = is_array($order->metadata) ? $order->metadata : [];
-            if (($meta['refund_status'] ?? '') === 'Refunded to Wallet') {
+            if (isset($meta['wallet_restored_amount'])) {
+                $already += (float) $meta['wallet_restored_amount'];
+            } elseif (($meta['refund_status'] ?? '') === 'Refunded to Wallet') {
                 $already += (float) ($meta['refund_amount'] ?? 0);
             }
             // Goods that were replaced are already compensated. (Returns cannot contain them: see the customer form.)

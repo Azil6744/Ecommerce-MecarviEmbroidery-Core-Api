@@ -95,26 +95,8 @@ class WalletService
                 'reference_id' => $referenceId,
             ], $meta));
 
-            try {
-                if ($notify && $user->email) {
-                    $emailService = app(\App\Services\EmailNotificationService::class);
-                    $payload = [
-                        'customer_name' => $user->name,
-                        'customer_email' => $user->email,
-                        'amount' => '$' . number_format(abs($amount), 2),
-                        'new_balance' => '$' . number_format($newBalance, 2),
-                        'site_name' => config('app.name', 'Mecarvi Embroidery'),
-                    ];
-
-                    if ($isCredit) {
-                        $emailService->sendEvent('customer_add_balance', $payload, $user->email);
-                        $emailService->sendEvent('wallet_deposit', $payload, $user->email);
-                    } else {
-                        $emailService->sendEvent('customer_sub_balance', $payload, $user->email);
-                    }
-                }
-            } catch (\Throwable $e) {
-                Log::warning('WalletService email notification failed: ' . $e->getMessage());
+            if ($notify && $user->email) {
+                VaultEmails::cash($user, $isCredit ? abs($amount) : -abs($amount), $type, $description, $referenceId, (float) $newBalance, $meta);
             }
 
             return true;

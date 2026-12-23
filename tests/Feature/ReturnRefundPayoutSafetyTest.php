@@ -137,7 +137,7 @@ class ReturnRefundPayoutSafetyTest extends TestCase
 
         // The full history survives the refund form's own adjustments.
         $this->assertSame(
-            ['return_authorized', 'item_received', 'inspection_recorded', 'refund_approved'],
+            ['return_authorized', 'approval_notification_sent', 'item_received', 'inspection_recorded', 'refund_approved', 'return_completed'],
             array_column($r->fresh()->adjustments['audit_log'], 'action')
         );
     }
@@ -147,7 +147,7 @@ class ReturnRefundPayoutSafetyTest extends TestCase
         $r = $this->inspected(['adjustments' => ['audit_log' => [['action' => 'inspection_recorded']]]]);
         $this->approve($r, ['approved_amount' => 40, 'refund_method' => 'wallet', 'adjustments' => ['restockingFee' => 10, 'audit_log' => [], 'refund_payout' => ['amount' => 1]]])->assertOk();
         $adj = $r->fresh()->adjustments;
-        $this->assertSame(['inspection_recorded', 'fee_adjusted', 'refund_approved'], array_column($adj['audit_log'], 'action'));
+        $this->assertSame(['inspection_recorded', 'fee_adjusted', 'refund_approved', 'return_completed'], array_column($adj['audit_log'], 'action'));
         $this->assertEquals(10, $adj['restockingFee']);
         $this->assertEquals(40.0, $this->walletTotal());
     }

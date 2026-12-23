@@ -32,17 +32,21 @@ class AdminOrderController extends Controller
             if ($request->has('search') && $request->search) {
                 $search = trim((string) $request->search);
                 $query->where(function ($q) use ($search) {
-                    $q->where('order_number', 'like', "%{$search}%")
-                      ->orWhere('customer_name', 'like', "%{$search}%")
-                      ->orWhere('customer_email', 'like', "%{$search}%")
-                      ->orWhere('customer_phone', 'like', "%{$search}%")
-                      ->orWhere('shipping_address', 'like', "%{$search}%")
-                      ->orWhere('company_name', 'like', "%{$search}%")
-                      ->orWhereHas('user', function ($uq) use ($search) {
-                          $uq->where('name', 'like', "%{$search}%")
-                              ->orWhere('email', 'like', "%{$search}%");
-                      });
+                    // Capital letters make no difference, and "#ORD-..." finds the order too.
+                    $like = '%' . mb_strtolower(ltrim($search, '#')) . '%';
+                    foreach (['order_number', 'customer_name', 'customer_email', 'customer_phone', 'shipping_address', 'company_name', 'tracking_number'] as $column) {
+                        $q->orWhereRaw("LOWER({$column}) LIKE ?", [$like]);
+                    }
+                    $q->orWhereHas('user', fn ($u) => $u->whereRaw('LOWER(name) LIKE ?', [$like])->orWhereRaw('LOWER(email) LIKE ?', [$like]))
+                      ->orWhereHas('items', fn ($i) => $i->whereRaw('LOWER(product_name) LIKE ?', [$like])->orWhereRaw('LOWER(product_sku) LIKE ?', [$like]));
                 });
+            }
+
+            if ($request->filled('payment') && $request->payment !== 'all') {
+                self::filterPayment($query, strtolower((string) $request->payment));
+            }
+            if ($request->filled('fulfillment') && $request->fulfillment !== 'all') {
+                $query->whereRaw('LOWER(shipping_method) LIKE ?', ['%' . strtolower((string) $request->fulfillment) . '%']);
             }
 
             if ($request->has('date_from') && $request->date_from) {
@@ -67,6 +71,23 @@ class AdminOrderController extends Controller
                 'message' => 'Failed to fetch orders.',
                 'error' => config('app.debug') ? $e->getMessage() : null,
             ], 500);
+        }
+    }
+
+    /** The payment filter of the list: a card brand, PayPal, or everything else. */
+    private static function filterPayment($query, string $wanted): void
+    {
+        $brands = ['visa' => ['visa'], 'mastercard' => ['master'], 'amex' => ['amex', 'american'], 'paypal' => ['paypal']];
+        $text = "LOWER(COALESCE(payment_method, '') || ' ' || COALESCE(metadata->>'card_brand', ''))";
+        foreach ($wanted === 'other' ? array_merge(...array_values($brands)) : [] as $word) {
+            $query->whereRaw("{$text} NOT LIKE ?", ["%{$word}%"]);
+        }
+        if ($wanted !== 'other') {
+            $query->where(function ($q) use ($brands, $text, $wanted) {
+                foreach ($brands[$wanted] ?? [$wanted] as $word) {
+                    $q->orWhereRaw("{$text} LIKE ?", ["%{$word}%"]);
+                }
+            });
         }
     }
 
@@ -235,6 +256,12 @@ class AdminOrderController extends Controller
         }
         $file = $request->hasFile('attachment') ? OrderStatusService::storeFile($order, $request->file('attachment'), 'aftersales') : null;
         $order->setAfterSales($to, trim($data['note']), $request->user(), $file);
+        // The request itself, and a request that ends without the order being cancelled (= denied).
+        $email = $to === 'cancellation_requested' ? 'order_cancellation_requested'
+            : ($from === 'cancellation_requested' && $to !== 'cancelled' && OrderStatus::normalize($order->status) !== OrderStatus::CANCELLED ? 'order_cancellation_rejected' : null);
+        if ($email) {
+            app(EmailNotificationService::class)->sendOrderEvent($email, $order->fresh(['items', 'pickupLocation']), ['reason' => trim($data['note']), 'cancellation_reason' => trim($data['note'])]);
+        }
 
         return response()->json([
             'success' => true,
@@ -253,7 +280,7 @@ class AdminOrderController extends Controller
         $data = $request->validate(OrderStatusChangeService::trackingRules() + ['status' => 'nullable|string|max:60']);
         OrderStatusChangeService::assertTrackingChannels($data);
         $current = OrderStatus::normalize($order->status);
-        if (! in_array($current, [OrderStatus::SHIPPED, OrderStatus::PARTIALLY_FULFILLED, OrderStatus::OUT_FOR_DELIVERY, OrderStatus::DELIVERED, OrderStatus::COMPLETED], true)) {
+        if (! in_array($current, [...OrderStatus::HANDED_OVER, OrderStatus::RETURNED_TO_SENDER], true)) {
             return response()->json(['success' => false, 'message' => 'Tracking can be added once the order is shipped.'], 422);
         }
         $actor = $request->user();
@@ -262,6 +289,7 @@ class AdminOrderController extends Controller
         if (! empty($data['shipped_at'])) {
             $update['shipped_at'] = $data['shipped_at'];
         }
+        $dateBefore = $order->estimated_delivery_at?->copy();
         $order->update($update);
         $order->logActivity('tracking_updated', 'Tracking Updated', 'Carrier: ' . $data['tracking_carrier'] . '. Tracking number: ' . $data['tracking_number'] . '.');
         if ($order->is_replacement && $order->replacementRequest) {
@@ -271,6 +299,11 @@ class AdminOrderController extends Controller
         if ($changed && ! empty($data['notify_customer']) && ! in_array($current, [OrderStatus::DELIVERED, OrderStatus::COMPLETED], true)) {
             app(EmailNotificationService::class)->sendOrderEvent('order_shipped', $order->fresh(['items', 'pickupLocation']), [], $data['notify_channels'], false);
             $order->logActivity('customer_notified', 'Customer Notified', 'The new tracking number was sent by ' . implode(' and ', array_map(fn ($c) => $c === 'sms' ? 'SMS' : 'Email', $data['notify_channels'])) . '.', true);
+        }
+
+        if (! $changed && ! empty($data['notify_customer']) && $dateBefore && $order->estimated_delivery_at && $order->estimated_delivery_at->copy()->startOfDay()->gt($dateBefore)
+            && ! in_array($current, [OrderStatus::DELIVERED, OrderStatus::COMPLETED], true)) {
+            app(EmailNotificationService::class)->sendOrderEvent('order_delivery_delayed', $order->fresh(['items', 'pickupLocation']), [], $data['notify_channels']);
         }
 
         $to = OrderStatus::normalize($data['status'] ?? $current);
@@ -382,7 +415,7 @@ class AdminOrderController extends Controller
             $shipped = $count('shipped');
             $delivered = $count('delivered');
             $cancelled = $count('cancelled');
-            $revenue = (float) EcommerceOrder::whereIn('status', ['delivered', 'completed'])->sum('total_amount');
+            $revenue = (float) EcommerceOrder::whereIn('status', self::statusGroup('delivered'))->where('payment_status', 'paid')->sum('total_amount');
 
             return response()->json([
                 'success' => true,
@@ -417,6 +450,23 @@ class AdminOrderController extends Controller
             'cancelled' => ['cancelled', 'refunded', 'voided', 'void'],
             default => [OrderStatus::normalize($group)],
         };
+    }
+
+    /** "Macon, GA" of an address saved as text or as JSON. */
+    private static function location(mixed $address): string
+    {
+        $raw = is_array($address) ? $address : json_decode((string) $address, true);
+        if (is_array($raw)) {
+            return implode(', ', array_filter([$raw['city'] ?? null, $raw['state'] ?? null], 'filled')) ?: (string) ($raw['city_state_zip'] ?? '');
+        }
+        $lines = array_values(array_filter(array_map('trim', explode("\n", (string) $address))));
+        foreach (array_reverse($lines) as $line) {
+            if (preg_match('/^(.+?),\s*([A-Za-z .]+?)\s+[\w-]*\d[\w -]*$/', $line, $m)) {
+                return $m[1] . ', ' . $m[2];
+            }
+        }
+
+        return '';
     }
 
     private function orderPayload(EcommerceOrder $order): array
@@ -470,7 +520,7 @@ class AdminOrderController extends Controller
                 'price' => (float) $item->unit_price,
                 'total_price' => (float) $item->total_price,
                 'product_options' => $opts,
-                'color' => $opts['color'] ?? 'black',
+                'color' => $opts['color'] ?? null,
                 'size' => $opts['size'] ?? null,
                 'image' => $img,
                 'product' => $prod ? [
@@ -484,14 +534,14 @@ class AdminOrderController extends Controller
 
         // Extract last 4 of card from payment method or meta
         $cardLast4 = null;
-        if (is_array($order->metadata) && !empty($order->metadata['card_last4'])) {
-            $cardLast4 = (string) $order->metadata['card_last4'];
+        if ($last4 = $meta['card_last4'] ?? $meta['card_last_four'] ?? null) {
+            $cardLast4 = (string) $last4;
         } elseif ($order->payment_method && preg_match('/\b(\d{4})\b/', $order->payment_method, $matches)) {
             $cardLast4 = $matches[1];
         }
 
         $customerName = $order->customer_name ?: ($order->user?->name ?: 'Guest Customer');
-        $customerEmail = $order->customer_email ?: ($order->user?->email ?: 'customer@example.com');
+        $customerEmail = $order->customer_email ?: ($order->user?->email ?: '');
         $customerPhone = $order->customer_phone ?: ($order->user?->phone ?: '');
 
         $discountAmount = (float) ($order->discount_amount ?? 0);
@@ -503,11 +553,8 @@ class AdminOrderController extends Controller
             ? (float) $meta['tax_rate']
             : ($subtotal > 0 && $taxAmount > 0 ? round(($taxAmount / $taxableBase) * 100, 4) : 0);
 
-        $firstTxn = $order->transactions->first();
-        $transactionId = $meta['transaction_id']
-            ?? $order->payment_intent_id
-            ?? ($firstTxn && is_array($firstTxn->meta) ? ($firstTxn->meta['transaction_id'] ?? null) : null)
-            ?? ($firstTxn ? 'TXN-' . str_pad((string) $firstTxn->id, 9, '0', STR_PAD_LEFT) : null);
+        // The payment processor's own reference, or nothing: never a made-up number.
+        $transactionId = \App\Services\OrderPaymentReference::get($order) ?: null;
 
         $accountType = $order->user?->account_type
             ?? ($order->user?->role ? ucwords(str_replace('_', ' ', (string) $order->user->role)) : 'Customer');
@@ -529,16 +576,16 @@ class AdminOrderController extends Controller
             'customer_name' => $customerName,
             'customer_email' => $customerEmail,
             'customer_phone' => $customerPhone,
-            'customer_location' => $order->shipping_address ? explode("\n", trim($order->shipping_address))[count(explode("\n", trim($order->shipping_address))) - 1] : '',
+            'customer_location' => self::location($order->shipping_address),
             'company_name' => $order->company_name,
             'status' => strtolower($order->status),
-            'payment_status' => $order->payment_status ?: 'paid',
-            'payment_method' => $order->payment_method ?: 'VISA',
+            'payment_status' => $order->payment_status ?: 'unpaid',
+            'payment_method' => $order->payment_method ?: null,
             'card_last4' => $cardLast4,
             'transaction_id' => $transactionId,
-            'shipping_method' => $order->shipping_method ?: 'Standard Delivery',
-            'fulfillment_method' => $order->shipping_method ?: 'Standard Delivery',
-            'fulfillment_time' => (str_contains(strtolower((string) $order->shipping_method), 'express') ? '1-2 days' : (str_contains(strtolower((string) $order->shipping_method), 'next') ? '1 day' : '2-5 days')),
+            'shipping_method' => $order->shipping_method,
+            'fulfillment_method' => $order->shipping_method,
+            'fulfillment_time' => is_string($meta['delivery_window'] ?? null) ? $meta['delivery_window'] : null, // what the customer chose at checkout
             'currency' => $order->currency ?? 'USD',
             'subtotal' => round($subtotal, 2),
             'shipping_amount' => (float) ($order->shipping_amount ?? 0),
@@ -587,7 +634,8 @@ class AdminOrderController extends Controller
             'gift_message' => $meta['gift_message'] ?? ($meta['gift_details']['special_message'] ?? ($meta['gift_details']['message'] ?? null)),
             'card_orientation' => $meta['card_orientation'] ?? ($meta['gift_details']['card_orientation'] ?? 'horizontal'),
             'additional_instructions' => $meta['additional_instructions'] ?? ($meta['gift_details']['additional_instructions'] ?? null),
-            'order_date' => optional($order->order_date ?: $order->created_at)->toIso8601String(),
+            // order_date has no time and would show as the day before in the US.
+            'order_date' => optional($order->created_at ?: $order->order_date)->toIso8601String(),
             'created_at' => optional($order->created_at)->toIso8601String(),
             'updated_at' => optional($order->updated_at)->toIso8601String(),
             'items' => $items,

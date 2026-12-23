@@ -4,9 +4,10 @@ namespace App\Http\Controllers\Api\Ecommerce;
 
 use App\Http\Controllers\Controller;
 use App\Http\Controllers\Api\Ecommerce\Concerns\FormatsTicketPayloads;
+use App\Models\EcommerceOrder;
 use App\Models\EcommerceTicket;
 use App\Models\EcommerceTicketAttachment;
-use App\Models\EcommerceTicketNote;
+use App\Services\SupportTicketService;
 use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Str;
@@ -15,31 +16,31 @@ class EcommerceTicketController extends Controller
 {
     use FormatsTicketPayloads;
 
-    private const CUSTOMER_STATUSES = ['open', 'in_progress', 'waiting_customer', 'resolved', 'closed'];
-    private const PRIORITIES = ['low', 'normal', 'high'];
+    public function __construct(private SupportTicketService $tickets)
+    {
+    }
 
     public function index(Request $request)
     {
         $query = EcommerceTicket::query()
-            ->with(['user:id,name,email', 'replies:id,ecommerce_ticket_id'])
+            ->with(['user:id,name,email', 'replies' => fn ($q) => $q->select('id', 'ecommerce_ticket_id', 'message', 'admin_reply', 'created_at')->oldest('id')])
             ->withCount(['replies', 'attachments'])
             ->where('user_id', $request->user()->id);
 
-        if ($status = $this->normalizeStatus($request->query('status'))) {
-            if ($status !== 'all') {
-                $query->where('status', $status);
-            }
+        if ($status = SupportTicketService::status($request->query('status'))) {
+            $query->where('status', $status);
         }
 
-        if ($priority = $this->normalizePriority($request->query('priority'))) {
-            $query->where('priority', $priority);
+        if ($priority = SupportTicketService::priority($request->query('priority'))) {
+            $query->whereIn(\DB::raw('LOWER(priority)'), SupportTicketService::priorityValues($priority));
         }
 
         if ($search = trim((string) $request->query('search', ''))) {
-            $query->where(function ($q) use ($search) {
-                $q->where('ticket_number', 'like', "%{$search}%")
-                    ->orWhere('subject', 'like', "%{$search}%")
-                    ->orWhere('message', 'like', "%{$search}%");
+            $term = '%' . addcslashes(mb_strtolower($search), '%_\\') . '%';
+            $query->where(function ($q) use ($term) {
+                foreach (['ticket_number', 'subject', 'message'] as $column) {
+                    $q->orWhereRaw("LOWER({$column}) LIKE ?", [$term]);
+                }
             });
         }
 
@@ -50,12 +51,19 @@ class EcommerceTicketController extends Controller
             default => $query->latest(),
         };
 
-        $perPage = min(max((int) $request->query('per_page', 15), 1), 50);
+        $perPage = min(max((int) $request->query('per_page', 15), 1), 200);
         $tickets = $query->paginate($perPage);
 
         return response()->json([
             'success' => true,
-            'data' => $tickets->through(fn (EcommerceTicket $ticket) => $this->ticketPayload($ticket)),
+            'data' => $tickets->through(fn (EcommerceTicket $ticket) => $this->ticketPayload($ticket) + [
+                'replies' => $ticket->replies->map(fn ($reply) => [
+                    'id' => $reply->id,
+                    'message' => Str::limit((string) $reply->message, 200),
+                    'admin_reply' => (bool) $reply->admin_reply,
+                    'created_at' => optional($reply->created_at)->toISOString(),
+                ])->values(),
+            ]),
             'summary' => $this->summaryForUser($request),
         ]);
     }
@@ -64,7 +72,7 @@ class EcommerceTicketController extends Controller
     {
         $validated = $request->validate([
             'subject' => ['required', 'string', 'max:255'],
-            'message' => ['required', 'string'],
+            'message' => ['required', 'string', 'max:3000'],
             'category' => ['nullable', 'string', 'max:255'],
             'priority' => ['nullable', 'string'],
             'customer_name' => ['nullable', 'string', 'max:255'],
@@ -73,25 +81,30 @@ class EcommerceTicketController extends Controller
             'preferred_contact_method' => ['nullable', 'in:email,phone'],
             'is_urgent' => ['sometimes', 'boolean'],
             'isUrgent' => ['sometimes', 'boolean'],
-            'attachments' => ['sometimes', 'array'],
-            'attachments.*' => ['file', 'max:20480'],
-        ]);
+            'order_number' => ['nullable', 'string', 'max:100'],
+            'attachments' => ['sometimes', 'array', 'max:10'],
+            'attachments.*' => SupportTicketService::FILE_RULES,
+        ], SupportTicketService::FILE_MESSAGES);
 
         $user = $request->user();
-        $priority = $this->normalizePriority($validated['priority'] ?? null) ?: 'normal';
+        $priority = SupportTicketService::priority($validated['priority'] ?? null) ?: 'normal';
         $isUrgent = (bool) ($validated['isUrgent'] ?? $validated['is_urgent'] ?? false);
         if ($isUrgent) {
             $priority = 'high';
         }
         // "Priority Support" in the customer's membership plan: their tickets start as high priority.
-        if (in_array($priority, ['low', 'normal', 'medium'], true)
+        if ($priority !== 'high'
             && \App\Services\MembershipBenefitService::perksFor($user)['priority_support']) {
             $priority = 'high';
         }
 
         $ticket = EcommerceTicket::create([
-            'ticket_number' => $this->nextTicketNumber(),
+            'ticket_number' => SupportTicketService::nextNumber(),
             'user_id' => $user->id,
+            // Only an order of the customer's own can be linked.
+            'order_id' => filled($validated['order_number'] ?? null)
+                ? EcommerceOrder::where('user_id', $user->id)->where('order_number', $validated['order_number'])->value('id')
+                : null,
             'customer_name' => $validated['customer_name'] ?? $user->name,
             'contact_email' => $validated['contact_email'] ?? $user->email,
             'contact_phone' => $validated['contact_phone'] ?? $user->phone ?? null,
@@ -106,8 +119,8 @@ class EcommerceTicketController extends Controller
             'last_customer_reply_at' => now(),
         ]);
 
-        $this->recordActivity($ticket, $user->id, 'created', 'Ticket created', $ticket->subject);
-        $this->storeUploadedAttachments($request, $ticket);
+        $this->tickets->log($ticket, $user->id, 'created', 'Ticket created', $ticket->subject);
+        $this->tickets->storeFiles($ticket, $this->files($request), $user->id);
 
         return response()->json([
             'success' => true,
@@ -123,18 +136,21 @@ class EcommerceTicketController extends Controller
             'customer_name' => ['nullable', 'string', 'max:255'],
             'customer_email' => ['nullable', 'email', 'max:255'],
             'subject' => ['nullable', 'string', 'max:255'],
-            'message' => ['nullable', 'string'],
+            'message' => ['nullable', 'string', 'max:5000'],
             'source_page' => ['nullable', 'string', 'max:255'],
             'category' => ['nullable', 'string', 'max:255'],
-            'metadata' => ['nullable', 'array'],
+            'metadata' => ['nullable', 'array', 'max:30'],
         ]);
 
+        $user = $request->user();
+        $email = $validated['customer_email'] ?? $user?->email;
+
         $ticket = EcommerceTicket::create([
-            'ticket_number' => $this->nextTicketNumber(),
-            'user_id' => optional($request->user())->id,
+            'ticket_number' => SupportTicketService::nextNumber(),
+            'user_id' => $user?->id,
             'product_id' => $validated['product_id'] ?? null,
-            'customer_name' => $validated['customer_name'] ?? 'Product detail visitor',
-            'contact_email' => $validated['customer_email'] ?? null,
+            'customer_name' => $validated['customer_name'] ?? $user?->name ?? 'Product detail visitor',
+            'contact_email' => $email,
             'subject' => $validated['subject'] ?? 'Product support request',
             'message' => $validated['message'] ?? 'Customer requested help from the product detail page.',
             'source_page' => $validated['source_page'] ?? 'product_detail',
@@ -142,11 +158,12 @@ class EcommerceTicketController extends Controller
             'status' => 'open',
             'priority' => 'normal',
             'metadata' => array_merge($validated['metadata'] ?? [], [
-                'customer_email' => $validated['customer_email'] ?? null,
+                'customer_email' => $email,
             ]),
+            'last_customer_reply_at' => now(),
         ]);
 
-        $this->recordActivity($ticket, optional($request->user())->id, 'created', 'Ticket created', $ticket->subject);
+        $this->tickets->log($ticket, $user?->id, 'created', 'Ticket created', $ticket->subject);
 
         return response()->json(['success' => true, 'data' => $this->ticketPayload($ticket)], 201);
     }
@@ -168,33 +185,41 @@ class EcommerceTicketController extends Controller
         $validated = $request->validate([
             'status' => ['sometimes', 'string'],
             'priority' => ['sometimes', 'string'],
-            'assigned_to' => ['sometimes', 'nullable', 'string'],
         ]);
 
+        $user = $request->user();
         $updates = [];
+        $history = [];
 
+        // Customers close their ticket or open it again; the other steps belong to our team.
         if (array_key_exists('status', $validated)) {
-            $status = $this->normalizeStatus($validated['status']);
-            abort_if(! $status, 422, 'Invalid status.');
-            $updates['status'] = $status;
-            $updates['closed_at'] = in_array($status, ['closed', 'resolved'], true) ? now() : null;
+            $status = SupportTicketService::status($validated['status']);
+            abort_if(! in_array($status, ['open', 'resolved', 'closed'], true), 422, 'You can close this ticket or open it again.');
+            if ($status !== SupportTicketService::status($ticket->status)) {
+                $updates += $this->tickets->statusFields($ticket, $status);
+                $history[] = $status === 'open'
+                    ? ['status_changed', 'Ticket reopened', 'Customer opened the ticket again.']
+                    : [$status === 'closed' ? 'closed' : 'status_changed', 'Ticket ' . $status, "Customer marked the ticket as {$status}."];
+                if ($status === 'open') {
+                    $updates['last_customer_reply_at'] = now();
+                }
+            }
         }
 
         if (array_key_exists('priority', $validated)) {
-            $priority = $this->normalizePriority($validated['priority']);
+            $priority = SupportTicketService::priority($validated['priority']);
             abort_if(! $priority, 422, 'Invalid priority.');
-            $updates['priority'] = $priority;
-        }
-
-        if (array_key_exists('assigned_to', $validated)) {
-            $metadata = $ticket->metadata ?: [];
-            $metadata['assigned_to'] = $validated['assigned_to'];
-            $updates['metadata'] = $metadata;
+            if ($priority !== SupportTicketService::priority($ticket->priority)) {
+                $updates['priority'] = $priority;
+                $history[] = ['priority_changed', 'Priority changed', 'Customer changed the priority to ' . SupportTicketService::label($priority) . '.'];
+            }
         }
 
         if ($updates) {
             $ticket->update($updates);
-            $this->recordActivity($ticket, $request->user()->id, 'updated', 'Ticket updated', 'Customer updated the ticket.');
+            foreach ($history as $line) {
+                $this->tickets->log($ticket, $user->id, ...$line);
+            }
         }
 
         return response()->json([
@@ -203,39 +228,17 @@ class EcommerceTicketController extends Controller
         ]);
     }
 
-    public function destroy(Request $request, EcommerceTicket $ticket)
-    {
-        $this->authorizeTicket($request, $ticket);
-        $ticket->delete();
-
-        return response()->json(['success' => true, 'message' => 'Ticket deleted successfully.']);
-    }
-
     public function addReply(Request $request, EcommerceTicket $ticket)
     {
         $this->authorizeTicket($request, $ticket);
 
         $validated = $request->validate([
-            'message' => ['required', 'string'],
-            'attachments' => ['sometimes', 'array'],
-            'attachments.*' => ['file', 'max:20480'],
-        ]);
+            'message' => ['required', 'string', 'max:10000'],
+            'attachments' => ['sometimes', 'array', 'max:10'],
+            'attachments.*' => SupportTicketService::FILE_RULES,
+        ], SupportTicketService::FILE_MESSAGES);
 
-        $user = $request->user();
-        $reply = $ticket->replies()->create([
-            'user_id' => $user->id,
-            'admin_reply' => false,
-            'message' => $validated['message'],
-            'attachments' => null,
-        ]);
-
-        $ticket->update([
-            'status' => 'open',
-            'last_customer_reply_at' => now(),
-        ]);
-
-        $this->storeUploadedAttachments($request, $ticket, $reply->id);
-        $this->recordActivity($ticket, $user->id, 'customer_reply', 'Customer replied', Str::limit($validated['message'], 140));
+        $this->tickets->customerReply($ticket, $request->user(), $validated['message'], $this->files($request));
 
         return response()->json([
             'success' => true,
@@ -249,12 +252,13 @@ class EcommerceTicketController extends Controller
         $this->authorizeTicket($request, $ticket);
 
         $request->validate([
-            'attachments' => ['required', 'array', 'min:1'],
-            'attachments.*' => ['file', 'max:20480'],
-        ]);
+            'attachments' => ['required', 'array', 'min:1', 'max:10'],
+            'attachments.*' => SupportTicketService::FILE_RULES,
+        ], SupportTicketService::FILE_MESSAGES);
 
-        $attachments = $this->storeUploadedAttachments($request, $ticket);
-        $this->recordActivity($ticket, $request->user()->id, 'attachment_added', 'Attachment uploaded', count($attachments) . ' file(s) uploaded.');
+        $attachments = $this->tickets->storeFiles($ticket, $this->files($request), $request->user()->id);
+        $this->tickets->log($ticket, $request->user()->id, 'attachment_added', 'Attachment uploaded', count($attachments) . ' file(s) uploaded.');
+        $ticket->touch();
 
         return response()->json([
             'success' => true,
@@ -262,36 +266,12 @@ class EcommerceTicketController extends Controller
         ], 201);
     }
 
-    private function storeUploadedAttachments(Request $request, EcommerceTicket $ticket, ?int $replyId = null)
+    /** @return UploadedFile[] */
+    private function files(Request $request): array
     {
         $files = $request->file('attachments', []);
-        if ($files instanceof UploadedFile) {
-            $files = [$files];
-        }
 
-        return collect($files)->map(function (UploadedFile $file) use ($request, $ticket, $replyId) {
-            $path = $file->store('ticket-attachments/' . $ticket->id, 'public');
-
-            return $ticket->attachments()->create([
-                'ecommerce_ticket_reply_id' => $replyId,
-                'user_id' => $request->user()?->id,
-                'original_name' => $file->getClientOriginalName(),
-                'path' => $path,
-                'mime_type' => $file->getClientMimeType(),
-                'size' => $file->getSize() ?: 0,
-            ]);
-        });
-    }
-
-    private function recordActivity(EcommerceTicket $ticket, ?int $userId, string $type, string $title, ?string $description = null, array $metadata = []): void
-    {
-        $ticket->activities()->create([
-            'user_id' => $userId,
-            'type' => $type,
-            'title' => $title,
-            'description' => $description,
-            'metadata' => $metadata ?: null,
-        ]);
+        return $files instanceof UploadedFile ? [$files] : (array) $files;
     }
 
     private function summaryForUser(Request $request): array
@@ -319,50 +299,7 @@ class EcommerceTicketController extends Controller
 
     private function authorizeTicket(Request $request, EcommerceTicket $ticket): void
     {
-        abort_if($ticket->user_id !== $request->user()->id && ! $request->user()->isSuperAdmin(), 403, 'Unauthorized');
-    }
-
-    private function nextTicketNumber(): string
-    {
-        do {
-            $number = 'SUP-' . now()->format('Y') . '-' . strtoupper(Str::random(6));
-        } while (EcommerceTicket::where('ticket_number', $number)->exists());
-
-        return $number;
-    }
-
-    private function normalizeStatus(mixed $status): ?string
-    {
-        if ($status === null || $status === '') {
-            return null;
-        }
-
-        $normalized = strtolower(trim((string) $status));
-        $normalized = str_replace([' ', '-'], '_', $normalized);
-
-        return $normalized === 'all' || in_array($normalized, self::CUSTOMER_STATUSES, true)
-            ? $normalized
-            : null;
-    }
-
-    private function normalizePriority(mixed $priority): ?string
-    {
-        if ($priority === null || $priority === '') {
-            return null;
-        }
-
-        $normalized = strtolower(trim((string) $priority));
-
-        return in_array($normalized, self::PRIORITIES, true) ? $normalized : null;
-    }
-
-    private function displayStatus(?string $status): string
-    {
-        return str((string) ($this->normalizeStatus($status) ?: 'open'))->replace('_', ' ')->title()->toString();
-    }
-
-    private function displayPriority(?string $priority): string
-    {
-        return str((string) ($this->normalizePriority($priority) ?: 'normal'))->title()->toString();
+        $user = $request->user();
+        abort_if((int) $ticket->user_id !== (int) $user->id && ! $user->isSuperAdmin(), 403, 'Unauthorized');
     }
 }

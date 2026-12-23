@@ -5,7 +5,6 @@ namespace App\Http\Controllers\Api\Ecommerce;
 use App\Http\Controllers\Controller;
 use App\Models\EcommerceDispute;
 use App\Models\EcommerceDisputeMessage;
-use App\Models\EcommerceOrder;
 use Illuminate\Http\Request;
 
 /**
@@ -15,6 +14,10 @@ use Illuminate\Http\Request;
  */
 class EcommerceDisputeMessageController extends Controller
 {
+    public function __construct(private \App\Services\DisputeCaseService $cases)
+    {
+    }
+
     public function index(Request $request, $disputeId)
     {
         $dispute = $this->resolveDispute($disputeId);
@@ -23,7 +26,7 @@ class EcommerceDisputeMessageController extends Controller
         }
 
         $staff = $this->isStaff($request);
-        if (!$staff && !$this->canAccess($request, $dispute)) {
+        if (!$staff && !$dispute->isAccessibleTo($request->user(), $request->input('email'))) {
             return response()->json(['success' => false, 'message' => 'Unauthorized'], 403);
         }
 
@@ -32,9 +35,11 @@ class EcommerceDisputeMessageController extends Controller
             $query->where('is_internal', false);
         }
 
+        $messages = $query->get();
+
         return response()->json([
             'success' => true,
-            'data' => $query->get(),
+            'data' => $staff ? $messages : $this->cases->customerThread($dispute, $messages),
         ]);
     }
 
@@ -46,7 +51,7 @@ class EcommerceDisputeMessageController extends Controller
         }
 
         $staff = $this->isStaff($request);
-        if (!$staff && !$this->canAccess($request, $dispute)) {
+        if (!$staff && !$dispute->isAccessibleTo($request->user(), $request->input('email'))) {
             return response()->json(['success' => false, 'message' => 'Unauthorized'], 403);
         }
 
@@ -57,10 +62,25 @@ class EcommerceDisputeMessageController extends Controller
             ], 422);
         }
 
-        $validated = $request->validate([
-            'body' => ['required', 'string', 'max:5000'],
+        $validated = $request->validate(array_merge([
+            'body' => ['nullable', 'string', 'max:5000'],
             'is_internal' => ['sometimes', 'boolean'],
+        ], \App\Services\DisputeCaseService::fileRules('files')), [
+            'files.*.mimes' => 'Attach a JPG, PNG, PDF, Word or Excel file.',
+            'files.*.max' => 'Each file can be up to 10 MB.',
+            'files.max' => 'You can attach up to 5 files at a time.',
         ]);
+
+        $body = trim((string) ($validated['body'] ?? ''));
+        $files = array_values(array_filter((array) $request->file('files', [])));
+        if ($body === '' && !$files) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Write a message or attach a file.',
+                'errors' => ['body' => ['Write a message or attach a file.']],
+            ], 422);
+        }
+        $attachments = $this->cases->storeFiles($files, $dispute);
 
         // Only staff can write internal notes; customers can never create them.
         $isInternal = $staff && (bool) ($validated['is_internal'] ?? false);
@@ -73,11 +93,15 @@ class EcommerceDisputeMessageController extends Controller
             'sender_name' => $staff
                 ? ($user?->name ?: 'Mecarvi Support')
                 : ($dispute->customer_name ?: ($user?->name ?: 'Customer')),
-            'body' => trim($validated['body']),
+            'body' => $body !== '' ? $body : (count($attachments) === 1 ? 'Sent an attachment' : 'Sent attachments'),
+            'attachments' => $attachments ?: null,
             'is_internal' => $isInternal,
         ]);
 
-        $cases = app(\App\Services\DisputeCaseService::class);
+        $cases = $this->cases;
+        if (!$isInternal) {
+            $dispute->touch();
+        }
         if (!$staff) {
             $cases->logCustomerResponse($dispute, $message->body);
             // A customer answering an "Awaiting Customer Response" case moves it back into review.
@@ -91,7 +115,7 @@ class EcommerceDisputeMessageController extends Controller
         return response()->json([
             'success' => true,
             'message' => $isInternal ? 'Internal note added.' : 'Message sent.',
-            'data' => $message->load('user:id,name'),
+            'data' => $staff ? $message->load('user:id,name') : $this->cases->customerMessage($message),
         ], 201);
     }
 
@@ -111,26 +135,5 @@ class EcommerceDisputeMessageController extends Controller
         }
 
         return EcommerceDispute::where('dispute_number', (string) $id)->first();
-    }
-
-    private function canAccess(Request $request, EcommerceDispute $dispute): bool
-    {
-        $user = $request->user();
-
-        if ($user) {
-            if ($dispute->user_id && (int) $dispute->user_id === (int) $user->id) {
-                return true;
-            }
-
-            return $dispute->order_number
-                && EcommerceOrder::where('user_id', $user->id)
-                    ->where('order_number', $dispute->order_number)
-                    ->exists();
-        }
-
-        // Guests must present the dispute number together with the email it was filed under.
-        return $request->filled('email')
-            && $dispute->email
-            && strtolower((string) $request->input('email')) === strtolower((string) $dispute->email);
     }
 }

@@ -190,7 +190,7 @@ class CharitySystemIntegrationTest extends TestCase
             'order_id' => $order->order_number,
             'amount' => '5.00',
             'payment_method_brand' => 'Stripe',
-            'status' => 'Completed',
+            'status' => 'Pending', // completed once the order is paid
         ]);
     }
 
@@ -410,7 +410,7 @@ class CharitySystemIntegrationTest extends TestCase
             'charity_name' => 'Charity Alpha',
             'amount' => '15.00',
             'note' => 'Keep up the good work!',
-            'status' => 'Completed',
+            'status' => 'Pending', // completed once the order is paid
         ]);
 
         $this->assertDatabaseHas('donations', [
@@ -418,7 +418,7 @@ class CharitySystemIntegrationTest extends TestCase
             'charity_name' => 'Charity Beta',
             'amount' => '20.00',
             'note' => 'For the students',
-            'status' => 'Completed',
+            'status' => 'Pending', // completed once the order is paid
         ]);
 
         // Verify User Profile Donations API

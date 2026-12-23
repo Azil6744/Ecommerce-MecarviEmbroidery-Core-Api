@@ -28,6 +28,10 @@ class Kernel extends ConsoleKernel
         $schedule->command('replacements:expire-overdue')->daily();
         $schedule->command('order-verifications:expire-overdue')->hourly();
         $schedule->command('orders:auto-complete')->hourly();
+        // Customer emails that depend on a date (deadlines, due dates, expirations), during the day only.
+        $schedule->command('emails:send-reminders')->hourly()->between('08:00', '20:00')->withoutOverlapping();
+        // Loyalty, affiliate and membership plan changes, announced to their members in small groups.
+        $schedule->call(fn () => \App\Services\ProgramChangeEmails::process())->everyMinute()->name('program-change-emails')->withoutOverlapping();
     }
 
     /**

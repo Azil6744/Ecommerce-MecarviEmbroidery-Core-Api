@@ -60,8 +60,12 @@ class GiftCardIssueService
             }
 
             $recipientUser = $order->recipient_email ? User::whereRaw('LOWER(email) = ?', [strtolower($order->recipient_email)])->first() : null;
-            $expiresAt = $expiresAt ? \Illuminate\Support\Carbon::instance($expiresAt)->endOfDay() : now()->addYear();
+            $expiresAt = $expiresAt ? \Illuminate\Support\Carbon::instance($expiresAt)->endOfDay() : GiftCardPurchaseRules::expiryDate($order->paid_at);
             $isPhysical = strtolower((string) $order->delivery_method) === 'physical';
+
+            // The buyer's chosen send date: SendScheduledGiftCards emails the card that day.
+            $sendOn = ! $isPhysical && $order->delivery_date ? \Illuminate\Support\Carbon::parse($order->delivery_date)->startOfDay() : null;
+            $isScheduled = $sendOn && $sendOn->isFuture();
 
             $giftCard = EcommerceGiftCard::create([
                 'user_id' => $recipientUser?->id,
@@ -73,8 +77,10 @@ class GiftCardIssueService
                 'sender_name' => $order->buyer_name,
                 'initial_balance' => $order->giftcard_amount,
                 'current_balance' => $order->giftcard_amount,
-                'status' => 'active',
+                'status' => $isScheduled ? 'scheduled' : 'active',
+                'scheduled_for' => $isScheduled ? $sendOn : null,
                 'expires_at' => $expiresAt,
+                'expiration_policy' => $expiresAt ? null : (GiftCardPurchaseRules::settings()['expiry_enabled'] ? 'Date of First Use' : null),
                 'delivery_type' => $isPhysical ? 'Physical' : 'Email',
                 'message' => $order->personal_message,
                 'purchased_at' => $order->paid_at ?? $order->created_at ?? now(),
@@ -114,14 +120,14 @@ class GiftCardIssueService
             if ($isPhysical) {
                 // Physical cards are shipped; nothing to email the recipient yet.
                 $giftCard->update(['status' => 'active']);
-            } else {
+            } elseif (! $isScheduled) {
                 $emailSent = GiftCardMailer::sendIssued($order->recipient_email, [
                     'code' => $code,
                     'balance' => $order->giftcard_amount,
                     'message' => $order->personal_message,
                     'recipient_name' => $order->recipient_name,
                     'sender_name' => $order->buyer_name,
-                    'expires_at' => $expiresAt->toDateString(),
+                    'expires_at' => $expiresAt?->toDateString(),
                 ]);
 
                 if ($emailSent) {
@@ -134,13 +140,14 @@ class GiftCardIssueService
             }
 
             GiftCardMailer::sendPurchasedToBuyer($order->buyer_email, [
+                'order_number' => $order->order_number,
                 'code' => $code,
                 'balance' => $order->giftcard_amount,
                 'message' => $order->personal_message,
                 'recipient_name' => $order->recipient_name,
                 'new_owner_email' => $order->recipient_email,
                 'sender_name' => $order->buyer_name,
-                'expires_at' => $expiresAt->toDateString(),
+                'expires_at' => $expiresAt?->toDateString(),
             ]);
 
             if ($order->customer_id && $order->order_status !== 'Delivery Failed') {
