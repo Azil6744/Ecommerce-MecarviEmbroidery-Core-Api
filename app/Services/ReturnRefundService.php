@@ -38,7 +38,7 @@ class ReturnRefundService
     public const REVIEW_STATUSES = ['pending', 'return_requested', 'under_review', 'processing', 'more_details_requested'];
 
     /** Keys inside `adjustments` that belong to the system and must survive a form submit. */
-    private const SYSTEM_KEYS = ['audit_log', 'refund_breakdown', 'refund_payout', 'payout_unknown', 'replacement', 'estimated_fees', 'return_label', 'return_notes', 'decline_next_steps', 'cancellation_request'];
+    private const SYSTEM_KEYS = ['audit_log', 'refund_breakdown', 'refund_payout', 'payout_unknown', 'refund_partial', 'refund_attempts', 'replacement', 'estimated_fees', 'return_label', 'return_notes', 'decline_next_steps', 'cancellation_request'];
 
     public static function isDirect(EcommerceReturn $return): bool
     {
@@ -60,7 +60,7 @@ class ReturnRefundService
     {
         $adj = (array) ($return->adjustments ?: []);
 
-        return ! empty($adj['refund_payout']) || ! empty($adj['payout_unknown']);
+        return ! empty($adj['refund_payout']) || ! empty($adj['refund_partial']) || ! empty($adj['payout_unknown']);
     }
 
     public static function assertOpen(EcommerceReturn $return): void
@@ -197,7 +197,7 @@ class ReturnRefundService
             return 'bank_transfer';
         }
         // "Original payment method" on an order paid from the Mecarvi wallet goes back to the wallet.
-        // (Wallet + card orders are left to the admin: part of the money belongs on the card.)
+        // (Wallet + card orders are split: see shares().)
         $meta = $order && is_array($order->metadata) ? $order->metadata : [];
         if ($order && empty($meta['wallet_secondary_method']) && str_contains(strtolower((string) $order->payment_method), 'wallet')) {
             return 'wallet';
@@ -223,6 +223,102 @@ class ReturnRefundService
         if (MecarviCashService::account($return->user)->status !== 'active') {
             throw new ReturnRefundException("This customer's wallet is disabled. Enable it or choose another refund method.", 'wallet_disabled');
         }
+    }
+
+    /** The payment method the money outside the wallet, gift cards and vouchers was paid with. */
+    public static function gatewayMethod(?EcommerceOrder $order): string
+    {
+        $meta = $order && is_array($order->metadata) ? $order->metadata : [];
+
+        return strtolower(trim((string) (($meta['wallet_secondary_method'] ?? null) ?: $order?->payment_method)));
+    }
+
+    /**
+     * An order paid partly with Mecarvi Cash and partly with a card or PayPal: how much of $amount goes back
+     * to each, in proportion to what is still left on each. Null when the order was paid in one way.
+     *
+     * @return array{wallet: float, gateway: float}|null
+     */
+    public static function shares(EcommerceOrder $order, float $amount, ?int $exceptReturn = null): ?array
+    {
+        $meta = is_array($order->metadata) ? $order->metadata : [];
+        $wallet = (float) ($meta['wallet_amount'] ?? 0);
+        $gateway = (float) ($meta['wallet_secondary_amount'] ?? 0);
+        if (empty($meta['wallet_secondary_method']) || $wallet <= 0 || $gateway <= 0) {
+            return null;
+        }
+        $wallet -= (float) \App\Models\EcommerceWalletTransaction::where('user_id', $order->user_id)->where('balance_type', '!=', 'store_credit')
+            ->whereIn('reference_id', [$order->order_number . '-WREST', (string) $order->id])->where('amount', '>', 0)->sum('amount');
+        foreach (EcommerceReturn::where('order_id', $order->id)->when($exceptReturn, fn ($q) => $q->where('id', '!=', $exceptReturn))->get(['id', 'adjustments']) as $other) {
+            $adj = (array) ($other->adjustments ?: []);
+            $gateway -= (float) ($adj['refund_payout']['shares']['gateway'] ?? (empty($adj['refund_partial']['sent']['gateway']) ? 0 : $adj['refund_partial']['shares']['gateway']));
+        }
+        $wallet = max(0, round($wallet, 2));
+        $gateway = max(0, round($gateway, 2));
+        $share = $wallet + $gateway > 0 ? min($wallet, round($amount * $wallet / ($wallet + $gateway), 2)) : 0.0;
+
+        return ['wallet' => $share, 'gateway' => round($amount - $share, 2)];
+    }
+
+    /**
+     * Sends the part of a refund that is not a gift card or voucher: all of it by $type or, for an order paid
+     * with Mecarvi Cash and a card, each part back to where it was paid from.
+     *
+     * Every part that went out is saved at once in adjustments "refund_partial", so a second try only sends
+     * what is still missing. When the processor declines its part, the other parts are still sent
+     * ($restoreTenders gives back gift cards and vouchers) and the decline is thrown at the end.
+     *
+     * @param  array{amount: float, method: string, split: array}  $refund
+     * @return array{status: string, reference: ?string, shares: ?array, tenders: ?array}
+     */
+    public static function send(EcommerceReturn $return, string $type, array $refund, bool $manualConfirmed, ?string $manualReference, ?\Closure $restoreTenders = null): array
+    {
+        $amount = round((float) $refund['split']['other'], 2);
+        $partial = ((array) ($return->adjustments ?: []))['refund_partial'] ?? null;
+        $shares = $partial ? $partial['shares'] : ($type === 'original' && $return->order ? self::shares($return->order, $amount, $return->id) : null);
+        if (! $shares || $shares['wallet'] <= 0) {
+            $shares = ['wallet' => 0.0, 'gateway' => $amount];
+        }
+        $partial ??= $refund + ['shares' => $shares, 'sent' => [], 'tenders' => null];
+        $save = function () use ($return, &$partial) {
+            $return->update(['adjustments' => array_merge((array) ($return->adjustments ?: []), ['refund_partial' => $partial])]);
+        };
+        if ($shares['wallet'] > 0 && empty($partial['sent']['wallet'])) {
+            self::assertWalletAllowed($return, $amount); // before any money moves
+        }
+
+        $declined = null;
+        if (empty($partial['sent']['gateway'])) {
+            try {
+                $partial['sent']['gateway'] = self::payout($return, $type, $shares['gateway'], $manualConfirmed, $manualReference) + ['type' => $type];
+            } catch (ReturnRefundException $e) {
+                if (! $e->declined) {
+                    throw $e;
+                }
+                $declined = $e;
+                $return->update(['adjustments' => array_merge((array) ($return->adjustments ?: []), ['refund_attempts' => (int) (((array) $return->adjustments)['refund_attempts'] ?? 0) + 1])]);
+                $others = $shares['wallet'] > 0 || $refund['split']['gift_card'] > 0 || $refund['split']['voucher'] > 0;
+                if (! $others) {
+                    throw $e; // nothing else to send: the request stays as it was
+                }
+            }
+            if ($shares['wallet'] > 0 || $declined) {
+                $save();
+            }
+        }
+        if ($shares['wallet'] > 0 && empty($partial['sent']['wallet'])) {
+            $partial['sent']['wallet'] = self::payWallet($return, $shares['wallet'], $amount);
+            $save();
+        }
+        if ($declined) {
+            if ($partial['tenders'] === null && $restoreTenders) {
+                $partial['tenders'] = $restoreTenders();
+                $save();
+            }
+            throw $declined;
+        }
+
+        return $partial['sent']['gateway'] + ['shares' => $shares['wallet'] > 0 ? $shares : null, 'tenders' => $partial['tenders']];
     }
 
     /**
@@ -254,15 +350,17 @@ class ReturnRefundService
         };
     }
 
-    private static function payWallet(EcommerceReturn $return, float $amount): array
+    private static function payWallet(EcommerceReturn $return, float $amount, ?float $ofTotal = null): array
     {
-        self::assertWalletAllowed($return, $amount);
+        self::assertWalletAllowed($return, $ofTotal ?? $amount);
         $ok = WalletService::adjustWallet(
             $return->user_id,
             $amount,
             'Refund credit',
             'Refund for ' . (self::isDirect($return) ? 'claim ' . $return->return_number . ' on' : 'returned') . ' order #' . $return->order_number,
-            (string) $return->order_id
+            (string) $return->order_id,
+            true,
+            ['reason' => $return->reason, 'refund_reference' => $return->return_number]
         );
         if (! $ok) {
             throw new ReturnRefundException('The wallet could not be credited. Nothing was refunded; please try again.', 'payout_failed', 502);
@@ -288,7 +386,7 @@ class ReturnRefundService
                 'initial_balance' => $amount,
                 'current_balance' => $amount,
                 'status' => 'active',
-                'issue_type' => 'refund_credit',
+                'issue_type' => 'Manual',
                 'currency' => 'USD',
                 'message' => 'Refund credit for ' . $return->return_number,
                 'purchased_at' => now(),
@@ -303,24 +401,23 @@ class ReturnRefundService
 
     private static function payGateway(EcommerceReturn $return, float $amount): array
     {
-        $manual = fn (string $why) => new ReturnRefundException($why . ' Send the $' . number_format($amount, 2) . ' refund manually, then confirm it was sent, or choose another refund method.', 'manual_payout_required');
+        $manual = fn (string $why, bool $declined = false) => new ReturnRefundException($why . ' Send the $' . number_format($amount, 2) . ' refund manually, then confirm it was sent, or choose another refund method.', 'manual_payout_required', 422, $declined);
 
         $order = $return->order;
         if (! $order) {
             throw $manual('The original order was not found, so the payment cannot be refunded automatically.');
         }
-        if (! empty($order->metadata['wallet_secondary_method'])) {
-            throw $manual('This order was paid partly from the wallet, so it cannot be refunded to one payment method automatically.');
-        }
         $order->loadMissing('transactions');
-        $meta = is_array($order->metadata) ? $order->metadata : [];
         $ref = OrderPaymentReference::get($order);
 
         if ($ref === '' || str_starts_with($ref, 'test_') || str_starts_with($ref, 'PAYPAL-TEST-')) {
             throw $manual('The original payment has no processor reference that can be refunded automatically.');
         }
 
-        if (str_contains(strtolower((string) $order->payment_method), 'paypal')) {
+        if (str_contains(self::gatewayMethod($order), 'paypal')) {
+            if (! app(PayPalMembershipPaymentService::class)->canRefund()) {
+                throw $manual('PayPal is not configured.');
+            }
             try {
                 $ok = app(PayPalMembershipPaymentService::class)->refund($ref, $amount);
             } catch (\Throwable $e) {
@@ -328,7 +425,7 @@ class ReturnRefundService
                 throw $manual('PayPal did not answer, so it is not known whether the refund went through. Check PayPal first.');
             }
             if (! $ok) {
-                throw $manual('PayPal declined the refund.');
+                throw $manual('PayPal declined the refund.', true);
             }
 
             return ['status' => 'gateway_refunded', 'reference' => 'paypal_refund_' . $ref];
@@ -342,10 +439,11 @@ class ReturnRefundService
             throw $manual('Stripe is not configured.');
         }
 
+        $attempt = (int) (((array) ($return->adjustments ?: []))['refund_attempts'] ?? 0); // a declined try may be repeated
         try {
             $resp = Http::asForm()
                 ->withToken($secret)
-                ->withHeaders(['Idempotency-Key' => 'return_refund_' . $return->id . '_' . (int) round($amount * 100)])
+                ->withHeaders(['Idempotency-Key' => 'return_refund_' . $return->id . '_' . (int) round($amount * 100) . ($attempt ? '_' . $attempt : '')])
                 ->timeout(20)
                 ->post('https://api.stripe.com/v1/refunds', [
                     str_starts_with($ref, 'pi_') ? 'payment_intent' : 'charge' => $ref,
@@ -368,7 +466,10 @@ class ReturnRefundService
         }
 
         Log::warning('Stripe refund failed for ' . $return->return_number, ['error' => $resp->json('error.message')]);
-        throw $manual('Stripe declined the refund' . ($resp->json('error.message') ? ': ' . $resp->json('error.message') : '.'));
+        // A wrong key, too many requests or money that was already sent back is for the team, not a refused refund.
+        $declined = $resp->successful() ? in_array($resp->json('status'), ['failed', 'canceled'], true)
+            : in_array($resp->status(), [400, 402, 404], true) && $resp->json('error.code') !== 'charge_already_refunded';
+        throw $manual('Stripe declined the refund' . ($resp->json('error.message') ? ': ' . $resp->json('error.message') : '.'), $declined);
     }
 
     private static function markUnknown(EcommerceReturn $return, string $gateway, string $error): void

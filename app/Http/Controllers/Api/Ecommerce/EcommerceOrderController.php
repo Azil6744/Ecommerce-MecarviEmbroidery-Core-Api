@@ -59,7 +59,7 @@ class EcommerceOrderController extends Controller
             } elseif ($status === 'completed') {
                 $query->whereIn('status', self::DONE_STATUSES);
             } elseif ($status === 'shipped') {
-                $query->whereIn('status', ['shipped', 'in_transit', 'out_for_delivery', 'delivery_exception', 'returned_to_sender', 'partially_fulfilled']);
+                $query->whereIn('status', ['shipped', 'in_transit', 'out_for_delivery', 'delivery_exception', 'returned_to_sender', 'returned_to_sender_received', 'partially_fulfilled']);
             } elseif ($status === 'pending') {
                 $query->whereIn('status', ['pending', 'payment_pending']);
             } elseif ($status === 'refunded') {
@@ -277,6 +277,10 @@ class EcommerceOrderController extends Controller
         );
 
         app(EmailNotificationService::class)->sendOrderEvent('order_cancelled', $result->fresh('items'));
+        // Money that went back at once. What was paid by card is told when our team sends it.
+        if (! \App\Models\EcommerceReturn::where('order_id', $result->id)->where('claim_type', 'order_cancellation')->exists()) {
+            \App\Services\RefundEmails::cancelled($result->fresh());
+        }
 
         return response()->json([
             'success' => true,

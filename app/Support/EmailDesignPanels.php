@@ -70,6 +70,9 @@ trait EmailDesignPanels
             if ($name = $o['pictures'][$i] ?? null) {
                 $inner = '<table role="presentation" cellspacing="0" cellpadding="0"' . (! empty($o['center']) ? ' align="center"' : '') . '><tr><td style="padding-right:12px;">' . $this->img($name) . '</td><td>' . $inner . '</td></tr></table>';
             }
+            if (isset($o['boxes'][$i])) {
+                $inner = $this->table($this->cell($inner, 'padding:7px 8px 8px 10px;border-radius:7px;', $o['boxes'][$i]));
+            }
             $html .= '<td class="st lft' . ($i ? ' gap' : '') . ' even" width="' . $width . '%" valign="' . ($o['valign'] ?? 'middle') . '" style="padding:0 6px 0 ' . ($i && empty($o['center']) ? '18px' : ($i ? '6px' : '0')) . ';' . ($i ? 'border-left:1px solid #' . ($o['line'] ?? 'b9c0c9') . ';' : '') . (! empty($o['center']) ? 'text-align:center;' : '') . '">' . $inner . '</td>';
         }
 
@@ -96,7 +99,7 @@ trait EmailDesignPanels
         }
         $list = function (array $lines) use ($o) {
             return implode('', array_map(fn ($l) => ($pill = $this->pillOf($l, $o)) ? '<div style="padding-top:5px;">' . $pill . '</div>' : (! empty($o['stacked'])
-                ? $this->text($this->named($l), 17, true, '000000', 22) . $this->text($l['value'])
+                ? $this->text($this->named($l), 17, true, '000000', 22, 'padding-top:4px;') . $this->text($l['value'], 17, isset(array_intersect_key($o['teal'] ?? [], array_flip($l['variables']))['status']), ($o['teal'] ?? [])[$l['variables'][0] ?? ''] ?? '111111')
                 : $this->text(($tint = array_values(array_intersect_key($o['teal'] ?? [], array_flip($l['variables'])))) ? $this->said(['value' => '<strong style="color:#' . $tint[0] . ';">' . $l['value'] . '</strong>'] + $l) : $this->said($l, ! empty($o['bold_value']), $o['ink'] ?? '000000'), 17, false, in_array('created_role', $l['variables'], true) ? '777b84' : ($o['ink'] ?? '111111'), $o['height'] ?? 25, 'word-break:break-word;')), $lines));
         };
         if (! $a || ! $b) {
@@ -141,7 +144,7 @@ trait EmailDesignPanels
     /** Plain sentences and "Label: value" lines. */
     private function drawLines(array $lines, array $o): string
     {
-        return $this->row($this->text(implode('<br>', array_map(fn ($l) => empty($o['plain']) ? $this->said($l) : ($l['label'] !== '' ? $this->named($l) . ' ' : '') . $l['value'], $lines)), 17, false, '111111', 23), "6px {$this->t['text']}px 7px");
+        return $this->row($this->text(implode('<br>', array_map(fn ($l) => empty($o['plain']) ? $this->said($l) : ($l['label'] !== '' ? $this->named($l) . ' ' : '') . $l['value'], $lines)), 17, false, '111111', 23, ! empty($o['italic']) ? 'font-style:italic;' : ''), "6px {$this->t['text']}px 7px");
     }
 
     private function drawFacts(array $lines, array $o): string

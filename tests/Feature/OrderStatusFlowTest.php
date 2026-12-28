@@ -113,7 +113,7 @@ class OrderStatusFlowTest extends TestCase
 
         $options = fn () => collect($this->actAs($admin)->getJson("/api/ecommerce/admin/orders/{$order->id}")->json('data.order.status_options'))->pluck('value')->all();
         // Every status can be chosen; the admin decides the order of steps.
-        $this->assertCount(22, $options()); // all 21 statuses (Pending is automatic) + Order Verification
+        $this->assertCount(23, $options()); // all 22 statuses (Pending is automatic) + Order Verification
         $this->assertContains('completed', $options());
         $this->to($admin, $order, 'processing')->assertStatus(422); // details required
         $this->to($admin, $order, 'pending', $note)->assertStatus(422); // never chosen by hand
@@ -229,8 +229,8 @@ class OrderStatusFlowTest extends TestCase
         $pickup = $this->order($customer, 'preparing_for_shipment', ['shipping_method' => 'Store Pickup']);
         $opts = fn ($o) => collect($this->actAs($admin)->getJson("/api/ecommerce/admin/orders/{$o->id}")->json('data.order.status_options'))->pluck('value')->all();
 
-        $this->assertCount(21, $opts($local));
-        $this->assertCount(21, $opts($pickup));
+        $this->assertCount(22, $opts($local));
+        $this->assertCount(22, $opts($pickup));
         $this->to($admin, $pickup, 'ready_for_pickup', ['note' => 'At the counter'])->assertOk();
         $this->to($admin, $pickup, 'picked_up', ['note' => 'Collected by the customer'])->assertOk();
         $this->to($admin, $pickup, 'completed', ['note' => 'Done'])->assertOk();

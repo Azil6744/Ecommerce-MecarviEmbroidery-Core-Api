@@ -160,7 +160,7 @@ class OrderModuleTest extends TestCase
     {
         $admin = $this->user('super_admin');
         $visa = $this->order($this->user(), 'completed', ['metadata' => ['card_brand' => 'Visa', 'card_last_four' => '4242'], 'shipping_method' => 'Express Delivery']);
-        $this->order($this->user(), 'completed', ['customer_name' => 'Bob', 'payment_status' => 'unpaid', 'payment_method' => 'paypal', 'total_amount' => 500]);
+        $this->order($this->user(), 'completed', ['customer_name' => 'Bob', 'customer_email' => 'bob@example.test', 'payment_status' => 'unpaid', 'payment_method' => 'paypal', 'total_amount' => 500]);
         $list = fn (string $q) => collect($this->actAs($admin)->getJson("/api/ecommerce/admin/orders?{$q}")->assertOk()->json('data.data') ?? $this->actAs($admin)->getJson("/api/ecommerce/admin/orders?{$q}")->json('data'));
         $this->assertCount(1, $list('search=ANN'));
         $this->assertCount(2, $list('search=navy'));

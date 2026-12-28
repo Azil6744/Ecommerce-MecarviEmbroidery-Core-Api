@@ -176,6 +176,9 @@ class SalesDocumentController extends Controller
     {
         $type = $request->query('type');
         $search = trim((string) $request->query('search', ''));
+        if ($request->boolean('invoiced')) {
+            return response()->json(['success' => true, 'data' => $this->invoicedCustomers($type === 'business' ? 'business' : 'customer', $search)]);
+        }
         $like = DB::getDriverName() === 'pgsql' ? 'ILIKE' : 'LIKE';
         $term = '%' . str_replace(['%', '_'], ['\%', '\_'], $search) . '%';
 
@@ -222,16 +225,95 @@ class SalesDocumentController extends Controller
         ]);
     }
 
-    /** A customer's completed (paid) invoices for the credit memo "Invoice Number" select. Unpaid / partly paid ones are left out. */
-    public function customerInvoices($userId)
+    /**
+     * Everyone we created an invoice for (Issue Credit Memo), including customers typed in by hand who have
+     * no account. Contact details are the ones on their latest invoice.
+     */
+    private function invoicedCustomers(string $type, string $search): array
     {
-        $invoices = SalesDocument::query()
-            ->where('type', 'invoice')
-            ->where('user_id', (int) $userId)
-            ->whereIn('status', CreditMemoEligibilityService::COMPLETED)
-            ->orderByDesc('id')
-            ->limit(100)
-            ->get();
+        $invoices = SalesDocument::query()->where('type', 'invoice')->orderByDesc('id')->get(['id', 'user_id', 'customer']);
+        $emails = $invoices->map(fn (SalesDocument $d) => $this->invoiceEmail($d))->filter()->unique()->values();
+        $users = User::query()->whereIn('id', $invoices->pluck('user_id')->filter()->unique())->orWhereIn(DB::raw('LOWER(email)'), $emails)->get();
+        $byId = $users->keyBy('id');
+        $byEmail = $users->keyBy(fn (User $u) => strtolower(trim((string) $u->email)));
+
+        $rows = [];
+        foreach ($invoices as $doc) {
+            $email = $this->invoiceEmail($doc);
+            $user = $byId->get($doc->user_id) ?? ($email !== '' ? $byEmail->get($email) : null);
+            if (! $user && $email === '') {
+                continue;
+            }
+            $key = $user ? "u{$user->id}" : $email;
+            if (isset($rows[$key])) {
+                $rows[$key]['invoice_count']++;
+
+                continue;
+            }
+            $c = $doc->customer ?? [];
+            $text = fn (string $k) => trim((string) ($c[$k] ?? ''));
+            $rows[$key] = [
+                'user_id' => $user?->id,
+                'type' => $user ? $this->accountType($user) : $this->invoiceAccountType($c),
+                'business_name' => $text('business_name') === $text('customer_name') ? '' : $text('business_name'),
+                'customer_name' => $text('customer_name') ?: (string) $user?->name,
+                'account_number' => $text('account_number'),
+                'address' => $text('address'),
+                'email' => $user ? (string) $user->email : $text('email'),
+                'phone' => $text('phone'),
+                'fax' => $text('fax'),
+                'invoice_count' => 1,
+            ];
+        }
+
+        $needle = mb_strtolower($search);
+
+        return collect($rows)
+            ->filter(fn ($r) => $r['type'] === $type)
+            ->filter(fn ($r) => $needle === '' || str_contains(mb_strtolower(implode(' ', [$r['customer_name'], $r['business_name'], $r['email'], $r['account_number'], $r['phone']])), $needle))
+            ->sortBy(fn ($r) => mb_strtolower($r['business_name'] ?: $r['customer_name']))
+            ->values()->all();
+    }
+
+    private function invoiceEmail(SalesDocument $doc): string
+    {
+        return strtolower(trim((string) ($doc->customer['email'] ?? '')));
+    }
+
+    /** Kind of a typed-in customer; older invoices did not save it. */
+    private function invoiceAccountType(array $c): string
+    {
+        if (in_array($c['type'] ?? null, ['customer', 'business'], true)) {
+            return $c['type'];
+        }
+        $business = trim((string) ($c['business_name'] ?? ''));
+
+        return $business !== '' && $business !== trim((string) ($c['customer_name'] ?? '')) ? 'business' : 'customer';
+    }
+
+    /** Is this invoice made out to this account, or (no account) to this email address? */
+    private function invoiceBelongsTo(SalesDocument $doc, ?User $user, string $email): bool
+    {
+        if ($user && (int) $doc->user_id === (int) $user->id) {
+            return true;
+        }
+        $email = strtolower(trim($user ? (string) $user->email : $email));
+
+        return $email !== '' && $this->invoiceEmail($doc) === $email
+            && (! $doc->user_id || ! User::query()->whereKey($doc->user_id)->exists());
+    }
+
+    /**
+     * All invoices of a customer for the credit memo "Invoice Number" select (`user_id`, or `email` when the
+     * customer has no account). Only paid ones can be credited; the others are listed with their status.
+     */
+    public function customerInvoices(Request $request)
+    {
+        $user = $request->filled('user_id') ? User::query()->find((int) $request->query('user_id')) : null;
+        $email = (string) $request->query('email', '');
+
+        $invoices = SalesDocument::query()->where('type', 'invoice')->orderByDesc('id')->get()
+            ->filter(fn (SalesDocument $d) => $this->invoiceBelongsTo($d, $user, $email))->values();
 
         return response()->json([
             'success' => true,
@@ -239,7 +321,8 @@ class SalesDocumentController extends Controller
                 'id' => $d->id,
                 'number' => $d->number,
                 'date' => $d->details['invoice_date'] ?? optional($d->created_at)->toDateString(),
-                'status' => 'Paid',
+                'status' => ucfirst((string) $d->status),
+                'creditable' => CreditMemoEligibilityService::isCompleted($d),
                 'total' => round((float) $d->total, 2),
                 'products' => collect($d->items ?? [])->pluck('name')->filter()->values(),
                 'image' => collect($d->items ?? [])->pluck('image')->filter()->first(),
@@ -395,7 +478,7 @@ class SalesDocumentController extends Controller
 
         $dateKeys = $type === 'invoice'
             ? ['invoice_date' => 'Invoice date', 'valid_until' => 'Valid until', 'estimated_completion_date' => 'Estimated completion date']
-            : ['estimate_date' => 'Estimate date', 'payment_due_date' => 'Payment due date'];
+            : ['estimate_date' => 'Estimate date', 'payment_due_date' => 'Payment due date', 'estimated_completion_date' => 'Estimated completion date'];
         foreach ($dateKeys as $k => $label) {
             if (empty($d[$k]) || strtotime((string) $d[$k]) === false) {
                 $errors["details.$k"] = "$label is required.";
@@ -409,7 +492,7 @@ class SalesDocumentController extends Controller
         if (! in_array($d['payment_terms'] ?? '', AdminFormOptions::names('payment_terms', $saved['payment_terms'] ?? null), true)) {
             $errors['details.payment_terms'] = 'Choose the payment terms.';
         }
-        if ($type === 'invoice' && ! in_array($d['fulfillment_method'] ?? '', AdminFormOptions::names('fulfillment_methods', $saved['fulfillment_method'] ?? null), true)) {
+        if (! in_array($d['fulfillment_method'] ?? '', AdminFormOptions::names('fulfillment_methods', $saved['fulfillment_method'] ?? null), true)) {
             $errors['details.fulfillment_method'] = 'Choose the fulfillment method.';
         }
 
@@ -466,14 +549,15 @@ class SalesDocumentController extends Controller
         $d = (array) ($p['details'] ?? []);
 
         $user = ! empty($c['user_id']) ? User::find((int) $c['user_id']) : null;
-        if (! $user) {
+        $email = trim((string) ($c['email'] ?? ''));
+        if (! $user && $email === '') {
             $errors['customer.user_id'] = 'Select a customer.';
         }
         // Locked, so two memos cannot use the same credit.
         $invoice = ! empty($d['invoice_id']) ? SalesDocument::query()->where('type', 'invoice')->lockForUpdate()->find((int) $d['invoice_id']) : null;
         if (! $invoice) {
             $errors['details.invoice_id'] = 'Select the invoice.';
-        } elseif ($user && (int) $invoice->user_id !== (int) $user->id) {
+        } elseif (empty($errors['customer.user_id']) && ! $this->invoiceBelongsTo($invoice, $user, $email)) {
             $errors['details.invoice_id'] = 'This invoice does not belong to the selected customer.';
         } elseif (! CreditMemoEligibilityService::isCompleted($invoice)) {
             $errors['details.invoice_id'] = 'Only completed (paid) invoices can be credited.';
@@ -532,9 +616,10 @@ class SalesDocumentController extends Controller
 
         return [
             'status' => 'issued',
-            'user_id' => $user->id,
+            'user_id' => $user?->id,
             'order_id' => null,
-            'customer' => $this->customerPayload($user),
+            // No account: the customer as typed on the invoice.
+            'customer' => $user ? $this->customerPayload($user) : ['type' => $this->invoiceAccountType($invoice->customer ?? [])] + ($invoice->customer ?? []),
             'details' => [
                 'invoice_id' => $invoice->id,
                 'invoice_number' => $invoice->number,

@@ -1698,7 +1698,7 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
     public function sendOrderEvent(string $eventKey, EcommerceOrder $order, array $extra = [], ?array $channels = null, bool $toAdmin = true, array $options = []): array
     {
         $order->loadMissing(['items', 'pickupLocation']);
-        $payload = array_merge($this->orderData($order), $extra);
+        $payload = array_merge($this->orderData($order), $extra, \App\Support\EmailOrderData::values($eventKey, $order, $extra));
 
         return $this->sendEvent($eventKey, $payload, $order->customer_email, $channels, $toAdmin, $options + ['about' => $order]);
     }
@@ -1854,7 +1854,7 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
             'estimated_delivery' => optional($order->estimated_delivery_at)->format('M j, Y') ?: '',
             'pickup_location_name' => $pickup?->name ?: 'Mecarvi Embroidery Store & Pickup',
             'pickup_address' => $pickup?->address ?: '233 Stray Way Circle, Suite B, McDonough, GA 30253',
-            'pickup_hours' => $pickup?->hours ?: 'Mon-Fri 9:00 AM - 6:00 PM',
+            'pickup_hours' => \App\Support\EmailOrderData::hours($pickup),
             'hold_reason' => $meta['hold_reason'] ?? '',
             'cancellation_reason' => $meta['cancellation_reason'] ?? '',
             'refund_amount' => (float) ($meta['refund_amount'] ?? 0) > 0 ? '$' . number_format((float) $meta['refund_amount'], 2) : '',
@@ -2112,7 +2112,8 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
         }
 
         if ($designed) {
-            return EmailDesigns::render($template->event_key, [
+            $theme = \App\Support\EmailThemeColors::current();
+            $html = EmailDesigns::render($template->event_key, [
                 'heading' => $this->replaceVariables(EmailDesigns::word($template->heading ?: $template->name, $data), $data),
                 'body' => EmailDesigns::word($template->body_text, $data),
                 'button_text' => $buttonText,
@@ -2122,14 +2123,21 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
                 'image' => $imageUrl,
                 'logo' => $logoUrl !== '' && $logoPosition !== 'hidden' ? $headerHtml : '',
                 'hide_logo' => $logoPosition === 'hidden',
-            ], $data, function (string $picture) use ($message, $resolveImageSrc): string {
+            ], $data, function (string $picture) use ($message, $resolveImageSrc, $theme): string {
                 $file = public_path('images/email/' . $picture);
                 if (preg_match('/^[\w-]+\.png$/', $picture) && is_file($file)) {
-                    return $message ? $this->embedPicture($message, $file) : asset('images/email/' . $picture);
+                    $shown = $theme ? $theme->picture($file) : $file;
+                    if ($message) {
+                        return $this->embedPicture($message, $shown);
+                    }
+
+                    return $shown === $file ? asset('images/email/' . $picture) : 'data:image/png;base64,' . base64_encode((string) file_get_contents($shown));
                 }
 
                 return $resolveImageSrc($picture);
             });
+
+            return $theme ? $theme->html($html) : $html;
         }
 
         return '<!doctype html><html><body style="margin:0;background:#f3f4f6;font-family:Arial,Helvetica,sans-serif;color:#111827;">'

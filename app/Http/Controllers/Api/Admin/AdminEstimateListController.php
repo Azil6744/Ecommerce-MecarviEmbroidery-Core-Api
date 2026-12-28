@@ -7,6 +7,7 @@ use App\Models\SalesDocument;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
 
 /**
  * Admin Sales & CRM "Estimate List" (user's mockup, 2026-12-10). Admin panel only.
@@ -106,7 +107,7 @@ class AdminEstimateListController extends Controller
 
     /**
      * Approved estimate -> new unpaid invoice with the same customer, items and charges.
-     * The invoice opens in edit mode so the admin can fill the invoice-only fields (fulfillment, completion date).
+     * The invoice opens in edit mode so the admin can check it; fulfillment and completion date come from the estimate.
      */
     public function convert(Request $request, $id)
     {
@@ -125,7 +126,7 @@ class AdminEstimateListController extends Controller
             'valid_until' => $today->copy()->addDays($this->termDays($terms))->toDateString(),
             'payment_terms' => $terms,
             'source_estimate_number' => $src->number,
-        ];
+        ] + array_filter(array_intersect_key($src->details ?? [], array_flip(['fulfillment_method', 'estimated_completion_date'])));
         $details = SalesDocument::withActivity($details, 'created', 'Invoice created', "Converted from estimate {$src->number}.", $request->user());
 
         $invoice = DB::transaction(function () use ($src, $details, $request) {
@@ -155,7 +156,7 @@ class AdminEstimateListController extends Controller
             return $invoice;
         });
 
-        return response()->json(['success' => true, 'message' => "Invoice {$invoice->number} created from {$src->number}. Add the fulfillment details and save.", 'data' => ['id' => $invoice->id, 'number' => $invoice->number]], 201);
+        return response()->json(['success' => true, 'message' => "Invoice {$invoice->number} created from {$src->number}. Check the fulfillment details and save.", 'data' => ['id' => $invoice->id, 'number' => $invoice->number]], 201);
     }
 
     public function destroy($id)
@@ -209,6 +210,8 @@ class AdminEstimateListController extends Controller
             'due_date' => $due,
             'payment_terms' => $det['payment_terms'] ?? null,
             'fulfillment' => $det['fulfillment_method'] ?? null,
+            'completion_date' => ($det['estimated_completion_date'] ?? '') ?: null,
+            'items' => collect($d->items ?? [])->map(fn ($i) => ['name' => (string) ($i['name'] ?? ''), 'image' => $this->itemImage($i['image'] ?? null)])->values(),
             'converted_invoice' => $det['converted_invoice'] ?? null,
             'can' => [
                 'edit' => $status !== 'approved' && empty($det['converted_invoice']),
@@ -217,6 +220,17 @@ class AdminEstimateListController extends Controller
                 'change_status' => empty($det['converted_invoice']),
             ],
         ];
+    }
+
+    /** Saved item picture. Files of the website's own /images folder were saved with a /storage/ prefix they do not have. */
+    private function itemImage(?string $url): ?string
+    {
+        $url = trim((string) $url);
+        if (preg_match('#/storage/+(images/.+)$#', $url, $m) && ! Storage::disk('public')->exists($m[1])) {
+            return '/' . $m[1];
+        }
+
+        return $url !== '' ? $url : null;
     }
 
     private function termDays(string $terms): int

@@ -27,7 +27,10 @@ final class OrderStatus
     public const IN_TRANSIT = 'in_transit';
     public const PICKED_UP = 'picked_up';
     public const DELIVERY_EXCEPTION = 'delivery_exception';
+    /** The package is on its way back. */
     public const RETURNED_TO_SENDER = 'returned_to_sender';
+    /** The package has arrived back at the shop. */
+    public const RETURN_RECEIVED = 'returned_to_sender_received';
     public const OUT_FOR_DELIVERY = 'out_for_delivery';
     public const DELIVERED = 'delivered';
     public const COMPLETED = 'completed';
@@ -58,6 +61,7 @@ final class OrderStatus
         self::PICKED_UP => 'Picked Up',
         self::DELIVERY_EXCEPTION => 'Delivery Exception',
         self::RETURNED_TO_SENDER => 'Return to Sender',
+        self::RETURN_RECEIVED => 'Returned to Sender',
         self::CANCELLED => 'Cancelled',
     ];
 
@@ -129,7 +133,7 @@ final class OrderStatus
     public const PRODUCTION = [self::IN_PRODUCTION, self::PRODUCTION_COMPLETE, self::QUALITY_CONTROL];
 
     /** Some or all items have left the shop (or are waiting at the counter). */
-    public const FULFILLMENT = [self::PREPARING, self::PARTIALLY_FULFILLED, self::SHIPPED, self::IN_TRANSIT, self::OUT_FOR_DELIVERY, self::DELIVERY_EXCEPTION, self::RETURNED_TO_SENDER, self::READY_FOR_PICKUP, self::PICKED_UP];
+    public const FULFILLMENT = [self::PREPARING, self::PARTIALLY_FULFILLED, self::SHIPPED, self::IN_TRANSIT, self::OUT_FOR_DELIVERY, self::DELIVERY_EXCEPTION, self::RETURNED_TO_SENDER, self::RETURN_RECEIVED, self::READY_FOR_PICKUP, self::PICKED_UP];
 
     /** Something has already been handed over, so the order can no longer be held or cancelled. */
     public const HANDED_OVER = [self::PARTIALLY_FULFILLED, self::SHIPPED, self::IN_TRANSIT, self::OUT_FOR_DELIVERY, self::DELIVERY_EXCEPTION, self::DELIVERED, self::PICKED_UP, self::COMPLETED];
@@ -155,7 +159,8 @@ final class OrderStatus
         // The carrier or driver could not deliver: try again, or the package comes back.
         self::DELIVERY_EXCEPTION => [self::IN_TRANSIT, self::OUT_FOR_DELIVERY, self::DELIVERED, self::RETURNED_TO_SENDER],
         // Back at the shop: prepare it again (and ship it again), or cancel and refund.
-        self::RETURNED_TO_SENDER => [self::PREPARING, self::CANCELLED],
+        self::RETURNED_TO_SENDER => [self::RETURN_RECEIVED, self::PREPARING, self::CANCELLED],
+        self::RETURN_RECEIVED => [self::PREPARING, self::CANCELLED],
         self::READY_FOR_PICKUP => [self::PICKED_UP],
         self::PICKED_UP => [self::COMPLETED],
         self::DELIVERED => [self::COMPLETED],
@@ -169,6 +174,7 @@ final class OrderStatus
         self::DELIVERED => ['shipping', 'local_delivery'],
         self::DELIVERY_EXCEPTION => ['shipping', 'local_delivery'],
         self::RETURNED_TO_SENDER => ['shipping', 'local_delivery'],
+        self::RETURN_RECEIVED => ['shipping', 'local_delivery'],
         self::READY_FOR_PICKUP => ['pickup'],
         self::PICKED_UP => ['pickup'],
     ];

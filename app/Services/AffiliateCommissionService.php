@@ -509,7 +509,9 @@ class AffiliateCommissionService
             ->where('referred_id', $referredId)
             ->where('source_type', self::SOURCE_SIGNUP)
             ->whereIn('status', ['pending', 'approved'])
-            ->update(['status' => 'void', 'decline_reason' => 'Referred purchase voided', 'declined_at' => now()]);
+            ->get()
+            // One by one, so the affiliate is told about it.
+            ->each(fn ($reward) => $reward->update(['status' => 'void', 'decline_reason' => 'Referred purchase voided', 'declined_at' => now()]));
 
         EcommerceReferral::where('referrer_id', $referrerId)
             ->where('referred_id', $referredId)

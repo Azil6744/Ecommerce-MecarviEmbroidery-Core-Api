@@ -117,6 +117,9 @@ class CheckoutController extends Controller
             'gift_message' => 'nullable|string',
             'gift_card_codes' => 'nullable|array',
             'gift_card_codes.*' => 'string',
+            // Optional, code => the most to take from that card ("use full balance" switched off).
+            'gift_card_amounts' => 'nullable|array',
+            'gift_card_amounts.*' => 'numeric|min:0',
             'voucher_codes' => 'nullable|array',
             'voucher_codes.*' => 'string',
             'redemption_channel' => 'nullable|in:online,pos',
@@ -622,6 +625,8 @@ class CheckoutController extends Controller
             $giftCardPlan = [];
 
             if (!empty($giftCardCodes)) {
+                $limitsById = [];
+                $giftCardLimits = array_change_key_case($validated['gift_card_amounts'] ?? [], CASE_UPPER);
                 foreach (array_values(array_unique(array_map(fn ($c) => strtoupper(trim((string) $c)), $giftCardCodes))) as $code) {
                     $giftCard = EcommerceGiftCard::whereRaw('UPPER(code) = ?', [$code])->first();
 
@@ -634,12 +639,15 @@ class CheckoutController extends Controller
                     }
 
                     $giftCardsToRedeem[] = $giftCard;
+                    if (isset($giftCardLimits[$code])) {
+                        $limitsById[$giftCard->id] = $giftCardLimits[$code];
+                    }
                 }
 
                 // Status, expiry, balance and the Gift Card Settings limits (minimum
                 // balance, max per redemption, one-card rule, partial redemption).
                 try {
-                    $planned = \App\Services\GiftCardRedemptionService::plan($giftCardsToRedeem, $totalAmount);
+                    $planned = \App\Services\GiftCardRedemptionService::plan($giftCardsToRedeem, $totalAmount, null, $limitsById);
                 } catch (\RuntimeException $planError) {
                     DB::rollBack();
                     return response()->json(['success' => false, 'message' => $planError->getMessage()], 400);

@@ -12,6 +12,7 @@ use App\Services\ReturnNotificationService;
 use App\Services\VaultEmails;
 use App\Services\VoucherService;
 use App\Support\CustomerEmailTriggers as Emails;
+use App\Support\EmailOrderData;
 use Carbon\Carbon;
 use Illuminate\Console\Command;
 use Illuminate\Database\Eloquent\Builder;
@@ -31,8 +32,8 @@ class SendEmailReminders extends Command
     /** Days before the deadline. */
     private const BEFORE = ['proof' => 1, 'return' => 3, 'gift_card' => 14, 'credit' => 7, 'invoice' => 3, 'estimate' => 3, 'contract' => 30];
 
-    private const PICKUP_REMINDER_DAYS = 3;
-    private const PICKUP_OVERDUE_DAYS = 10;
+    private const PICKUP_REMINDER_DAYS = 3; // before the pickup deadline
+    private const PICKUP_OVERDUE_DAYS = 3; // after it
     private const REVIEW_AFTER_DAYS = 7;
     private const NO_ANSWER_DAYS = 3;
     private const CONTRACT_SIGN_DAYS = 5;
@@ -97,15 +98,16 @@ class SendEmailReminders extends Command
     private function pickups(): void
     {
         Models\EcommerceOrder::with(['items', 'pickupLocation'])->where('status', 'ready_for_pickup')->get()->each(function ($o) {
-            $since = $o->statusEvents()->where('status', 'ready_for_pickup')->max('created_at') ?: $o->updated_at;
-            $days = (int) Carbon::parse($since)->diffInDays(now());
+            $ready = EmailOrderData::readySince($o);
+            $left = (int) Carbon::today($ready->getTimezone())->diffInDays(EmailOrderData::pickupDeadline($o), false);
             $event = match (true) {
-                $days >= self::PICKUP_OVERDUE_DAYS && $days < self::PICKUP_OVERDUE_DAYS + self::LATE_DAYS => 'order_pickup_overdue',
-                $days >= self::PICKUP_REMINDER_DAYS && $days < self::PICKUP_OVERDUE_DAYS => 'order_pickup_reminder',
+                $left <= -self::PICKUP_OVERDUE_DAYS && $left > -self::PICKUP_OVERDUE_DAYS - self::LATE_DAYS => 'order_pickup_overdue',
+                // Not on the day the customer was told that the order is ready.
+                $left >= 0 && $left <= self::PICKUP_REMINDER_DAYS && $ready->lt(now()->subHours(20)) => 'order_pickup_reminder',
                 default => null,
             };
             if ($event) {
-                $this->mail()->sendOrderEvent($event, $o, ['ready_since' => Emails::day($since)], null, true, ['once' => "order-{$o->id}"]);
+                $this->mail()->sendOrderEvent($event, $o, [], null, true, ['once' => "order-{$o->id}-" . $ready->toDateString()]);
             }
         });
     }

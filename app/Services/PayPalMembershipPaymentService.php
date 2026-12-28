@@ -155,6 +155,11 @@ class PayPalMembershipPaymentService
     }
 
     /** Refund a captured PayPal sale (used when the membership change fails after payment). */
+    public function canRefund(): bool
+    {
+        return $this->gateway() !== null;
+    }
+
     public function refund(string $saleReference, float $amount): bool
     {
         if (str_starts_with($saleReference, 'PAYPAL-TEST-')) {

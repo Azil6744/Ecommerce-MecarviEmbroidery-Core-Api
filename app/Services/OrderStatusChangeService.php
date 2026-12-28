@@ -217,6 +217,8 @@ class OrderStatusChangeService
                 'timezone' => ['nullable', 'string', 'max:10'],
                 'delivered_by' => ['required', 'string', 'max:120'],
                 'tracking_number' => ['nullable', 'string', 'max:120'],
+                'signed_by' => ['nullable', 'string', 'max:120'],
+                'packages_delivered' => ['nullable', 'integer', 'min:1', 'max:21'],
                 'delivery_confirmation' => ['required', Rule::in(['confirmed', 'issue'])],
                 'delivery_notes' => ['nullable', 'string', 'max:1000'],
                 'proof' => $file,
@@ -295,6 +297,13 @@ class OrderStatusChangeService
             'ship_from' => ['required', 'string', 'max:500'],
             'ship_to' => ['required', 'string', 'max:1000'],
             'handover' => ['nullable', Rule::in(['courier_pickup', 'drop_off'])],
+            // Every further package of the order; the first one is the tracking number above.
+            'more_tracking_numbers' => ['nullable', 'array', 'max:20'],
+            'more_tracking_numbers.*' => ['string', 'max:120', 'distinct'],
+            'signature_required' => ['nullable', 'boolean'],
+            'window_from' => ['nullable', 'required_with:window_to', 'date_format:H:i'],
+            'window_to' => ['nullable', 'required_with:window_from', 'date_format:H:i', 'after:window_from'],
+            'items_shipped' => ['nullable', 'integer', 'min:1'],
             'notify_customer' => ['nullable', 'boolean'],
             'notify_delivery' => ['nullable', 'boolean'],
             'notify_channels' => ['nullable', 'array'],
@@ -313,7 +322,18 @@ class OrderStatusChangeService
     public static function trackingUpdate(EcommerceOrder $order, array $data, array $audit, string $status): array
     {
         $url = ($data['tracking_url'] ?? null) ?: self::carrierUrl($data['tracking_carrier'], $data['tracking_number']);
+        $items = (int) $order->items()->sum('quantity');
+        if (! empty($data['items_shipped']) && (int) $data['items_shipped'] > $items) {
+            throw new OrderRuleException('This order has ' . $items . ' ' . ($items === 1 ? 'item' : 'items') . '. Enter that number or less in Items Shipped.');
+        }
+        $before = (array) (((array) ($order->metadata ?? []))['shipment'] ?? []);
+        $keep = fn (string $key) => array_key_exists($key, $data) ? $data[$key] : ($before[$key] ?? null);
         $shipment = [
+            'more_tracking_numbers' => array_values(array_diff(array_filter(array_map('trim', (array) $keep('more_tracking_numbers'))), [$data['tracking_number']])),
+            'signature_required' => $keep('signature_required') === null ? null : (bool) $keep('signature_required'),
+            'window_from' => $keep('window_from'),
+            'window_to' => $keep('window_to'),
+            'items_shipped' => $keep('items_shipped') ? (int) $keep('items_shipped') : null,
             'carrier' => $data['tracking_carrier'],
             'tracking_number' => $data['tracking_number'],
             'tracking_url' => $url,
@@ -443,20 +463,24 @@ class OrderStatusChangeService
             $update['shipped_at'] = now();
         }
         // Later shipping steps follow the choices made in the Tracking Details form.
-        if (! $tracked && in_array($to, [OrderStatus::IN_TRANSIT, OrderStatus::OUT_FOR_DELIVERY, OrderStatus::DELIVERY_EXCEPTION, OrderStatus::RETURNED_TO_SENDER], true)) {
+        if (! $tracked && in_array($to, [OrderStatus::IN_TRANSIT, OrderStatus::OUT_FOR_DELIVERY, OrderStatus::DELIVERY_EXCEPTION, OrderStatus::RETURNED_TO_SENDER, OrderStatus::RETURN_RECEIVED], true)) {
             $channels = self::shipmentChannels(((array) ($order->metadata ?? []))['shipment'] ?? null, 'notify_customer');
         }
         if (in_array($to, [OrderStatus::PICKED_UP, OrderStatus::COMPLETED], true) && ! $order->delivered_at && OrderStatus::fulfillmentMethod($order) === 'pickup') {
             $update['delivered_at'] = now(); // handed over at the counter
         }
 
+        $dateBefore = $order->estimated_delivery_at?->copy();
         DB::transaction(function () use ($order, $from, $to, $update, $data, $actor, $attachment) {
             $order->update($update);
             $this->releaseLoyalty($order, $from);
             $this->record($order, $from, $to, OrderStatus::label($to), $data['note'], $actor, $attachment);
         });
         if ($channels !== []) {
-            $this->notify($order, $to, $data['note'], $channels);
+            $this->notify($order, $to, $data['note'], $channels, null, null, ['return_estimate_at' => $data['estimated_delivery_at'] ?? null]);
+            if (in_array($to, [OrderStatus::IN_PRODUCTION, OrderStatus::OUT_FOR_DELIVERY, OrderStatus::IN_TRANSIT], true) && self::isLater($order->estimated_delivery_at, $dateBefore)) {
+                $this->notify($order, $to, $data['note'], $channels, null, self::delayEvent($to), ['original_estimate_at' => $dateBefore]);
+            }
         }
 
         return ['order' => $order, 'message' => 'Order status updated to ' . OrderStatus::label($to) . '.'];
@@ -478,6 +502,8 @@ class OrderStatusChangeService
             'delivered_at' => $deliveredAt->toIso8601String(),
             'delivered_by' => $data['delivered_by'],
             'tracking_number' => $data['tracking_number'] ?? $order->tracking_number,
+            'signed_by' => ($data['signed_by'] ?? null) ?: null,
+            'packages_delivered' => isset($data['packages_delivered']) ? (int) $data['packages_delivered'] : null,
             'confirmation' => $data['delivery_confirmation'],
             'notes' => $data['delivery_notes'] ?? null,
             'proof' => $proof,
@@ -622,13 +648,24 @@ class OrderStatusChangeService
         });
         if ($release['notify']) {
             // A later date is a delay, and the customer is told so.
-            $later = $dateBefore && $release['revised_delivery_date'] && \Illuminate\Support\Carbon::parse($release['revised_delivery_date'])->startOfDay()->gt($dateBefore);
-            $delayed = ! $later ? null : (in_array($to, OrderStatus::HANDED_OVER, true) ? 'order_delivery_delayed' : 'order_delayed');
+            $delayed = $release['revised_delivery_date'] && self::isLater($release['revised_delivery_date'], $dateBefore) ? self::delayEvent($to) : null;
             $this->notify($order, $to, $release['details'] . ($release['revised_delivery_date']
-                ? ' New estimated delivery: ' . \Illuminate\Support\Carbon::parse($release['revised_delivery_date'])->format('M d, Y') . '.' : ''), $release['notify'], 'Hold Released – ' . OrderStatus::label($to), $delayed);
+                ? ' New estimated delivery: ' . \Illuminate\Support\Carbon::parse($release['revised_delivery_date'])->format('M d, Y') . '.' : ''), $release['notify'], 'Hold Released – ' . OrderStatus::label($to), $delayed,
+                ['original_estimate_at' => $dateBefore, 'revised_estimate_at' => $release['revised_delivery_date'], 'delay_reason' => $release['details']]);
         }
 
         return ['order' => $order, 'message' => 'Hold released. The order is ' . OrderStatus::label($to) . ' again.'];
+    }
+
+    public static function isLater($date, $before): bool
+    {
+        return $date && $before && \Illuminate\Support\Carbon::parse($date)->startOfDay()->gt($before);
+    }
+
+    /** The email for a later date: on its way to the customer, or still with us. */
+    private static function delayEvent(string $status): string
+    {
+        return in_array($status, OrderStatus::HANDED_OVER, true) ? 'order_delivery_delayed' : 'order_delayed';
     }
 
     private function cancel(EcommerceOrder $order, string $from, array $data, array $audit, Request $request, User $actor): array
@@ -655,6 +692,7 @@ class OrderStatusChangeService
             'refund_method_label' => $method ? self::methodLabel($order, $method) : null,
             'refund_amount' => $amount,
             'refund_status' => $refund['status'],
+            'refund_sent' => $refund['sent'] ?? null,
             'refund_reference' => $refund['reference'],
             'refund_request' => $refund['record'],
             'notify' => self::channels($data),
@@ -678,6 +716,8 @@ class OrderStatusChangeService
             $update = ['status' => OrderStatus::CANCELLED, 'metadata' => $meta];
             if ($refund['status'] === 'refunded') {
                 $update['payment_status'] = $amount >= (float) $order->total_amount - 0.009 ? 'refunded' : 'partially_refunded';
+            } elseif (! empty($refund['sent'])) {
+                $update['payment_status'] = 'partially_refunded'; // the processor refused the rest
             }
             $order->update($update);
             $this->releaseResources($order, 'order cancelled by admin', $actor);
@@ -687,6 +727,14 @@ class OrderStatusChangeService
         });
 
         $this->notify($order, OrderStatus::CANCELLED, $cancellation['reason'] . '. ' . $cancellation['description'], $cancellation['notify']);
+        // The refund has its own email. A refund that still waits for our team is told when it is sent.
+        $return = $refund['return'] ?? null;
+        match (true) {
+            $refund['status'] === 'refunded' => RefundEmails::issued($return->fresh(['order', 'user'])),
+            ! empty($refund['declined']) => RefundEmails::failed($return->fresh(['order', 'user']), $method, $amount),
+            $refund['status'] === 'none' => RefundEmails::cancelled($order->fresh()),
+            default => null,
+        };
 
         return ['order' => $order, 'message' => 'Order cancelled.' . ($refund['message'] ? ' ' . $refund['message'] : '')];
     }
@@ -720,6 +768,7 @@ class OrderStatusChangeService
                 $meta['cancellation_details'] = $details;
                 $meta['cancelled_at'] = now()->toIso8601String();
                 $meta['cancelled_by'] = 'customer';
+                $meta['refund_reference'] = RefundEmails::newNumber(); // one number in every email about this refund
                 $order->update(['status' => OrderStatus::CANCELLED, 'metadata' => $meta]);
                 $this->releaseResources($order, 'order cancelled by customer', $customer);
                 $this->record($order, $from, OrderStatus::CANCELLED, 'Order cancelled: ' . $reason, $details, $customer);
@@ -758,7 +807,7 @@ class OrderStatusChangeService
     private function cancellationRefundRequest(EcommerceOrder $order, float $amount, string $reason, ?string $details, User $customer): EcommerceReturn
     {
         return EcommerceReturn::create([
-            'return_number' => self::refundNumber(),
+            'return_number' => ((array) $order->metadata)['refund_reference'] ?? RefundEmails::newNumber(),
             'user_id' => $order->user_id ?: $customer->id,
             'order_id' => $order->id,
             'order_number' => $order->order_number,
@@ -799,7 +848,7 @@ class OrderStatusChangeService
     private function refund(EcommerceOrder $order, float $amount, string $method, array $data, User $actor): array
     {
         $record = EcommerceReturn::create([
-            'return_number' => self::refundNumber(),
+            'return_number' => RefundEmails::newNumber(),
             'user_id' => $order->user_id,
             'order_id' => $order->id,
             'order_number' => $order->order_number,
@@ -830,13 +879,19 @@ class OrderStatusChangeService
         };
 
         try {
-            $payout = ReturnRefundService::payout($record->load('order', 'user'), $type, $amount, false, null);
+            $split = ['gift_card' => 0.0, 'voucher' => 0.0, 'other' => $amount]; // gift cards and vouchers go back in releaseResources()
+            $payout = ReturnRefundService::send($record->load('order', 'user'), $type, ['amount' => $amount, 'method' => self::REFUND_METHODS[$method], 'split' => $split], false, null);
         } catch (ReturnRefundException $e) {
-            if ($e->getCode() === 'manual_payout_required' || ($e->code ?? null) === 'manual_payout_required' || str_contains($e->getMessage(), 'manually') || str_contains($e->getMessage(), 'confirm it was sent')) {
+            // A part that already went out must never be forgotten: the request then stays open as well.
+            $sent = (array) (((array) $record->fresh()->adjustments)['refund_partial'] ?? []);
+            if ($e->errorCode === 'manual_payout_required' || $e->declined || ! empty($sent['sent'])) {
                 $record->update(['return_status_detail' => 'Refund to be sent by hand: ' . $e->getMessage()]);
 
                 return [
                     'status' => 'pending',
+                    'return' => $record,
+                    'declined' => $e->declined,
+                    'sent' => (empty($sent['sent']['wallet']) ? 0 : (float) $sent['shares']['wallet']) + (empty($sent['sent']['gateway']) ? 0 : (float) $sent['shares']['gateway']),
                     'record' => $record->return_number,
                     'reference' => null,
                     'message' => 'The refund of $' . number_format($amount, 2) . ' could not be sent automatically and is waiting in Refund Requests (' . $record->return_number . ').',
@@ -854,21 +909,12 @@ class OrderStatusChangeService
             'return_status' => 'Refunded',
             'return_status_detail' => 'Refund for an order cancelled by our team was sent.',
             'refunded_at' => now(),
-            'adjustments' => array_merge((array) ($record->fresh()->adjustments ?: []), [
-                'refund_payout' => ['amount' => $amount, 'method' => self::REFUND_METHODS[$method], 'status' => $payout['status'], 'reference' => $payout['reference'], 'at' => now()->toIso8601String(), 'split' => ['gift_card' => 0, 'voucher' => 0, 'other' => $amount]],
+            'adjustments' => array_merge(array_diff_key((array) ($record->fresh()->adjustments ?: []), ['refund_partial' => 1, 'refund_attempts' => 1]), [
+                'refund_payout' => ['amount' => $amount, 'method' => self::REFUND_METHODS[$method], 'status' => $payout['status'], 'reference' => $payout['reference'], 'shares' => $payout['shares'], 'at' => now()->toIso8601String(), 'split' => $split],
             ]),
         ]);
 
-        return ['status' => 'refunded', 'record' => $record->return_number, 'reference' => $payout['reference'], 'message' => '$' . number_format($amount, 2) . ' was refunded.'];
-    }
-
-    private static function refundNumber(): string
-    {
-        do {
-            $number = '#RFN-' . now()->format('Y') . '-' . sprintf('%05d', random_int(1, 99999));
-        } while (EcommerceReturn::where('return_number', $number)->exists());
-
-        return $number;
+        return ['status' => 'refunded', 'return' => $record, 'record' => $record->return_number, 'reference' => $payout['reference'], 'message' => '$' . number_format($amount, 2) . ' was refunded.'];
     }
 
     /** Stock, donations, gift cards, vouchers and points of a cancelled order go back once. */
@@ -900,7 +946,13 @@ class OrderStatusChangeService
             'refund_reason' => ucfirst($why),
         ]);
         $order->transactions()->update(['status' => 'refunded']);
-        OrderTenderRefundService::restoreAll($order, $why, $actor?->id, $actor?->name ?? 'Admin');
+        $order->refresh();
+        $gift = OrderTenderRefundService::restoreGiftCards($order, null, $why, $actor?->id);
+        $vouchers = OrderTenderRefundService::issueRefundVouchers($order, null, $why, $actor?->id, $actor?->name ?? 'Admin')['vouchers'];
+        $order->refresh();
+        if ($gift > 0 || $vouchers) { // for the refund email
+            $order->update(['metadata' => array_merge((array) $order->metadata, ['cancel_refund_parts' => ['gift_card' => $gift, 'vouchers' => $vouchers]])]);
+        }
 
         if ($order->user_id) {
             try {
@@ -951,12 +1003,13 @@ class OrderStatusChangeService
         return ($hold['reason'] ?? '') === 'Awaiting Artwork / Design Changes' || ($hold['next_action'] ?? '') === 'Awaiting Artwork';
     }
 
-    private function notify(EcommerceOrder $order, string $to, ?string $reason, ?array $channels = null, ?string $statusLabel = null, ?string $emailKey = null): void
+    private function notify(EcommerceOrder $order, string $to, ?string $reason, ?array $channels = null, ?string $statusLabel = null, ?string $emailKey = null, array $values = []): void
     {
         $event = match ($to) {
             OrderStatus::PROCESSING => 'order_processing',
             OrderStatus::CONFIRMED => 'order_confirmed',
             OrderStatus::IN_PRODUCTION => 'order_in_production',
+            OrderStatus::PRODUCTION_COMPLETE => 'order_production_completed',
             OrderStatus::PROOF_REQUIRED => 'order_proof_required',
             OrderStatus::SHIPPED => 'order_shipped',
             OrderStatus::OUT_FOR_DELIVERY => 'order_out_for_delivery',
@@ -964,7 +1017,8 @@ class OrderStatusChangeService
             OrderStatus::READY_FOR_PICKUP => 'order_ready_for_pickup',
             OrderStatus::PICKED_UP => 'order_picked_up',
             OrderStatus::DELIVERY_EXCEPTION => 'order_delivery_failed',
-            OrderStatus::RETURNED_TO_SENDER => 'order_returned_to_sender',
+            OrderStatus::RETURNED_TO_SENDER => 'order_returning_to_sender',
+            OrderStatus::RETURN_RECEIVED => 'order_returned_to_sender',
             OrderStatus::ON_HOLD => self::awaitsArtwork($order) ? 'order_artwork_required' : 'order_on_hold',
             OrderStatus::CANCELLED => $this->cancellationRequested ? 'order_cancellation_approved' : 'order_cancelled',
             default => 'order_status_changed',
@@ -973,13 +1027,12 @@ class OrderStatusChangeService
             $event = $emailKey ?: 'order_status_changed';
         }
         try {
-            app(EmailNotificationService::class)->sendOrderEvent($event, $order->fresh(['items', 'pickupLocation']), [
+            app(EmailNotificationService::class)->sendOrderEvent($event, $order->fresh(['items', 'pickupLocation']), $values + [
                 'order_status' => $statusLabel ?: OrderStatus::label($to),
                 'reason' => $reason ?: OrderStatus::label($to),
                 'status_note' => $reason,
                 'hold_reason' => $reason,
                 'artwork_notes' => $reason,
-                'picked_up_at' => now()->format('M j, Y'),
                 'delay_reason' => $reason,
                 'cancellation_reason' => $reason,
                 'proof_url' => rtrim((string) (config('services.user_panel.url') ?: url('/')), '/') . '/order-proof',

@@ -230,6 +230,8 @@ class OrderStatusService
             'delivered_at' => $d['delivered_at'] ?? null,
             'delivered_by' => $d['delivered_by'] ?? null,
             'tracking_number' => $d['tracking_number'] ?? null,
+            'signed_by' => $d['signed_by'] ?? null,
+            'packages_delivered' => $d['packages_delivered'] ?? null,
             'confirmation' => $d['confirmation'] ?? 'confirmed',
             'notes' => $d['notes'] ?? null,
             'confirmed_by' => $d['confirmed_by'] ?? null,

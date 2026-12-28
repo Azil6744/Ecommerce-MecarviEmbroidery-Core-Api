@@ -247,6 +247,8 @@ final class EmailCatalog
                     'order_proof_revised' => ['Revised Order Proof Ready for Approval', 'A revised proof for order {{order_number}} is ready', 'We updated your design proof. Please check the new version and approve it, or tell us what to change. {{comment_text}}', ['order_number', 'proof_title', 'proof_version', 'response_due_date'], 'Review Revised Proof', 'proof_url'],
                 ],
                 'Order Production' => [
+                    'order_in_production' => ['Order Production Started', 'Your order {{order_number}} is in production', 'Production has started on your order.', ['order_number', 'production_started', 'production_estimate'], 'View Order', 'order_url'],
+                    'order_production_completed' => ['Order Production Completed', 'Your order {{order_number}} has completed production', 'Your order has completed production and is moving to the next step.', ['order_number', 'production_completed', 'fulfillment_method'], 'View Order', 'order_url'],
                     'order_delayed' => ['Order Production Delayed', 'Production of order {{order_number}} is delayed', 'Production of your order is taking longer than planned. We are sorry for the delay.', ['order_number', 'delay_reason', 'estimated_delivery'], 'View Order', 'order_url'],
                 ],
                 'Order Shipping & Delivery' => [
@@ -255,7 +257,8 @@ final class EmailCatalog
                     'order_delivered' => ['Order Delivered', 'Order {{order_number}} was delivered', 'Your order has been delivered. We hope you enjoy it.', ['order_number', 'delivered_at'], 'View Order', 'order_url'],
                     'order_delivery_delayed' => ['Order Delivery Delayed', 'Delivery of order {{order_number}} is delayed', 'Your order will arrive later than planned. We are sorry for the delay.', ['order_number', 'carrier', 'tracking_number', 'estimated_delivery', 'delay_reason'], 'Track Order', 'track_url'],
                     'order_delivery_failed' => ['Unable to Deliver Order', 'We could not deliver order {{order_number}}', 'The delivery of your order did not succeed. Please check your delivery details or contact us so we can try again.', ['order_number', 'carrier', 'tracking_number', 'reason'], 'View Order', 'order_url'],
-                    'order_returned_to_sender' => ['Order Returned to Sender', 'Order {{order_number}} was returned to us', 'Your order could not be delivered and is on its way back to us. Please contact us to arrange a new delivery.', ['order_number', 'carrier', 'tracking_number', 'reason'], 'View Order', 'order_url'],
+                    'order_returning_to_sender' => ['Order Returning to Sender', 'Order {{order_number}} is returning to us', 'Your order could not be delivered and is on its way back to us.', ['order_number', 'carrier', 'tracking_number', 'reason'], 'View Order', 'order_url'],
+                    'order_returned_to_sender' => ['Order Returned to Sender', 'Order {{order_number}} was returned to us', 'Your returned order has been received back by us.', ['order_number', 'carrier', 'tracking_number'], 'View Order', 'order_url'],
                 ],
                 'Order Pickup' => [
                     'order_ready_for_pickup' => ['Order Ready for Pickup', 'Order {{order_number}} is ready for pickup', 'Your order is ready. Please bring your order number and a photo ID.', ['order_number', 'pickup_location_name', 'pickup_address', 'pickup_hours'], 'View Pickup Details', 'order_url'],
@@ -419,6 +422,8 @@ final class EmailCatalog
 
             'vault' => [
                 'Mecarvi Vault' => [
+                    'vault_opened' => ['Welcome to Your Mecarvi Vault', 'Your Mecarvi Vault is open and active', 'Your Mecarvi Vault was opened with your new account.', ['vault_number', 'opened_date'], 'View Mecarvi Vault', 'vault_url'],
+                    'vault_closed' => ['Mecarvi Vault Closed', 'Your Mecarvi Vault has been closed', 'Your Mecarvi Vault was permanently closed.', ['vault_number', 'reason', 'closed_date'], 'Contact Support', 'support_url'],
                     'vault_disabled' => ['Mecarvi Vault Disabled', 'Your Mecarvi Vault is disabled', 'Your Mecarvi Vault was disabled. You cannot use its balance for now.', ['vault_number', 'reason', 'date'], 'View Mecarvi Vault', 'vault_url'],
                     'vault_enabled' => ['Mecarvi Vault Re-enabled', 'Your Mecarvi Vault is active again', 'Your Mecarvi Vault is active again and ready to use.', ['vault_number', 'date'], 'View Mecarvi Vault', 'vault_url'],
                 ],

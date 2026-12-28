@@ -58,6 +58,7 @@ class MecarviCashService
             'disabled_by' => 'System',
         ]);
         self::log($user, 'disabled', 'Wallet Restricted', "Restricted after {$declines} declined funding attempts. Funds kept in wallet.", null, null);
+        VaultEmails::status($user, $account, false, 'Several attempts to add funds were declined.');
 
         return true;
     }
@@ -134,7 +135,7 @@ class MecarviCashService
         }
     }
 
-    /** Next free reference id like WL-ADD-000149 / SC-ISS-000149 / WAD-0000149. */
+    /** A random, unused reference id like WL-ADD-482913 / SC-ISS-482913 / WAD-4829137. */
     public static function nextReference(string $kind): string
     {
         [$prefix, $pad] = match ($kind) {
@@ -145,12 +146,9 @@ class MecarviCashService
             default => ['REF-', 6],
         };
 
-        $n = EcommerceWalletTransaction::where('reference_id', 'like', $prefix . '%')->count() + 1;
         do {
-            $ref = $prefix . str_pad((string) $n, $pad, '0', STR_PAD_LEFT);
-            $exists = EcommerceWalletTransaction::where('reference_id', $ref)->exists();
-            $n++;
-        } while ($exists);
+            $ref = $prefix . str_pad((string) random_int(1, 10 ** $pad - 1), $pad, '0', STR_PAD_LEFT);
+        } while (EcommerceWalletTransaction::where('reference_id', $ref)->exists());
 
         return $ref;
     }
@@ -404,7 +402,7 @@ class MecarviCashService
             'disabled_by' => $actor?->name ?: 'System',
         ]);
 
-        VaultEmails::status($customer, $account, false, $reason);
+        VaultEmails::status($customer, $account, false, $reason, ['cash' => $balance, 'credit' => $credit, 'action' => $fundsAction]);
         if ($credit > 0) {
             VaultEmails::credit('store_credit_reversed', $customer, $credit, 'Store credit voided', $ref . '-SC', 0, ['reason' => $reason]);
         }
@@ -465,6 +463,7 @@ class MecarviCashService
                                 'disable_funds_action' => null, 'disabled_at' => now(), 'disabled_by' => 'System',
                             ]);
                             self::log($user, 'disabled', 'Wallet Auto-Disabled', 'Disabled due to inactivity. Funds kept in wallet.', null, null);
+                            VaultEmails::status($user, $a, false, 'Inactivity');
                         } else {
                             self::disableNow($user, $a, 'Inactivity', 'Auto-disabled after period of inactivity.', 'refund', null);
                         }

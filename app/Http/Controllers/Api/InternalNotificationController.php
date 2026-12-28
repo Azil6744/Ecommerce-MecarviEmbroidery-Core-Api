@@ -151,10 +151,42 @@ class InternalNotificationController extends Controller
             'site_name' => $validated['site_name'] ?? config('app.name', 'Mecarvi Embroidery'),
         ], $validated['email'], null, true, array_filter(['audience' => $audience]));
 
+        // The second email of a new account: welcome to its Vault.
+        try {
+            if ($user = $this->localUser($validated['name'], $validated['email'], $audience === 'business' ? 'business' : 'customer')) {
+                \App\Services\VaultEmails::opened($user);
+            }
+        } catch (\Throwable $e) {
+            \Illuminate\Support\Facades\Log::error('Vault welcome email failed: ' . $e->getMessage());
+        }
+
         return response()->json([
             'success' => true,
             'data' => ['logs' => $logs],
         ]);
+    }
+
+    /** The account in this database; made here when the customer has not signed in yet (the first sign-in updates it). */
+    private function localUser(string $name, string $email, string $role): ?\App\Models\User
+    {
+        $find = fn () => \App\Models\User::whereRaw('LOWER(email) = ?', [strtolower(trim($email))])->first();
+        if ($user = $find()) {
+            return $user;
+        }
+        try {
+            $user = \App\Models\User::create([
+                'name' => $name,
+                'email' => strtolower(trim($email)),
+                'password' => \Illuminate\Support\Facades\Hash::make(\Illuminate\Support\Str::random(32)),
+                'role' => $role,
+            ]);
+            \Spatie\Permission\Models\Role::firstOrCreate(['name' => $role, 'guard_name' => 'web']);
+            $user->assignRole($role);
+
+            return $user;
+        } catch (\Throwable) {
+            return $find(); // made at the same moment by another request
+        }
     }
 
     /**

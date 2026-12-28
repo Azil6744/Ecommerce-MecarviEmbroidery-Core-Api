@@ -74,26 +74,14 @@ class AdminReturnController extends Controller
         try {
             return $step($return->fresh(['order.items.product', 'user']));
         } catch (ReturnRefundException $e) {
-            if ($e->errorCode === 'payout_failed' && $e->status === 502 && $return->order) {
-                $this->refundFailed($return->fresh(['order', 'user']), request('refund_method'), request('approved_amount', request('amount')));
+            if ($return->order && ($e->declined || ($e->errorCode === 'payout_failed' && $e->status === 502))) {
+                \App\Services\RefundEmails::failed($return->fresh(['order', 'user']), request('refund_method'), request('approved_amount', request('refund_amount', request('amount'))));
             }
 
             return response()->json(['success' => false, 'code' => $e->errorCode, 'message' => $e->getMessage()], $e->status);
         } finally {
             $lock->release();
         }
-    }
-
-    /** The money could not be sent: the customer hears it once per day at most, whatever the admin tries next. */
-    private function refundFailed(EcommerceReturn $return, $method, $amount): void
-    {
-        \App\Services\EmailNotificationService::queue('order_refund_failed', [
-            'customer_name' => $return->customer_name ?: $return->user?->name,
-            'order_number' => $return->order_number,
-            'return_number' => $return->return_number,
-            'amount' => is_numeric($amount) && $amount > 0 ? '$' . number_format((float) $amount, 2) : null,
-            'refund_method' => is_string($method) ? ucwords(str_replace('_', ' ', $method)) : null,
-        ], $return->user?->email ?: $return->order?->customer_email, ['about' => $return->order, 'once' => 'return-' . $return->id . '-' . now()->toDateString()]);
     }
 
     /**
@@ -472,7 +460,9 @@ class AdminReturnController extends Controller
             $add('gift_card', 'Gift Card', null, (float) ($breakdown['gift_card'] ?? 0));
             $add('voucher', 'Voucher', null, (float) ($breakdown['voucher'] ?? 0));
             $method = (string) ($breakdown['refund_method'] ?? $return->refund_method ?? '');
-            $this->addMethodShare($add, $method, (float) ($breakdown['refund_method_amount'] ?? 0), $order);
+            $sent = $adjustments['refund_payout']['shares'] ?? null;
+            $add('wallet', 'Mecarvi Wallet', null, (float) ($sent['wallet'] ?? 0));
+            $this->addMethodShare($add, $method, (float) ($sent['gateway'] ?? $breakdown['refund_method_amount'] ?? 0), $order, (bool) $sent);
         } else {
             if ($amount <= 0) {
                 return [];
@@ -489,7 +479,7 @@ class AdminReturnController extends Controller
     }
 
     /** Adds the share refunded through $method; "original payment method" follows how the order was paid. */
-    protected function addMethodShare(\Closure $add, string $method, float $amount, ?\App\Models\EcommerceOrder $order): void
+    protected function addMethodShare(\Closure $add, string $method, float $amount, ?\App\Models\EcommerceOrder $order, bool $split = false): void
     {
         if ($amount <= 0.004) {
             return;
@@ -512,18 +502,12 @@ class AdminReturnController extends Controller
         }
 
         $meta = $order && is_array($order->metadata) ? $order->metadata : [];
-        $walletPaid = (float) ($meta['wallet_amount'] ?? 0);
-        $otherPaid = (float) ($meta['wallet_secondary_amount'] ?? 0);
-        if (! empty($meta['wallet_secondary_method']) && $walletPaid > 0 && $otherPaid > 0) {
-            $walletShare = round($amount * $walletPaid / ($walletPaid + $otherPaid), 2);
-            $add('wallet', 'Mecarvi Wallet', null, $walletShare);
-            [$kind, $label, $detail] = $this->orderTender((string) $meta['wallet_secondary_method'], $meta);
-            $add($kind, $label, $detail, $amount - $walletShare);
-
-            return;
+        if (! $split && $order && ($shares = ReturnRefundService::shares($order, $amount))) {
+            $add('wallet', 'Mecarvi Wallet', null, $shares['wallet']);
+            $amount = $shares['gateway'];
         }
 
-        [$kind, $label, $detail] = $this->orderTender((string) optional($order)->payment_method, $meta);
+        [$kind, $label, $detail] = $this->orderTender(ReturnRefundService::gatewayMethod($order), $meta);
         $add($kind, $label, $detail, $amount);
     }
 
@@ -1198,9 +1182,12 @@ class AdminReturnController extends Controller
 
         // A payout already went out on an earlier try that did not finish: complete it, never pay again.
         $paid = $adjustments['refund_payout'] ?? null;
+        $partial = $adjustments['refund_partial'] ?? null; // one part was declined, the others were already sent
         if ($paid) {
             $approvedAmount = (float) $paid['amount'];
             $refundMethod = $paid['method'];
+        } elseif ($partial) {
+            $approvedAmount = (float) $partial['amount'];
         } else {
             if ($max <= 0 || $approvedAmount <= 0) {
                 throw new ReturnRefundException('There is nothing left to refund for this request.', 'nothing_to_refund');
@@ -1212,29 +1199,45 @@ class AdminReturnController extends Controller
 
         // Gift cards and vouchers never mix with the wallet: the share of this refund that was paid with a
         // gift card / voucher goes back to that gift card / voucher. Only the rest uses $refundMethod.
-        $split = $paid['split'] ?? ($return->order
+        $split = $paid['split'] ?? $partial['split'] ?? ($return->order
             ? \App\Services\OrderTenderRefundService::split($return->order, $approvedAmount)
             : ['gift_card' => 0.0, 'voucher' => 0.0, 'other' => $approvedAmount]);
         $methodAmount = (float) $split['other'];
 
         // Send the money first. If this fails nothing else changes and the request stays open.
         if (! $paid) {
-            $payout = ReturnRefundService::payout(
-                $return,
-                $methodType,
-                $methodAmount,
-                $request->boolean('manual_payout_confirmed'),
-                $request->get('manual_payout_reference')
-            );
+            try {
+                $payout = ReturnRefundService::send(
+                    $return,
+                    $methodType,
+                    ['amount' => $approvedAmount, 'method' => $refundMethod, 'split' => $split],
+                    $request->boolean('manual_payout_confirmed'),
+                    $request->get('manual_payout_reference'),
+                    fn () => $this->restoreTenders($return, $split, $actor)
+                );
+            } catch (ReturnRefundException $e) {
+                if ($e->declined && ! empty($return->adjustments['refund_partial'])) {
+                    $return->update([
+                        'status' => $return->status === 'inspection' ? $return->status : 'processing',
+                        'return_status' => 'Refund Processing',
+                        'return_status_detail' => 'One part of the refund was declined by the payment processor. The other parts were sent.',
+                        'refund_method' => $refundMethod,
+                    ]);
+                }
+                throw $e;
+            }
             $paid = [
                 'amount' => $approvedAmount,
                 'method' => $refundMethod,
                 'split' => $split,
                 'status' => $payout['status'],
                 'reference' => $payout['reference'],
+                'shares' => $payout['shares'],
+                'tenders' => $payout['tenders'],
                 'at' => now()->toIso8601String(),
             ];
             $adjustments['refund_payout'] = $paid;
+            unset($adjustments['refund_partial'], $adjustments['refund_attempts']);
             $before = (array) ($return->adjustments ?: []);
             foreach (['restockingFee', 'originalShippingCost', 'returnShippingCost', 'otherFee'] as $feeKey) {
                 if ((float) ($before[$feeKey] ?? 0) !== (float) ($adjustments[$feeKey] ?? 0)) {
@@ -1249,16 +1252,8 @@ class AdminReturnController extends Controller
         }
 
         // Gift card / voucher share back to where it came from.
-        $tenderBack = ['gift_card' => 0.0, 'voucher' => 0.0];
-        $refundVouchers = [];
-        if ($return->order && ($split['gift_card'] > 0 || $split['voucher'] > 0)) {
-            $why = 'refund for return ' . $return->return_number;
-            $tenderBack['gift_card'] = \App\Services\OrderTenderRefundService::restoreGiftCards($return->order, $split['gift_card'], $why, $actor?->id);
-            // Voucher share comes back as a NEW voucher linked to the one that was used.
-            $issued = \App\Services\OrderTenderRefundService::issueRefundVouchers($return->order, $split['voucher'], $why, $actor?->id, $actor?->name ?? 'Admin');
-            $tenderBack['voucher'] = $issued['amount'];
-            $refundVouchers = $issued['vouchers'];
-        }
+        $tenderBack = ($paid['tenders'] ?? null) ?: $this->restoreTenders($return, $split, $actor);
+        $refundVouchers = $tenderBack['vouchers'];
         $breakdown = [
             'gift_card' => $tenderBack['gift_card'],
             'voucher' => $tenderBack['voucher'],
@@ -1318,24 +1313,7 @@ class AdminReturnController extends Controller
 
         // The refund email has its own template; the panel is always told.
         $refundNotice = ReturnNotificationService::send($return, 'refunded', "Refund issued for {$return->return_number}", 'We refunded $' . number_format($approvedAmount, 2) . " ({$refundMethod}).", false);
-        try {
-                $email = optional($return->user)->email ?: optional($return->order)->customer_email;
-                if ($email) {
-                    $service = app(\App\Services\EmailNotificationService::class);
-                    $payload = [
-                        'customer_name' => $return->customer_name ?: optional($return->user)->name ?: 'Customer',
-                        'customer_email' => $email,
-                        'order_number' => $return->order_number,
-                        'return_number' => $return->return_number,
-                        'amount' => '$' . number_format($approvedAmount, 2),
-                        'refund_method' => ucwords(str_replace('_', ' ', $refundMethod)),
-                        'refund_date' => now()->format('M j, Y'),
-                    ];
-                    $service->sendEvent('order_refunded', $payload, $email, null, true, ['about' => $return->order, 'once' => 'return-' . $return->id]);
-                }
-        } catch (\Throwable $e) {
-            \Illuminate\Support\Facades\Log::warning('Failed sending return refund emails: ' . $e->getMessage());
-        }
+        \App\Services\RefundEmails::issued($return->fresh(['order', 'user']));
 
         $this->appendAuditLog($return, 'refund_approved', [
             'approved_amount' => $approvedAmount,
@@ -1364,6 +1342,23 @@ class AdminReturnController extends Controller
             'refund_breakdown' => $breakdown,
             'data' => $this->transformReturn($return->fresh(['order.items.product', 'user'])),
         ]);
+    }
+
+    /** @return array{gift_card: float, voucher: float, vouchers: array} */
+    private function restoreTenders(EcommerceReturn $return, array $split, ?\App\Models\User $actor): array
+    {
+        if (! $return->order || ($split['gift_card'] <= 0 && $split['voucher'] <= 0)) {
+            return ['gift_card' => 0.0, 'voucher' => 0.0, 'vouchers' => []];
+        }
+        $why = 'refund for return ' . $return->return_number;
+        // Voucher share comes back as a NEW voucher linked to the one that was used.
+        $issued = \App\Services\OrderTenderRefundService::issueRefundVouchers($return->order, $split['voucher'], $why, $actor?->id, $actor?->name ?? 'Admin');
+
+        return [
+            'gift_card' => \App\Services\OrderTenderRefundService::restoreGiftCards($return->order, $split['gift_card'], $why, $actor?->id),
+            'voucher' => $issued['amount'],
+            'vouchers' => $issued['vouchers'],
+        ];
     }
 
     /**

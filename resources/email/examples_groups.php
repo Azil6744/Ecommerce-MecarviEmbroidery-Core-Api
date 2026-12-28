@@ -15,9 +15,39 @@ $affiliate = ['currency' => 'USD', 'account_status' => 'Active', 'affiliate_id' 
     'payout_id' => 'PAY-26122601', 'requested_date' => 'Dec 26, 2026', 'amount' => '$150.00', 'net_amount' => '$148.00', 'processing_fee' => '$2.00', 'fee_taken' => '-$2.00', 'fee_waived' => '$2.00 USD', 'payout_method' => 'Bank transfer', 'bank_name' => 'Example Bank', 'account_ending' => '4567', 'account_number' => '•••• 4567', 'transaction_id' => 'TXN-26123001', 'processing_time' => '3–5 business days', 'info_status' => 'Update required', 'reason' => 'Referral activity requires review for compliance with the Affiliate Program terms.'];
 $store = ['currency' => 'USD', 'store_credit_balance' => '$125.00', 'credit_id' => 'SC-2026-00951', 'issued_date' => 'Dec 26, 2026', 'transaction_id' => 'SC-2026-00962', 'transaction_date' => 'Dec 26, 2026', 'transaction_type' => 'Redemption', 'date' => 'Dec 26, 2026', 'status' => 'Completed', 'order_number' => 'ORD-2026-203892', 'order_date' => 'Dec 26, 2026', 'order_total' => '$80.00', 'days_left' => '7 days', 'refund_type' => 'Order refund', 'refund_reference' => 'REF-2026-00431', 'original_transaction_id' => 'SC-2026-00951', 'original_date' => 'Dec 20, 2026', 'reversal_id' => 'REV-2026-00118', 'reversal_type' => 'Full reversal', 'adjustment_id' => 'ADJ-2026-00074', 'adjustment_type' => 'Balance increase'];
 
+$place = "Marcus Johnson\n456 Sample Street\nBrooklyn, NY 11201\nUnited States";
+$tracks = [['package_number' => '1', 'package_total' => '2', 'tracking_number' => '1Z0000000000000001', 'package_url' => 'https://www.ups.com/track'], ['package_number' => '2', 'package_total' => '2', 'tracking_number' => '1Z0000000000000002', 'package_url' => 'https://www.ups.com/track']];
+$safe = ['currency' => 'USD', 'vault_status' => 'Active', 'vault_number' => 'MV-4821-907', 'mecarvi_cash_balance' => '$125.00', 'store_credit_balance' => '$75.00', 'enabled_date' => 'Dec 24, 2026', 'disabled_date' => 'Dec 24, 2026', 'closed_date' => 'Dec 30, 2026', 'opened_date' => 'Dec 28, 2026'];
+$cash = ['currency' => 'USD', 'status' => 'Completed', 'date' => 'Dec 26, 2026', 'transaction_date' => 'Dec 26, 2026', 'mecarvi_cash_balance' => '$175.00', 'order_number' => 'ORD-2026-203866', 'order_date' => 'Dec 26, 2026', 'order_total' => '$95.00'];
+$order = ['currency' => 'USD', 'order_number' => 'ORD-2026-203892', 'order_date' => 'Dec 22, 2026', 'ready_since' => 'Jan 4, 2027', 'pickup_deadline' => 'Jan 11, 2027', 'pickup_deadline_day' => 'Monday, Jan 11, 2027', 'pickup_location_name' => 'Mecarvi Embroidery – Pickup counter', 'pickup_address' => '123 Example Avenue, New York, NY 10001', 'pickup_hours' => "Mon–Fri: 9 AM–6 PM\nSat: 10 AM–3 PM\nSun: Closed",
+    'shipping_address' => $place, 'carrier_service' => 'UPS Ground', 'packages_count' => '2 of 2', 'packages' => $tracks, 'signature_required' => 'Yes'];
+
 return [
-    'groups' => ['gift' => $gift, 'voucher' => $voucher, 'loyalty' => $loyalty, 'ticket' => $ticket, 'contract' => $contract, 'affiliate' => $affiliate, 'store' => $store],
+    'groups' => ['gift' => $gift, 'voucher' => $voucher, 'loyalty' => $loyalty, 'ticket' => $ticket, 'contract' => $contract, 'affiliate' => $affiliate, 'store' => $store, 'vault' => $safe, 'cash' => $cash, 'order' => $order],
     'events' => [
+        'vault_closed' => ['vault_status' => 'Closed', 'reason' => 'Repeated violations of Mecarvi Vault terms.'],
+        'vault_disabled' => ['vault_status' => 'Disabled', 'reason' => 'Unusual Vault transaction activity requires further review.', 'review_note' => 'We’ll notify you once the review is complete.'],
+        'vault_opened' => ['mecarvi_cash_balance' => '$0.00', 'store_credit_balance' => '$0.00'],
+        'cash_adjusted' => ['previous_balance' => '$175.00', 'amount' => '+$20.00', 'mecarvi_cash_balance' => '$195.00', 'adjustment_id' => 'ADJ-2026-00844', 'adjustment_type' => 'Balance increase', 'reason' => 'Balance correction following an account review.'],
+        'cash_refund_credited' => ['amount' => '+$40.00', 'refund_type' => 'Partial refund', 'refund_reference' => 'REF-2026-00842', 'reason' => 'Refund for a cancelled item in your order.'],
+        'cash_redeemed' => ['amount' => '-$40.00', 'mecarvi_cash_balance' => '$135.00', 'transaction_id' => 'MC-2026-104862', 'transaction_type' => 'Redemption'],
+        'cash_credited' => ['amount' => '+$50.00', 'transaction_id' => 'MC-2026-104835', 'transaction_type' => 'Credit', 'transaction_date' => 'Dec 24, 2026'],
+        'order_pickup_reminder' => ['days_left' => '3 days'],
+        'order_pickup_overdue' => ['days_overdue' => '3 days'],
+        'order_picked_up' => ['pickup_status' => 'Picked up', 'picked_up_at' => 'Jan 5, 2027 at 2:35 PM ET', 'picked_up_by' => 'Marcus Johnson', 'items_collected' => '6 of 6'],
+        'order_ready_for_pickup' => ['pickup_status' => 'Ready for pickup'],
+        'order_in_production' => ['production_status' => 'In production', 'production_started' => 'Dec 23, 2026', 'production_estimate' => 'Dec 28, 2026'],
+        'order_production_completed' => ['production_status' => 'Production completed', 'production_completed' => 'Jan 4, 2027', 'fulfillment_method' => 'Shipping', 'next_stage' => 'Preparing for shipment'],
+        'order_delayed' => ['production_status' => 'Production delayed', 'original_estimate' => 'Dec 28, 2026', 'revised_estimate' => 'Jan 4, 2027', 'delay_reason' => 'Additional production time is required to complete quality checks.', 'delay_affects' => 'Entire order'],
+        'order_refunded' => ['refund_reference' => 'REF-2027-00872', 'refund_date' => 'Jan 18, 2027', 'refund_total' => '$150.00', 'refund_type' => 'Full refund', 'card_name' => 'Visa ending in 4242', 'card_refund' => '$80.00', 'cash_refund' => '$45.00', 'voucher_name' => 'Voucher ending in 6721', 'voucher_refund' => '$25.00', 'voucher_note' => 'Available now • Valid through Jun 26, 2027', 'reason' => 'Order returned to sender.'],
+        'order_refund_failed' => ['refund_reference' => 'REF-2027-00872', 'failed_date' => 'Jan 19, 2027', 'refund_total' => '$150.00', 'refund_status' => 'Failed', 'failed_amount' => '$80.00', 'failed_method' => 'Visa ending in 4242', 'cash_refund' => '$45.00', 'voucher_name' => 'Voucher ending in 6721', 'voucher_refund' => '$25.00', 'reason' => 'The payment processor could not complete the card refund.'],
+        'order_delivered' => ['delivered_at' => "Thursday, Jan 7, 2027\n2:35 PM ET", 'signed_by' => 'Marcus Johnson', 'coupon' => ['coupon_discount' => '5%']],
+        'order_shipped' => ['shipped_date' => 'Jan 4, 2027', 'estimated_delivery' => 'Jan 7, 2027', 'items_shipped' => '6 of 6'],
+        'order_out_for_delivery' => ['out_since' => 'Jan 7, 2027 at 8:20 AM ET', 'expected_day' => 'Thursday, Jan 7, 2027', 'delivery_window' => '12 PM–4 PM ET'],
+        'order_delivery_failed' => ['attempted_at' => 'Jan 7, 2027 at 2:35 PM ET', 'reason' => 'No one was available to sign for delivery.', 'next_attempt' => 'Friday, Jan 8, 2027'],
+        'order_returning_to_sender' => ['return_started_at' => 'Jan 12, 2027 at 9:20 AM ET', 'return_estimate' => 'Friday, Jan 15, 2027', 'reason' => 'Delivery attempts were unsuccessful; a signature could not be obtained.'],
+        'order_returned_to_sender' => ['return_started' => 'Jan 12, 2027', 'received_day' => 'Friday, Jan 15, 2027 at 10:30 AM ET'],
+        'order_delivery_delayed' => ['original_estimate' => 'Thursday, Jan 7, 2027', 'revised_estimate' => 'Monday, Jan 11, 2027', 'updated_at' => 'Jan 7, 2027 at 10:15 AM ET', 'delay_reason' => 'Carrier operational delay at a transit facility.'],
         'affiliate_suspended' => ['account_status' => 'Suspended'],
         'affiliate_terminated' => ['account_status' => 'Terminated', 'reason' => 'Violation of the Affiliate Program terms.'],
         'affiliate_commission_approved' => ['commission_status' => 'Approved'],

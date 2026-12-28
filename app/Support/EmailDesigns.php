@@ -16,9 +16,14 @@ namespace App\Support;
 final class EmailDesigns
 {
     use EmailDesignMoney;
+    use EmailDesignOrders;
     use EmailDesignPanels;
 
     private const FONT = 'font-family:Arial,Helvetica,sans-serif;';
+
+    private const INK = '33383f';
+
+    private const REFUND_PICTURES = ['card_refund' => 'or-card', 'paypal_refund' => 'or-card', 'bank_refund' => 'or-card', 'other_refund' => 'or-card', 'cash_refund' => 'or-wallet', 'gift_card_refund' => 'or-wallet', 'store_credit_refund' => 'or-wallet', 'voucher_refund' => 'or-ticket'];
 
     private static ?array $designs = null;
 
@@ -39,7 +44,7 @@ final class EmailDesigns
     {
         return self::$designs ??= array_merge(...array_map(
             fn ($file) => require resource_path("email/{$file}.php"),
-            ['designs', 'designs_rewards', 'designs_service', 'designs_money'],
+            ['designs', 'designs_rewards', 'designs_service', 'designs_money', 'designs_orders'],
         ));
     }
 
@@ -115,7 +120,7 @@ final class EmailDesigns
         }
         $html .= $this->blocks($p);
 
-        $footer = array_map(fn ($l) => str_replace('font-weight:inherit', empty($t['bold_link']) ? 'font-weight:inherit' : 'font-weight:bold', $this->inline($l)), $this->texts($p['footer']));
+        $footer = array_map(fn ($l) => $this->slantedHelp(str_replace('font-weight:inherit', empty($t['bold_link']) ? 'font-weight:inherit' : 'font-weight:bold', $this->inline($l))), $this->texts($p['footer']));
         if (! empty($t['plain_link'])) {
             $footer = str_replace('text-decoration:underline', 'text-decoration:none', $footer);
         }
@@ -130,7 +135,7 @@ final class EmailDesigns
             . 'body{margin:0;padding:0;-webkit-text-size-adjust:100%}img{border:0}table{border-spacing:0}'
             . '@media(max-width:620px){.page{padding:12px 8px!important}.st{display:block!important;width:100%!important;box-sizing:border-box!important;height:auto!important}'
             . '.hs{display:none!important}.gap{padding-top:10px!important}.wide{width:100%!important}.fluid{width:100%!important;height:auto!important}'
-            . '.even{padding-left:0!important;padding-right:0!important}.bnd{padding-top:10px!important;padding-bottom:10px!important}.digit{padding:0 2px!important}.digit-box{width:38px!important}.pad{padding-left:16px!important;padding-right:16px!important}.lft{text-align:left!important;border-left:0!important}.wrap{word-break:break-word!important}.hero{width:104px!important;height:auto!important}.nol{border-left:0!important}.tkl{width:122px!important}.amt{font-size:19px!important;line-height:25px!important;white-space:nowrap!important}.ppr{padding:12px 10px!important}.cmr{padding:10px 20px 14px!important}.vtl{padding-bottom:0!important}.lnk{font-size:17px!important}}'
+            . '.even{padding-left:0!important;padding-right:0!important}.bnd{padding-top:10px!important;padding-bottom:10px!important}.digit{padding:0 2px!important}.digit-box{width:38px!important}.pad{padding-left:16px!important;padding-right:16px!important}.lft{text-align:left!important;border-left:0!important}.wrap{word-break:break-word!important}.hero{width:104px!important;height:auto!important}.nol{border-left:0!important}.tkl{width:122px!important}.amt{font-size:19px!important;line-height:25px!important;white-space:nowrap!important}.ppr{padding:12px 10px!important}.cmr{padding:10px 20px 14px!important}.vtl{padding-bottom:0!important}.lnk{font-size:17px!important}' . implode('', $this->css) . '}'
             . '</style></head><body style="margin:0;padding:0;background:#' . $t['page'] . ';">'
             . '<div style="display:none;max-height:0;overflow:hidden;">' . e($p['preview']) . '</div>'
             . '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" bgcolor="#' . $t['page'] . '" style="background:#' . $t['page'] . ';"><tr><td class="page" align="center" style="padding:28px 12px;">'
@@ -156,6 +161,9 @@ final class EmailDesigns
         $blocks = array_values($blocks);
         $paragraphs = array_keys(array_filter($blocks, fn ($b) => $b['type'] === 'p'));
         $last = $paragraphs && end($paragraphs) === count($blocks) - 1 ? end($paragraphs) : null;
+        if ($last !== null && ! empty($this->design['after']) && in_array($last - $this->design['after'], array_slice($paragraphs, 1), true)) {
+            $last -= $this->design['after']; // sentences below the button
+        }
         // The button inside a box: only while that box is still in the message.
         $inPanel = $place === 'panel' && array_filter($blocks, fn ($b) => in_array($b['type'], ['reset', 'redeem'], true) || ! empty($b['options']['holds_button']));
 
@@ -432,13 +440,19 @@ final class EmailDesigns
         return $this->row('<table role="presentation" align="' . $align . '" cellspacing="0" cellpadding="0"><tr><td>' . $this->button($main) . '</td></tr></table>', "10px {$this->t['inset']}px 8px" . ($align === 'left' ? " {$this->t['text']}px" : ''));
     }
 
+    /** "Need assistance? Contact support." in italics, where the design has it. */
+    private function slantedHelp(string $html): string
+    {
+        return ! empty($this->design['slanted_help']) && str_contains($html, '<a ') ? '<em>' . str_replace('font-weight:inherit', 'font-weight:bold', $html) . '</em>' : $html;
+    }
+
     private function noteAndButton(array $lines, array $button): string
     {
         $divider = $this->t['note_line'] ?? null;
         if (isset($this->design['strong'])) {
             $lines = array_map(fn ($l) => ['value' => str_replace('<strong>', '<strong style="color:#' . $this->design['strong'] . ';">', $l['value'])] + $l, $lines);
         }
-        $note = $this->text(implode('<br>', array_column($lines, 'value')), 17, ! empty($this->t['note_bold']), '111111', 23);
+        $note = $this->text($this->slantedHelp(implode('<br>', array_column($lines, 'value'))), 17, ! empty($this->t['note_bold']), '111111', 23);
 
         return $this->row($this->table('<td class="st" valign="middle" style="padding-right:14px;">' . $note . '</td><td class="st gap lft" valign="middle" align="right" style="width:1%;' . ($divider ? "border-left:1px solid #{$divider};padding-left:14px;" : '') . '"><table role="presentation" cellspacing="0" cellpadding="0"><tr><td>'
             . $this->button($button) . '</td></tr></table></td>'), "14px {$this->t['inset']}px 8px {$this->t['text']}px");

@@ -280,7 +280,7 @@ class AdminOrderController extends Controller
         $data = $request->validate(OrderStatusChangeService::trackingRules() + ['status' => 'nullable|string|max:60']);
         OrderStatusChangeService::assertTrackingChannels($data);
         $current = OrderStatus::normalize($order->status);
-        if (! in_array($current, [...OrderStatus::HANDED_OVER, OrderStatus::RETURNED_TO_SENDER], true)) {
+        if (! in_array($current, [...OrderStatus::HANDED_OVER, OrderStatus::RETURNED_TO_SENDER, OrderStatus::RETURN_RECEIVED], true)) {
             return response()->json(['success' => false, 'message' => 'Tracking can be added once the order is shipped.'], 422);
         }
         $actor = $request->user();
@@ -303,7 +303,7 @@ class AdminOrderController extends Controller
 
         if (! $changed && ! empty($data['notify_customer']) && $dateBefore && $order->estimated_delivery_at && $order->estimated_delivery_at->copy()->startOfDay()->gt($dateBefore)
             && ! in_array($current, [OrderStatus::DELIVERED, OrderStatus::COMPLETED], true)) {
-            app(EmailNotificationService::class)->sendOrderEvent('order_delivery_delayed', $order->fresh(['items', 'pickupLocation']), [], $data['notify_channels']);
+            app(EmailNotificationService::class)->sendOrderEvent('order_delivery_delayed', $order->fresh(['items', 'pickupLocation']), ['original_estimate_at' => $dateBefore], $data['notify_channels']);
         }
 
         $to = OrderStatus::normalize($data['status'] ?? $current);
@@ -445,7 +445,7 @@ class AdminOrderController extends Controller
                 OrderStatus::PRODUCTION,
                 [OrderStatus::PREPARING, OrderStatus::READY_FOR_PICKUP, OrderStatus::ON_HOLD, 'on_hold_awaiting_return']
             ),
-            'shipped' => [OrderStatus::SHIPPED, OrderStatus::IN_TRANSIT, OrderStatus::OUT_FOR_DELIVERY, OrderStatus::DELIVERY_EXCEPTION, OrderStatus::RETURNED_TO_SENDER, OrderStatus::PARTIALLY_FULFILLED],
+            'shipped' => [OrderStatus::SHIPPED, OrderStatus::IN_TRANSIT, OrderStatus::OUT_FOR_DELIVERY, OrderStatus::DELIVERY_EXCEPTION, OrderStatus::RETURNED_TO_SENDER, OrderStatus::RETURN_RECEIVED, OrderStatus::PARTIALLY_FULFILLED],
             'delivered', 'completed' => [OrderStatus::DELIVERED, OrderStatus::PICKED_UP, OrderStatus::COMPLETED],
             'cancelled' => ['cancelled', 'refunded', 'voided', 'void'],
             default => [OrderStatus::normalize($group)],

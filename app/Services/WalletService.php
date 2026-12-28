@@ -85,7 +85,7 @@ class WalletService
             $user->save();
 
             // Log local transaction
-            EcommerceWalletTransaction::create(array_merge([
+            $row = EcommerceWalletTransaction::create(array_merge([
                 'user_id' => $user->id,
                 'type' => $type,
                 'amount' => $isCredit ? abs($amount) : -abs($amount),
@@ -93,10 +93,10 @@ class WalletService
                 'description' => $description,
                 'status' => 'Completed',
                 'reference_id' => $referenceId,
-            ], $meta));
+            ], array_diff_key($meta, ['refund_reference' => 1])));
 
             if ($notify && $user->email) {
-                VaultEmails::cash($user, $isCredit ? abs($amount) : -abs($amount), $type, $description, $referenceId, (float) $newBalance, $meta);
+                VaultEmails::cash($user, $isCredit ? abs($amount) : -abs($amount), $type, $description, $referenceId, (float) $newBalance, ['transaction_number' => $row->transaction_number] + $meta);
             }
 
             return true;

@@ -52,11 +52,12 @@ class GiftCardRedemptionService
 
     /**
      * @param  EcommerceGiftCard[]  $cards
+     * @param  array<int, float>  $limits  card id => the most the shopper wants to use from it
      * @return array{plan: array<int, float>, total: float}
      *
      * @throws \RuntimeException
      */
-    public static function plan(array $cards, float $orderTotal, ?array $settings = null): array
+    public static function plan(array $cards, float $orderTotal, ?array $settings = null, array $limits = []): array
     {
         $settings ??= self::settings();
         $cards = array_values($cards);
@@ -91,6 +92,9 @@ class GiftCardRedemptionService
             $amount = min($remaining, $balance);
             if ($maxSingle > 0) {
                 $amount = min($amount, $maxSingle);
+            }
+            if (isset($limits[$card->id])) {
+                $amount = min($amount, max(0.0, (float) $limits[$card->id]));
             }
             $amount = round($amount, 2);
 

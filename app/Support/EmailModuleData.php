@@ -59,6 +59,19 @@ final class EmailModuleData
         return Str::ucfirst($text);
     }
 
+    /** The discount of a coupon that a customer can use today; null when there is none with this code. */
+    public static function coupon(string $code, array $data = []): ?array
+    {
+        $c = trim($code) === '' ? null : Models\EcommerceCoupon::whereRaw('LOWER(code) = ?', [mb_strtolower(trim($code))])->first();
+        $value = (float) $c?->discount_value;
+        if (! $c || ! in_array($c->discount_type, ['percentage', 'percent', 'fixed'], true) || ! $c->is_active || $value <= 0 || $c->starts_at?->isFuture() || $c->expires_at?->isPast() || ($c->usage_limit !== null && $c->used_count >= $c->usage_limit)) {
+            return null;
+        }
+        $percent = in_array(strtolower((string) $c->discount_type), ['percent', 'percentage'], true);
+
+        return ['coupon_discount' => $percent ? rtrim(rtrim(number_format($value, 2), '0'), '.') . '%' : (string) preg_replace('/\.00$/', '', self::money($value, $data['currency'] ?? null))];
+    }
+
     /* ------------------------------------------------------------------ gift cards */
 
     /** @param  bool  $buyer  the purchase itself is only shown to the person who paid for it */

@@ -1210,7 +1210,7 @@ Route::prefix('v1')->group(function () {
         Route::get('/admin/sales-documents/options', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'options']);
         Route::get('/admin/sales-documents/customers', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'customers']);
         Route::get('/admin/sales-documents/products', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'products']);
-        Route::get('/admin/sales-documents/customers/{userId}/invoices', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'customerInvoices']);
+        Route::get('/admin/sales-documents/customer-invoices', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'customerInvoices']);
         Route::get('/admin/sales-documents/invoices/{id}', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'invoice'])->whereNumber('id');
         Route::post('/admin/sales-documents', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'store']);
         Route::get('/admin/sales-documents/{id}', [\App\Http\Controllers\Api\Admin\SalesDocumentController::class, 'show'])->whereNumber('id');

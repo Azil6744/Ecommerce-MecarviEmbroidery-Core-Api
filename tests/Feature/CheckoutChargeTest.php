@@ -181,4 +181,23 @@ class CheckoutChargeTest extends TestCase
         $this->buy(['stripe_payment_method' => 'test_card_4000000000000002'])->assertStatus(402);
         $this->buy(['stripe_payment_method' => 'test_card_4242424242424242'])->assertCreated()->assertJsonPath('order.payment_status', 'paid');
     }
+
+    public function test_gift_card_pays_only_the_chosen_amount_and_the_card_the_rest(): void
+    {
+        $this->stripeOn();
+        $card = \App\Models\EcommerceGiftCard::create(['code' => 'GFT-PART-1', 'recipient_name' => 'Gift Buyer', 'recipient_email' => 'gift.buyer@example.com', 'initial_balance' => 50, 'current_balance' => 50, 'status' => 'active', 'currency' => 'USD', 'allow_partial_redemption' => true]);
+        \App\Models\SiteSetting::firstOrCreate([]); // tax defaults apply from the first order
+        // $10 from the gift card, the rest by card.
+        $full = (float) $this->buy(['payment_method' => 'cashapp'])->json('order.total_amount');
+        $this->buy(['stripe_payment_method' => 'pm_1', 'total_amount' => $full - 10,
+            'gift_card_codes' => ['GFT-PART-1'], 'gift_card_amounts' => ['GFT-PART-1' => 10]])->assertCreated();
+        $this->assertSame((int) round(($full - 10) * 100), (int) $this->sent[0][1]['amount']);
+        $this->assertSame(40.0, (float) $card->refresh()->current_balance);
+
+        // The gift card covers everything: no other payment.
+        $card->update(['current_balance' => 50]);
+        $r = $this->buy(['payment_method' => 'giftcard', 'total_amount' => 0, 'gift_card_codes' => ['GFT-PART-1'], 'gift_card_amounts' => []])->assertCreated();
+        $this->assertSame('paid', $r->json('order.payment_status'));
+        $this->assertSame(round(50 - $full, 2), (float) $card->refresh()->current_balance);
+    }
 }

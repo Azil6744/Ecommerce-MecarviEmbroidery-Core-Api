@@ -573,7 +573,8 @@ class EcommerceGiftCardController extends Controller
             'message' => 'Gift card code is valid.',
             // What one order may take from this card (Gift Cards Settings: maximum single redemption).
             'data' => $this->giftCardPayload($giftCard, true) + ['max_redeemable' => ($maxSingle = (float) ($this->currentSettings()['max_single_redemption'] ?? 0)) > 0
-                ? min($maxSingle, (float) $giftCard->current_balance) : (float) $giftCard->current_balance],
+                ? min($maxSingle, (float) $giftCard->current_balance) : (float) $giftCard->current_balance,
+                'allow_multiple_cards' => ! empty($this->currentSettings()['allow_multiple_cards'])],
         ]);
     }
 

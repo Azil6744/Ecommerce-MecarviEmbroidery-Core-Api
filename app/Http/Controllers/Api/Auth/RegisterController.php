@@ -140,6 +140,7 @@ class RegisterController extends Controller
                     'customer_email' => $user->email,
                     'site_name' => config('app.name', 'Mecarvi Embroidery'),
                 ], $user->email);
+                \App\Services\VaultEmails::opened($user->fresh());
 
                 if (!empty($rewardReferee) && $rewardReferee > 0) {
                     $emailService->sendEvent('customer_registration_bonus', [

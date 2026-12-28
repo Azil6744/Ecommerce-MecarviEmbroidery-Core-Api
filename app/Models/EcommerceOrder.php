@@ -224,6 +224,9 @@ class EcommerceOrder extends Model
 
     protected static function booted()
     {
+        // Orders are paid in the shop's currency; the column's own default is another one.
+        static::creating(fn ($order) => $order->currency ??= \App\Support\EmailOrderData::currency());
+
         $processCommission = function ($order) {
             // Replacement orders must never generate affiliate commissions
             if ($order->is_replacement || ($order->order_type ?? 'standard') === 'replacement') {
