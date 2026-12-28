@@ -117,9 +117,11 @@ class SupportTicketService
         if ($from === $status) {
             return false;
         }
-        $ticket->update($this->statusFields($ticket, $status));
+        $fields = $this->statusFields($ticket, $status);
+        // The history comes first: the email about this change names who made it.
         $this->log($ticket, $staff?->id, $status === 'closed' ? 'closed' : 'status_changed', $status === 'closed' ? 'Ticket closed' : 'Status changed',
             $status === 'closed' ? 'Support closed the ticket.' : 'Status changed to ' . self::label($status) . '.');
+        $ticket->update($fields);
 
         $event = match (true) {
             $status === 'waiting_customer' => 'ticket_info_required',

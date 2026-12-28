@@ -18,6 +18,9 @@ class UserLoginHistory extends Model
         'location',
         'network',
         'status',
+        'failure_reason',
+        'user_agent',
+        'source',
     ];
 
     public function user()

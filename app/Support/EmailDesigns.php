@@ -15,6 +15,9 @@ namespace App\Support;
  */
 final class EmailDesigns
 {
+    use EmailDesignMoney;
+    use EmailDesignPanels;
+
     private const FONT = 'font-family:Arial,Helvetica,sans-serif;';
 
     private static ?array $designs = null;
@@ -34,7 +37,10 @@ final class EmailDesigns
 
     public static function all(): array
     {
-        return self::$designs ??= require resource_path('email/designs.php');
+        return self::$designs ??= array_merge(...array_map(
+            fn ($file) => require resource_path("email/{$file}.php"),
+            ['designs', 'designs_rewards', 'designs_service', 'designs_money'],
+        ));
     }
 
     public static function has(?string $event): bool
@@ -56,7 +62,7 @@ final class EmailDesigns
             'body_text' => implode("\n\n", [$greeting, ...array_column($d['blocks'], 1)]),
             'button_text' => $d['button'][0] ?? null,
             'button_url' => isset($d['button']) ? '{{' . $d['button'][1] . '}}' : null,
-            'footer_text' => "Need assistance? [Contact support]({{support_url}})\nMecarvi Embroidery",
+            'footer_text' => $d['footer'] ?? "Need assistance? [Contact support]({{support_url}})\nMecarvi Embroidery",
         ];
     }
 
@@ -91,20 +97,32 @@ final class EmailDesigns
         }
 
         $icon = $this->picture($name . '-icon');
-        $title = '<h1 style="margin:0;' . self::FONT . 'font-size:21px;line-height:26px;font-weight:bold;color:#000000;">' . e($p['heading']) . '</h1>';
-        $html .= $this->row($icon
-            ? $this->table('<td width="' . ($icon[0] + 14) . '" valign="middle">' . $this->img($name . '-icon') . '</td><td valign="middle">' . $title . '</td>')
-            : $title, "14px {$t['text']}px " . (empty($t['rule']) ? '8px' : '12px'));
+        // "First line | second line": the second line is coloured.
+        [$first, $second] = array_pad(array_map('trim', explode('|', $p['heading'], 2)), 2, '');
+        $title = '<h1 style="margin:0;' . self::FONT . 'font-size:21px;line-height:26px;font-weight:bold;color:#000000;">' . e($first) . '</h1>';
+        $hero = $this->design['hero'] ?? null;
+        $status = $hero === 'status' && $second !== '' ? $this->pill(e($second), $this->design['status']) : '';
+        $second = $second === '' || $status !== '' ? '' : $this->text(e($second), $hero === 'large' ? 21 : 19, true, $this->design['second'] ?? $t['teal'], 26);
+        $html .= $this->row($hero === 'above' ? $this->table('<td' . ($icon ? ' width="' . ($icon[0] + 12) . '">' . $this->img($name . '-icon') . '</td><td' : '') . '>' . $second . '</td>') . '<div style="padding-top:6px;">' . $title . '</div>'
+            : ($hero === 'center' ? '<div align="center" style="text-align:center;">' . $this->img($name . '-icon', '', 'margin:0 auto 8px;') . $title . $second . '</div>'
+            : ($status !== '' ? $this->table('<td class="st" valign="middle" style="padding-right:12px;">' . $title . '</td><td class="st gap" align="right" valign="middle" style="width:1%;">' . $status . '</td>')
+            : ($hero ? $this->table('<td valign="middle" style="padding-right:12px;">' . $title . $second . '</td>' . ($icon ? '<td width="' . $icon[0] . '" align="right" valign="middle">' . $this->img($name . '-icon', '', '', 'hero') . '</td>' : ''))
+            : ($icon
+            ? $this->table('<td width="' . ($icon[0] + 14) . '" valign="middle">' . $this->img($name . '-icon') . '</td><td valign="middle"' . (isset($this->design['divider']) ? ' style="border-left:1px solid #' . $this->design['divider'] . ';padding-left:22px;"' : '') . '>' . $title . $second . '</td>')
+            : $title . $second)))), "14px {$t['text']}px " . (empty($t['rule']) ? '8px' : '12px'));
         if (! empty($t['rule'])) {
-            $html .= $this->row('<div style="height:4px;line-height:4px;font-size:1px;background:#' . $t['pink'] . ';">&nbsp;</div>', "0 {$t['text']}px 10px");
+            $html .= $this->row('<div style="height:4px;line-height:4px;font-size:1px;background:#' . $t['pink'] . ';' . (isset($this->design['short']) ? 'width:' . $this->design['short'] . '%;' : '') . '">&nbsp;</div>', "0 {$t['text']}px 10px");
         }
         $html .= $this->blocks($p);
 
-        $footer = array_map(fn ($l) => $this->inline($l), $this->texts($p['footer']));
+        $footer = array_map(fn ($l) => str_replace('font-weight:inherit', empty($t['bold_link']) ? 'font-weight:inherit' : 'font-weight:bold', $this->inline($l)), $this->texts($p['footer']));
+        if (! empty($t['plain_link'])) {
+            $footer = str_replace('text-decoration:underline', 'text-decoration:none', $footer);
+        }
         if (($t['bold_footer'] ?? '') === 'last' && $footer) {
             $footer[] = '<strong>' . array_pop($footer) . '</strong>';
         }
-        $line = empty($t['no_line']) ? 'border-top:1px solid #dde0e7;' : '';
+        $line = empty($t['no_line']) ? 'border-top:1px solid #' . ($t['foot'] ?? 'dde0e7') . ';' : '';
         $html .= $this->row('<div style="' . $line . 'padding-top:16px;">' . $this->text(implode('<br>', $footer), 17, ($t['bold_footer'] ?? '') === 'all', '000000', 23) . '</div>', "20px {$t['text']}px 28px");
 
         return '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -112,12 +130,12 @@ final class EmailDesigns
             . 'body{margin:0;padding:0;-webkit-text-size-adjust:100%}img{border:0}table{border-spacing:0}'
             . '@media(max-width:620px){.page{padding:12px 8px!important}.st{display:block!important;width:100%!important;box-sizing:border-box!important;height:auto!important}'
             . '.hs{display:none!important}.gap{padding-top:10px!important}.wide{width:100%!important}.fluid{width:100%!important;height:auto!important}'
-            . '.even{padding-left:0!important;padding-right:0!important}.bnd{padding-top:10px!important;padding-bottom:10px!important}.digit{padding:0 2px!important}.digit-box{width:38px!important}.pad{padding-left:16px!important;padding-right:16px!important}.lft{text-align:left!important;border-left:0!important}.wrap{word-break:break-word!important}}'
+            . '.even{padding-left:0!important;padding-right:0!important}.bnd{padding-top:10px!important;padding-bottom:10px!important}.digit{padding:0 2px!important}.digit-box{width:38px!important}.pad{padding-left:16px!important;padding-right:16px!important}.lft{text-align:left!important;border-left:0!important}.wrap{word-break:break-word!important}.hero{width:104px!important;height:auto!important}.nol{border-left:0!important}.tkl{width:122px!important}.amt{font-size:19px!important;line-height:25px!important;white-space:nowrap!important}.ppr{padding:12px 10px!important}.cmr{padding:10px 20px 14px!important}.vtl{padding-bottom:0!important}.lnk{font-size:17px!important}}'
             . '</style></head><body style="margin:0;padding:0;background:#' . $t['page'] . ';">'
             . '<div style="display:none;max-height:0;overflow:hidden;">' . e($p['preview']) . '</div>'
             . '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" bgcolor="#' . $t['page'] . '" style="background:#' . $t['page'] . ';"><tr><td class="page" align="center" style="padding:28px 12px;">'
             . '<table role="presentation" class="wide" width="600" cellspacing="0" cellpadding="0" bgcolor="#ffffff" style="width:600px;max-width:600px;background:#ffffff;">'
-            . $html . '</table></td></tr></table></body></html>';
+            . preg_replace('/<strong(?: style="([^"]*)")?>/', '<strong style="font-weight:bold;$1">', $html) . '</table></td></tr></table></body></html>';
     }
 
     /** The message: every block with the look of the block it came from. */
@@ -138,11 +156,12 @@ final class EmailDesigns
         $blocks = array_values($blocks);
         $paragraphs = array_keys(array_filter($blocks, fn ($b) => $b['type'] === 'p'));
         $last = $paragraphs && end($paragraphs) === count($blocks) - 1 ? end($paragraphs) : null;
-        $inPanel = $place === 'panel' && in_array('reset', array_column($blocks, 'type'), true);
+        // The button inside a box: only while that box is still in the message.
+        $inPanel = $place === 'panel' && array_filter($blocks, fn ($b) => in_array($b['type'], ['reset', 'redeem'], true) || ! empty($b['options']['holds_button']));
 
         for ($i = 0; $i < count($blocks); $i++) {
             $b = $blocks[$i];
-            if ($i === $last && $button && ! $second && $i > 0) {
+            if ($i === $last && $button && ! $second && $i > 0 && ! $inPanel) {
                 if ($place === 'before_last') {
                     $out .= $this->buttons($button, null, $this->design['align'] ?? 'right');
                     $button = null;
@@ -160,6 +179,9 @@ final class EmailDesigns
                 continue;
             }
             $next = $blocks[$i + 1]['type'] ?? '';
+            if ($inPanel && ! empty($b['options']['holds_button'])) {
+                $b['options']['with_button'] = $button;
+            }
             $out .= $b['type'] === 'reset' ? $this->reset($b['lines'], $inPanel ? $button : null)
                 : $this->{'draw' . ucfirst($b['type'])}($b['lines'], $b['options'] + ['next' => $next, 'first' => $i === 0]);
         }
@@ -213,8 +235,12 @@ final class EmailDesigns
             $d = isset($match[$b]) ? $defaults[$match[$b]] : null;
             $rows = isset($d['options']['each']) && is_array($this->data[$d['options']['each']] ?? null) ? $this->data[$d['options']['each']] : [[]];
             foreach ($rows as $row) {
-                $shown = array_values(array_filter(array_map(fn ($l) => $this->line($l, (array) $row), $lines), fn ($l) => ! $l['empty']));
+                $own = isset($d['options']['rows']) && is_string($d['options']['rows']) ? $d['options']['rows'] : null; // the block fills in its own rows
+                $shown = array_values(array_filter(array_map(fn ($l) => $this->line($l, (array) $row), $lines), fn ($l) => $own ? ! empty($this->data[$own]) : ! $l['empty']));
                 $labels = count(array_filter($lines, fn ($l) => str_contains($l, '{{')));
+                if (isset($d['options']['need']) && blank($this->data[$d['options']['need']] ?? null)) {
+                    continue;
+                }
                 if (! $shown || ($labels && ! array_filter($shown, fn ($l) => $l['variables']) && empty($d['options']['keep']))) {
                     continue; // nothing is known: no empty box or lonely title
                 }
@@ -253,7 +279,8 @@ final class EmailDesigns
     {
         $data = $extra + $this->data;
         preg_match_all('/\{\{\s*(\w+)\s*\}\}/', $raw, $m);
-        $filled = array_filter($m[1], fn ($v) => is_scalar($data[$v] ?? null) && trim((string) $data[$v]) !== '');
+        $main = array_diff($m[1], ['currency']) ?: $m[1]; // a currency alone says nothing
+        $filled = array_filter($main, fn ($v) => is_scalar($data[$v] ?? null) && trim((string) $data[$v]) !== '');
         $out = ['raw' => $raw, 'label' => '', 'value' => '', 'icon' => '', 'url' => '', 'variables' => $m[1], 'empty' => $m[1] && ! $filled];
         if (preg_match('/^\[([^\]]+)\]\(([^)]+)\)$/', $raw, $link)) {
             $url = trim($this->fill($link[2], $data, false));
@@ -264,7 +291,7 @@ final class EmailDesigns
             $out['icon'] = $mark[1] === '✓' ? 'check' : 'minus';
             $raw = $mark[2];
         }
-        if (preg_match('/^([^:|.]{1,60}(?:\.(?=:))?):\s+(.+)$/u', $raw, $pair) && ! preg_match('/^(https?|\[)/i', $raw)) {
+        if (preg_match('/^([^:|.]{1,60}(?:\.(?=:))?):\s+(.+)$/u', $raw, $pair) && ! preg_match('/^(https?|\[|\*\*)/i', $raw)) {
             $out['label'] = $this->fill($pair[1], $data);
             $raw = $pair[2];
         }
@@ -371,19 +398,25 @@ final class EmailDesigns
         $t = $this->t;
         $label = rtrim(strip_tags($button[0]), " →");
         $size = $full || mb_strlen($label) > 18 ? 17 : 19;
+        $full = $full || (! $outline && ! empty($t['full']));
         $color = $outline ? 'ffffff' : ($t['button'] ?? $t['pink']);
         $ink = $outline ? $t['teal'] : 'ffffff';
         $inner = $outline
             ? '<img src="' . e(($this->src)('download.png')) . '" width="22" height="20" alt="" style="border:0;vertical-align:-4px;margin-right:9px;">' . $label
-            : $label . '&nbsp;&rarr;';
+            : (isset($t['button_icon']) ? $this->small($t['button_icon'], 26) : '') . $label . '&nbsp;&rarr;';
 
         return '<table role="presentation" cellspacing="0" cellpadding="0"' . ($full ? ' width="100%"' : '') . ' style="border-collapse:separate;' . ($full ? 'width:100%;' : '') . '"><tr>'
             . '<td align="center" bgcolor="#' . $color . '" style="background-color:#' . $color . ';' . (isset($t['button2']) && ! $outline ? $this->gradient([$color, $t['button2']]) : '') . 'border-radius:' . ($t['inset'] > 20 ? 3 : 8) . 'px;' . ($outline ? "border:2px solid #{$t['teal']};" : '') . '">'
-            . '<a href="' . e($button[1]) . '" style="display:block;padding:' . ($outline ? '9px 14px' : '11px 20px') . ';' . self::FONT . "font-size:{$size}px;line-height:22px;font-weight:bold;color:#{$ink};text-decoration:none;white-space:nowrap;\">{$inner}</a></td></tr></table>";
+            . '<a href="' . e($button[1]) . '" style="display:block;padding:' . ($outline ? '9px 14px' : (! empty($t['full']) ? '11px 8px' : ($t['button_pad'] ?? '11px 20px'))) . ';' . self::FONT . "font-size:{$size}px;line-height:22px;font-weight:bold;color:#{$ink};text-decoration:none;white-space:nowrap;\">{$inner}</a></td></tr></table>";
     }
 
     private function buttons(?array $main, ?array $second, string $align): string
     {
+        if ($second && ! empty($this->design['link_below'])) {
+            $link = '<a href="' . e($second['url']) . '" style="color:#' . $this->t['teal'] . ';text-decoration:underline;">' . $second['value'] . '</a>';
+
+            return ($main ? $this->buttons($main, null, $align) : '') . $this->row($this->text($link, 17, true, $this->t['teal'], 23, 'text-align:center;'), "4px {$this->t['text']}px 4px");
+        }
         if ($second) {
             $second = [$second['value'], $second['url']];
 
@@ -392,14 +425,22 @@ final class EmailDesigns
                 : '<td>' . $this->button($second, false, true) . '</td>'), 12, 4);
         }
 
+        if (! empty($this->t['full'])) {
+            return $this->panel($this->button($main), 10, 8);
+        }
+
         return $this->row('<table role="presentation" align="' . $align . '" cellspacing="0" cellpadding="0"><tr><td>' . $this->button($main) . '</td></tr></table>', "10px {$this->t['inset']}px 8px" . ($align === 'left' ? " {$this->t['text']}px" : ''));
     }
 
     private function noteAndButton(array $lines, array $button): string
     {
-        $note = $this->text(implode('<br>', array_column($lines, 'value')), 17, false, '111111', 23);
+        $divider = $this->t['note_line'] ?? null;
+        if (isset($this->design['strong'])) {
+            $lines = array_map(fn ($l) => ['value' => str_replace('<strong>', '<strong style="color:#' . $this->design['strong'] . ';">', $l['value'])] + $l, $lines);
+        }
+        $note = $this->text(implode('<br>', array_column($lines, 'value')), 17, ! empty($this->t['note_bold']), '111111', 23);
 
-        return $this->row($this->table('<td class="st" valign="middle" style="padding-right:14px;">' . $note . '</td><td class="st gap" valign="middle" align="right" style="width:1%;"><table role="presentation" cellspacing="0" cellpadding="0"><tr><td>'
+        return $this->row($this->table('<td class="st" valign="middle" style="padding-right:14px;">' . $note . '</td><td class="st gap lft" valign="middle" align="right" style="width:1%;' . ($divider ? "border-left:1px solid #{$divider};padding-left:14px;" : '') . '"><table role="presentation" cellspacing="0" cellpadding="0"><tr><td>'
             . $this->button($button) . '</td></tr></table></td>'), "14px {$this->t['inset']}px 8px {$this->t['text']}px");
     }
 
@@ -877,6 +918,10 @@ final class EmailDesigns
             $lines = $block['lines'];
             $o = $block['options'];
             $title = $lines[0]['label'] === '' ? array_shift($lines) : null;
+            if (isset($o['facts'])) { // gift cards: "Label: value" lines under a coloured title
+                return ($title ? $this->text($title['value'], 19, true, $o['facts'], 26, 'padding-bottom:5px;') : '')
+                    . implode('', array_map(fn ($l) => $this->text($this->said($l), 17, false, '111111', 27, 'word-break:break-word;'), $lines));
+            }
             if (isset($o['head'])) { // estimates: coloured titles
                 return '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="width:100%;">' . ($title ? '<tr>' . $this->cell($this->text($title['value'], 19, true, 'ffffff'), 'padding:4px 14px;', $o['head'] === 'pink' ? $t['pink'] : $t['panel']) . '</tr>' : '')
                     . '<tr>' . $this->cell($this->pairs($lines, 0, ['right' => true, 'colon' => $o['head'] === 'pink']), 'padding:7px 14px 9px;', $o['back']) . '</tr></table>';

@@ -40,6 +40,7 @@ final class CustomerEmailTriggers
         self::on(Models\EcommerceAffiliate::class, 'created', 'affiliateCreated');
         self::on(Models\EcommerceAffiliate::class, 'updated', 'affiliateUpdated');
         self::on(Models\EcommerceAffiliate::class, 'deleted', 'affiliateDeleted');
+        self::on(Models\EcommerceReferralCommission::class, 'created', 'commissionCreated');
         self::on(Models\EcommerceReferralCommission::class, 'updated', 'commissionUpdated');
         self::on(Models\EcommerceAffiliatePayout::class, 'created', 'payoutCreated');
         self::on(Models\EcommerceAffiliatePayout::class, 'updated', 'payoutUpdated');
@@ -125,7 +126,7 @@ final class CustomerEmailTriggers
         return $to === self::status($m->getOriginal($field)) ? null : $to;
     }
 
-    private static function send(string $event, ?string $email, array $data, ?Model $about = null, array $options = []): void
+    private static function send(string $event, ?string $email, array|\Closure $data, ?Model $about = null, array $options = []): void
     {
         Mailer::queue($event, $data, $email, $options + ['about' => $about, 'to_admin' => true]);
     }
@@ -155,7 +156,7 @@ final class CustomerEmailTriggers
 
     private static function ticket(string $event, Models\EcommerceTicket $t, array $extra = [], array $options = []): void
     {
-        self::send($event, self::ticketEmail($t), $extra + self::ticketData($t), $t, $options);
+        self::send($event, self::ticketEmail($t), fn () => EmailModuleData::ticket($event, $t, $extra) + self::ticketData($t), $t, $options);
     }
 
     private static function ticketCreated(Models\EcommerceTicket $t): void
@@ -180,7 +181,7 @@ final class CustomerEmailTriggers
     private static function ticketReply(Models\EcommerceTicketReply $r): void
     {
         if ($r->admin_reply && ($t = Models\EcommerceTicket::find($r->ecommerce_ticket_id))) {
-            self::ticket('ticket_response', $t, ['response' => trim(strip_tags((string) $r->message))], ['once' => 'reply-' . $r->id]);
+            self::ticket('ticket_response', $t, ['response' => trim(strip_tags((string) $r->message)), 'reply_id' => $r->id], ['once' => 'reply-' . $r->id]);
         }
     }
 
@@ -223,7 +224,7 @@ final class CustomerEmailTriggers
 
     public static function voucher(string $event, Models\EcommerceVoucher $v, array $extra = [], array $options = []): void
     {
-        self::send($event, self::voucherEmail($v), $extra + self::voucherData($v), $v, $options);
+        self::send($event, self::voucherEmail($v), EmailModuleData::voucherEvent($event, $v, $extra) + self::voucherData($v), $v, $options);
     }
 
     private static function voucherCreated(Models\EcommerceVoucher $v): void
@@ -301,7 +302,9 @@ final class CustomerEmailTriggers
 
     public static function giftCard(string $event, Models\EcommerceGiftCard $c, array $extra = [], array $options = [], ?string $email = null): void
     {
-        self::send($event, $email ?: self::giftCardHolder($c), $extra + self::giftCardData($c), $c, $options);
+        // The purchase is only shown to the buyer.
+        $buyer = in_array($event, ['gift_card_delivered', 'gift_card_delivery_failed'], true);
+        self::send($event, $email ?: self::giftCardHolder($c), EmailModuleData::giftEvent($event, $c, $extra) + EmailModuleData::giftCard($c, null, $buyer) + self::giftCardData($c), $c, $options);
     }
 
     private static function giftCardUpdated(Models\EcommerceGiftCard $c): void
@@ -320,7 +323,7 @@ final class CustomerEmailTriggers
         } elseif ($to !== null && in_array($from, ['disabled', 'deactivated', 'suspended'], true) && in_array($to, ['active', 'delivered', 'partially used'], true)) {
             self::giftCard('gift_card_reactivated', $c);
         } elseif (in_array($to, ['voided', 'cancelled'], true)) {
-            self::giftCard('gift_card_voided', $c, ['reason' => $c->disabled_reason]);
+            self::giftCard('gift_card_voided', $c, ['reason' => $c->disabled_reason, 'cancelled_balance' => self::money($c->getOriginal('current_balance'), $c->currency)]);
         } elseif ($to === 'expired' && self::justExpired($c->expires_at)) {
             self::giftCard('gift_card_expired', $c, ['expired_balance' => self::money($c->getOriginal('current_balance'), $c->currency)]);
         }
@@ -340,6 +343,9 @@ final class CustomerEmailTriggers
             // Manual changes, and money put back after a refund or a reversed payment.
             self::giftCard('gift_card_balance_adjusted', $card, [
                 'adjustment_amount' => ((float) $tx->amount > 0 ? '+' : '') . self::money($tx->amount, $card->currency),
+                'adjustment_id' => sprintf('ADJ-%s-%05d', now()->format('Y'), $tx->id),
+                // The card is changed before its transaction is written.
+                'previous_balance' => self::money((float) $card->current_balance - (float) $tx->amount, $card->currency),
                 'reason' => $tx->notes,
             ], $once);
         }
@@ -347,14 +353,16 @@ final class CustomerEmailTriggers
 
     private static function giftCardOrderUpdated(Models\EcommerceGiftCardOrder $o): void
     {
+        if (self::changedTo($o, 'payment_status') === 'paid') {
+            $card = fn () => Models\EcommerceGiftCard::where('order_id', $o->id)->first();
+            self::send('gift_card_purchased', $o->buyer_email, fn () => ['customer_name' => $o->buyer_name, 'business_name' => $o->buyer_business_name] + EmailModuleData::giftPurchase($card(), $o->fresh() ?? $o), $o, ['once' => 'order-' . $o->id]);
+        }
         if (self::changedTo($o, 'payment_status') === 'refunded') {
             self::send('gift_card_refunded', $o->buyer_email, [
                 'customer_name' => $o->buyer_name,
                 'business_name' => $o->buyer_business_name,
                 'order_number' => $o->order_number,
-                'refund_amount' => self::money($o->refund_amount ?: $o->giftcard_amount),
-                'refund_method' => ucwords(str_replace('_', ' ', (string) $o->payment_method)),
-            ], Models\EcommerceGiftCard::where('order_id', $o->id)->first(), ['once' => 'order-' . $o->id]);
+            ] + EmailModuleData::giftRefund($o), Models\EcommerceGiftCard::where('order_id', $o->id)->first(), ['once' => 'order-' . $o->id]);
         }
     }
 
@@ -369,10 +377,7 @@ final class CustomerEmailTriggers
 
     private static function affiliateData(Models\EcommerceAffiliate $a): array
     {
-        return [
-            'affiliate_code' => $a->affiliate_code,
-            'referral_link' => rtrim((string) config('services.website.url'), '/') . '/?ref=' . $a->affiliate_code,
-        ];
+        return EmailModuleData::affiliate($a);
     }
 
     private static function affiliateCreated(Models\EcommerceAffiliate $a): void
@@ -398,7 +403,15 @@ final class CustomerEmailTriggers
     private static function affiliateDeleted(Models\EcommerceAffiliate $a): void
     {
         if (! in_array(self::status($a->status), ['banned', 'terminated', 'pending'], true)) {
-            self::affiliate('affiliate_terminated', $a->user_id, self::affiliateData($a), $a);
+            self::affiliate('affiliate_terminated', $a->user_id, ['account_status' => 'Terminated'] + self::affiliateData($a), $a);
+        }
+    }
+
+    /** A sign-up reward is approved the moment it is earned; rewards found again later for old sign-ups are not announced. */
+    private static function commissionCreated(Models\EcommerceReferralCommission $c): void
+    {
+        if (self::status($c->status) === 'completed' && $c->created_at && $c->created_at->gt(now()->subDays(2))) {
+            self::commission('affiliate_commission_approved', $c);
         }
     }
 
@@ -406,23 +419,47 @@ final class CustomerEmailTriggers
     {
         $from = self::status($c->getOriginal('status'));
         $to = self::changedTo($c);
-        $data = [
-            'commission_reference' => 'COM-' . $c->id,
-            'commission_amount' => self::money($c->commission_amount),
-            'order_number' => $c->order_id ? Models\EcommerceOrder::whereKey($c->order_id)->value('order_number') : null,
-        ];
         $back = round((float) $c->refunded_amount - (float) $c->getOriginal('refunded_amount'), 2);
 
         if ($from === 'pending' && in_array($to, ['approved', 'completed'], true)) {
-            self::affiliate('affiliate_commission_approved', $c->referrer_id, $data, $c, ['once' => 'commission-' . $c->id]);
-        } elseif (in_array($to, ['declined', 'denied'], true)) {
-            self::affiliate('affiliate_commission_denied', $c->referrer_id, $data + ['reason' => $c->decline_reason], $c);
+            self::commission('affiliate_commission_approved', $c);
+        } elseif (in_array($to, ['declined', 'denied'], true) || ($from === 'pending' && $to === 'void')) {
+            // A pending commission that is dropped was never approved, so there is nothing to take back.
+            self::commission('affiliate_commission_denied', $c, null, $c->decline_reason);
         } elseif ($back > 0 || in_array($to, ['reversed', 'partially reversed', 'void'], true)) {
-            self::affiliate('affiliate_commission_reversed', $c->referrer_id, $data + [
-                'reversed_amount' => self::money($back > 0 ? $back : $c->commission_amount),
-                'reason' => self::$commissionReason ?: $c->decline_reason,
-            ], $c);
+            self::commission('affiliate_commission_reversed', $c, $back > 0 ? $back : null, self::$commissionReason ?: $c->decline_reason);
         }
+    }
+
+    /** @var array<string, array<int, array>> decided in this request: event and affiliate => commissions */
+    private static array $commissions = [];
+
+    /** Commissions of one affiliate that are decided together go out in one email. */
+    private static function commission(string $event, Models\EcommerceReferralCommission $c, ?float $taken = null, ?string $reason = null): void
+    {
+        \Illuminate\Support\Facades\DB::afterCommit(function () use ($event, $c, $taken, $reason) {
+            $key = $event . '|' . $c->referrer_id;
+            $first = empty(self::$commissions[$key]);
+            self::$commissions[$key][] = [$c, $taken, $reason];
+            $send = function () use ($key, $event) {
+                $items = self::$commissions[$key] ?? [];
+                unset(self::$commissions[$key]);
+                try {
+                    $user = $items ? User::find($items[0][0]->referrer_id) : null;
+                    if ($user) {
+                        $once = 'commission-' . implode('-', array_map(fn ($i) => $i[0]->id . ($i[1] ? '/' . $i[0]->refunded_amount : ''), $items));
+                        Mailer::queue($event, EmailModuleData::commissions($event, $items) + ['customer_name' => $user->name], $user->email, ['about' => $items[0][0], 'to_admin' => true, 'once' => $once]);
+                    }
+                } catch (\Throwable $e) {
+                    \Illuminate\Support\Facades\Log::error("Email trigger [{$event}] failed: " . $e->getMessage());
+                }
+            };
+            if (app()->runningInConsole()) {
+                $send();
+            } elseif ($first) {
+                app()->terminating($send);
+            }
+        });
     }
 
     /** Reason typed by the admin while a commission is being reversed (it is not kept on the commission). */
@@ -456,7 +493,7 @@ final class CustomerEmailTriggers
             default => 'affiliate_payout_requested',
         };
         if ($event) {
-            self::affiliate($event, $p->user_id, self::payoutData($p), $p, ['once' => 'payout-' . $p->id]);
+            self::affiliate($event, $p->user_id, EmailModuleData::payout($event, $p) + self::payoutData($p), $p, ['once' => 'payout-' . $p->id]);
         }
     }
 
@@ -471,7 +508,7 @@ final class CustomerEmailTriggers
             default => null,
         };
         if ($event) {
-            self::affiliate($event, $p->user_id, self::payoutData($p), $p, ['once' => 'payout-' . $p->id]);
+            self::affiliate($event, $p->user_id, EmailModuleData::payout($event, $p) + self::payoutData($p), $p, ['once' => 'payout-' . $p->id]);
         }
     }
 
@@ -784,9 +821,9 @@ final class CustomerEmailTriggers
 
     /* ------------------------------------------------------------------ contracts */
 
-    public static function contract(string $event, Models\Contract $c, array $extra = [], array $options = []): void
+    public static function contract(string $event, Models\Contract $c, array|\Closure $extra = [], array $options = []): void
     {
-        self::send($event, $c->client['email'] ?? null, $extra + [
+        self::send($event, $c->client['email'] ?? null, fn () => EmailModuleData::contract($event, $c, value($extra)) + [
             'customer_name' => $c->client['contact'] ?? null,
             'business_name' => $c->client['company'] ?? null,
             'contract_number' => $c->number,
@@ -804,16 +841,19 @@ final class CustomerEmailTriggers
         match (self::changedTo($c)) {
             'active' => $signed && $from === 'pending' ? self::contract('contract_signed', $c) : null,
             'expired' => self::contract('contract_expired', $c),
-            'cancelled' => self::contract($from === 'active' ? 'contract_terminated' : 'contract_cancelled', $c),
+            'cancelled' => self::contract($from === 'active' ? 'contract_terminated' : 'contract_cancelled', $c, ['reason' => EmailModuleData::reason(self::$contractReason)]),
             default => null,
         };
     }
+
+    /** The note typed by the admin with a new status (it is only written in the history afterwards). */
+    public static ?string $contractReason = null;
 
     private static function contractAmendment(Models\ContractAmendment $a): void
     {
         $contract = Models\Contract::find($a->contract_id);
         if ($contract) {
-            self::contract('contract_modification_requested', $contract, ['changes' => trim($a->title . '. ' . $a->description)], ['once' => 'amendment-' . $a->id]);
+            self::contract('contract_modification_requested', $contract, fn () => ['changes' => trim($a->title . '. ' . $a->description)] + EmailModuleData::amendment($a->fresh() ?? $a, $contract), ['once' => 'amendment-' . $a->id]);
         }
     }
 

@@ -61,9 +61,12 @@ class ProgramChangeEmails
     {
         foreach (['loyalty_settings' => ['loyalty_program_changes', self::LOYALTY], 'affiliate_settings' => ['affiliate_program_changes', self::AFFILIATE]] as $column => [$event, $labels]) {
             // Settings that were never saved before ran on the defaults.
-            $defaults = $column === 'loyalty_settings' ? LoyaltyService::defaults() : [];
+            $defaults = $column === 'loyalty_settings' ? LoyaltyService::defaults()
+                : array_filter(array_map(fn ($c) => $s->getOriginal($c), array_combine($c = ['referral_commission_percentage', 'referral_reward_referrer', 'referral_reward_referee'], $c)), fn ($v) => $v !== null);
             if ($s->wasChanged($column) && ($changes = self::changes($labels, self::list($s->getOriginal($column)) + $defaults, self::list($s->{$column})))) {
-                self::announce($event, null, $changes);
+                // The same changes as rows for the table of the designed email.
+                $rows = self::rows($labels, self::list($s->getOriginal($column)) + $defaults, self::list($s->{$column}));
+                self::announce($event, null, $changes, ['changes_rows' => $rows] + ($column === 'loyalty_settings' ? ['program_benefits' => \App\Support\EmailModuleData::loyaltyBenefits(self::list($s->{$column}) + $defaults)] : []));
             }
         }
     }
@@ -110,11 +113,63 @@ class ProgramChangeEmails
         return $out;
     }
 
+    /** @return array<string, array{0: string, 1: string, 2: string}> label => [label, previous, new] */
+    private static function rows(array $labels, array $before, array $after): array
+    {
+        $rows = [];
+        foreach (self::changes($labels, $before, $after) as $label => $sentence) {
+            $key = array_search($label, $labels, true);
+            $name = trim(preg_replace('/ \((\$|%|days)\)$/', '', $label));
+            $show = function ($v) use ($label) {
+                if (is_bool($v) || in_array($v, ['true', 'false'], true)) {
+                    return filter_var($v, FILTER_VALIDATE_BOOLEAN) ? 'Yes' : 'No';
+                }
+                if (! is_scalar($v) || trim((string) $v) === '') {
+                    return null;
+                }
+                if (is_numeric($v)) {
+                    $n = rtrim(rtrim(number_format((float) $v, 4), '0'), '.');
+
+                    return match (true) {
+                        str_ends_with($label, '($)') => (float) $v < .1 && (float) $v > 0 ? '$' . $n : '$' . number_format((float) $v, 2) . ' USD',
+                        str_ends_with($label, '(%)') => $n . '%',
+                        str_ends_with($label, '(days)') => $n . ((float) $v === 1.0 ? ' day' : ' days'),
+                        default => $n,
+                    };
+                }
+
+                return strlen((string) $v) < 60 ? str_replace(['|', "\n"], ['/', ' '], (string) $v) : null;
+            };
+            [$from, $to] = [$show($before[$key]), $show($after[$key])];
+            $rows[$label] = $from !== null && $to !== null ? [$name, $from, $to] : [$name, '—', 'Updated'];
+        }
+
+        return $rows;
+    }
+
+    /** Announcements saved before the table existed: "Label: new (was old)". */
+    private static function oldRows(array $changes): array
+    {
+        $rows = [];
+        foreach ($changes as $label => $sentence) {
+            $rows[] = preg_match('/^' . preg_quote($label, '/') . ': (.*?)(?: \(was (.*)\))?$/s', $sentence, $m) ? [$label, $m[2] ?? '—', $m[1]] : [$label, '—', 'Updated'];
+        }
+
+        return $rows;
+    }
+
     private static function announce(string $event, ?string $subject, array $changes, array $data = []): void
     {
         $waiting = EmailBroadcast::where('event_key', $event)->where('subject_key', $subject)->where('status', 'pending')->where('last_recipient_id', 0)->first();
         if (isset($waiting->payload['old_price'])) {
             $data = ['old_price' => $waiting->payload['old_price']] + $data + ['new_price' => $waiting->payload['new_price'] ?? null];
+        }
+        if (isset($data['changes_rows'])) {
+            $data['changes_rows'] = $data['changes_rows'] + ($waiting->payload['changes_rows'] ?? []);
+            foreach ($waiting->payload['changes_rows'] ?? [] as $label => $row) {
+                // Changed twice before the email went out: the members knew the first value.
+                $data['changes_rows'][$label][1] = $row[1];
+            }
         }
         $payload = $data + ['effective_date' => now()->format('M j, Y'), 'changes_list' => array_merge($waiting->payload['changes_list'] ?? [], $changes)];
         $values = ['payload' => $payload, 'send_after' => now()->addMinutes(self::WAIT_MINUTES)];
@@ -137,8 +192,10 @@ class ProgramChangeEmails
                     'customer_name' => $name,
                     // The new price has its own place in the membership email.
                     'changes' => implode("\n", array_diff_key($b->payload['changes_list'] ?? [], isset($b->payload['new_price']) ? ['Price' => 1] : [])),
+                    'changes_table' => implode("\n", array_map(fn ($r) => implode(' | ', $r), $b->payload['changes_rows'] ?? self::oldRows($b->payload['changes_list'] ?? []))) ?: null,
+                    'wording' => ['Please review the changes below before they take effect.' => 'Please review the changes below.'],
                     'membership_row_id' => $b->event_key === 'membership_plan_changes' ? $id : null,
-                ] + array_diff_key($b->payload, ['changes_list' => 1]), $email, null, false, ['once' => 'broadcast-' . $b->id]);
+                ] + array_diff_key($b->payload, ['changes_list' => 1, 'changes_rows' => 1]), $email, null, false, ['once' => 'broadcast-' . $b->id]);
                 $b->update(['last_recipient_id' => $id, 'sent_count' => $b->sent_count + 1]);
                 $sent++;
             }

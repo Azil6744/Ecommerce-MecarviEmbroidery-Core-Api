@@ -50,6 +50,14 @@ class AccountEmails
         };
     }
 
+    /** The same change can reach us from two services and is told once; another new value is another change. */
+    public static function change(array $data): string
+    {
+        $new = array_intersect_key($data, array_flip(['new_name', 'new_phone', 'new_email', 'birthday']));
+
+        return 'account' . preg_replace('/[^\p{L}\p{N}]+/u', '', mb_strtolower(implode('|', $new)));
+    }
+
     public static function send(string $event, ?User $user, array $data = [], ?Request $request = null, ?string $to = null): void
     {
         if (! $user && ! $to) {
@@ -57,7 +65,7 @@ class AccountEmails
         }
         EmailNotificationService::queue($event, $data + [
             'customer_name' => $user?->name,
-        ] + ($request ? self::context($request->ip(), $request->userAgent()) : []), $to ?: $user->email, ['dedupe' => 'account'] + ($to && $user ? [
+        ] + ($request ? self::context($request->ip(), $request->userAgent()) : []), $to ?: $user->email, ['dedupe' => self::change($data)] + ($to && $user ? [
             'audience' => EmailNotificationService::audienceFor($user),
         ] : []));
     }

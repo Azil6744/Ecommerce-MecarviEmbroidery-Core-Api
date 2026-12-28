@@ -86,7 +86,7 @@ class InternalNotificationController extends Controller
         $logs = $this->emails->sendEvent($validated['event'], $data, $validated['email'], ['email'], true, array_filter([
             'audience' => $audience,
             // The same change can reach us from two services; a code or link is always a new email.
-            'dedupe' => $code ? hash('sha256', $code) : 'account',
+            'dedupe' => $code ? hash('sha256', $code) : \App\Services\AccountEmails::change($data),
         ]));
 
         return response()->json(['success' => true, 'sent' => collect($logs)->contains(fn ($log) => $log?->recipient_type === 'customer' && $log->status === 'sent')]);

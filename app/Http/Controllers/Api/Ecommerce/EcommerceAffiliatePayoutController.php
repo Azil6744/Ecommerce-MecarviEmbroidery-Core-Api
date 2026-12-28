@@ -474,7 +474,10 @@ class EcommerceAffiliatePayoutController extends Controller
             'customer_name' => $customerName,
             'amount' => $amountStr,
             'payout_method' => $methodLabel,
-        ], $recipientEmail, null, true, ['about' => $affiliate]);
+            'affiliate_id' => $affiliate->affiliate_code,
+            'info_status' => ($saved = filled($affiliate->payout_details)) ? 'Update required' : 'Not provided',
+            'reason' => $saved ? "Please review your {$methodLabel} details and update them if needed." : "We don’t have your {$methodLabel} details yet. Please add them so we can pay your commissions.",
+        ] + ($saved ? \App\Support\EmailModuleData::account($methodLabel, null, $affiliate->payout_details) : []), $recipientEmail, null, true, ['about' => $affiliate]);
         if (! $this->wasSent($logs)) {
             return response()->json(['success' => false, 'message' => "The email to {$recipientEmail} could not be sent. " . ($logs[0]->error_message ?? '')], 422);
         }
@@ -510,7 +513,7 @@ class EcommerceAffiliatePayoutController extends Controller
         $customerName = $user?->name ?: ($payout->affiliate?->affiliate_code ?: 'Affiliate Partner');
         $logs = app(\App\Services\EmailNotificationService::class)->sendEvent('affiliate_payout_issued', [
             'customer_name' => $customerName,
-        ] + array_filter(['date' => \App\Support\CustomerEmailTriggers::day($payout->paid_at)]) + \App\Support\CustomerEmailTriggers::payoutData($payout), $recipientEmail, null, true, ['about' => $payout]);
+        ] + array_filter(['date' => \App\Support\CustomerEmailTriggers::day($payout->paid_at)]) + \App\Support\EmailModuleData::payout('affiliate_payout_issued', $payout) + \App\Support\CustomerEmailTriggers::payoutData($payout), $recipientEmail, null, true, ['about' => $payout]);
         if (! $this->wasSent($logs)) {
             return response()->json(['success' => false, 'message' => "The receipt could not be sent to {$recipientEmail}. " . ($logs[0]->error_message ?? '')], 422);
         }

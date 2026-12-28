@@ -224,7 +224,7 @@ class SendEmailReminders extends Command
         Models\EcommerceTicket::where('status', 'waiting_customer')->get()->each(function ($t) {
             $asked = $this->unanswered(Models\EcommerceTicketReply::where('ecommerce_ticket_id', $t->id)->latest('id')->first(), fn ($r) => (bool) $r->admin_reply, $t->last_staff_reply_at ?: $t->updated_at);
             if ($asked) {
-                EmailNotificationService::queue('ticket_response_reminder', Emails::ticketData($t), Emails::ticketEmail($t), ['about' => $t, 'once' => "ticket-{$t->id}-{$asked->toDateString()}"]);
+                EmailNotificationService::queue('ticket_response_reminder', fn () => \App\Support\EmailModuleData::ticket('ticket_response_reminder', $t) + Emails::ticketData($t), Emails::ticketEmail($t), ['about' => $t, 'once' => "ticket-{$t->id}-{$asked->toDateString()}"]);
                 app(\App\Services\SupportTicketService::class)->notifyPanel($t, 'ticket_response_reminder', $asked->toDateString());
             }
         });

@@ -154,7 +154,11 @@ class AdminContractController extends Controller
             $labels = array_map(fn ($f) => $this->fieldLabel($f), $other);
             $contract->log('contract', 'updated', 'Contract Updated', 'Updated ' . implode(', ', array_unique($labels)) . '.');
         }
-        $this->notifyClient($contract, $request, 'updated');
+        // What the client can see in the contract; notes and settings of the team stay out.
+        $visible = array_diff($changed, ['notes', 'notify_client', 'signatures', 'status', 'user_id', 'updated_at', 'version', 'sections']);
+        $this->notifyClient($contract, $request, 'updated', array_filter(['updated_fields' => \App\Support\EmailModuleData::contractChanges(
+            array_combine($visible, array_map(fn ($f) => $this->fieldLabel($f), $visible)) + (in_array('sections', $changed, true) ? ['sections' => 'contract details'] : []), $before, $contract
+        )]));
 
         return response()->json(['success' => true, 'message' => "Contract {$contract->number} updated.", 'data' => ['id' => $contract->id, 'number' => $contract->number]]);
     }
@@ -170,7 +174,10 @@ class AdminContractController extends Controller
             return response()->json(['success' => false, 'message' => 'The end date has passed. Change the end date (Edit Contract) or add an amendment before making it Active.'], 422);
         }
         $old = $contract->status;
+        // Shown in the email, which is sent when the contract changes.
+        CustomerEmailTriggers::$contractReason = $data['note'] ?? null;
         $contract->update(['status' => $data['status']]);
+        CustomerEmailTriggers::$contractReason = null;
         $contract->log('contract', 'status_changed', 'Status Changed', 'Status changed from ' . ucfirst($old) . ' to ' . ucfirst($data['status']) . '.' . (! empty($data['note']) ? ' ' . trim($data['note']) : ''));
 
         return response()->json(['success' => true, 'message' => "Contract {$contract->number} is now " . ucfirst($data['status']) . '.']);
@@ -1115,7 +1122,7 @@ class AdminContractController extends Controller
     }
 
     /** Emails the client a short notice when "Notify client about this contract" is ticked. */
-    private function notifyClient(Contract $c, Request $request, string $event): void
+    private function notifyClient(Contract $c, Request $request, string $event, array $extra = []): void
     {
         $email = $c->client['email'] ?? null;
         if (! $request->boolean('notify_client') || ! $email) {
@@ -1123,7 +1130,7 @@ class AdminContractController extends Controller
         }
         // A new contract that is already active was signed on paper; any other new one still has to be signed.
         $key = $event !== 'created' ? 'contract_revised' : ($c->status === 'active' ? 'contract_signed' : 'contract_ready');
-        CustomerEmailTriggers::contract($key, $c);
+        CustomerEmailTriggers::contract($key, $c, $extra);
     }
 
     private function nextNumber(): string

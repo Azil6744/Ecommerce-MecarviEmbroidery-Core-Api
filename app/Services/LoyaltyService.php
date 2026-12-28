@@ -682,15 +682,15 @@ class LoyaltyService
         $before = self::tierFor($lifetimeBefore, $business);
         $after = self::tierFor($lifetimeAfter, $business);
         if ($after['min_points'] < $before['min_points']) {
-            self::notify($user, 'loyalty_tier_downgraded', self::tierData($before, $after), 'notify_on_tier_upgrade');
+            self::notify($user, 'loyalty_tier_downgraded', self::tierData($before, $after) + ['reason' => "Your points are now below the number needed for {$before['name']} status."], 'notify_on_tier_upgrade');
         }
     }
 
     private static function tierData(array $before, array $after): array
     {
-        $benefits = array_filter([(float) ($after['bonus_percent'] ?? 0) > 0 ? '+' . (float) $after['bonus_percent'] . '% bonus points' : null, $after['perk_badge'] ?? null]);
+        $benefits = array_filter([(float) ($after['bonus_percent'] ?? 0) > 0 ? '+' . (float) $after['bonus_percent'] . '% bonus points on eligible purchases' : null, $after['perk_badge'] ?? null]);
 
-        return ['tier_name' => $after['name'], 'previous_tier' => $before['name'], 'tier_benefits' => implode(', ', $benefits) ?: null];
+        return ['tier_name' => $after['name'], 'previous_tier' => $before['name'], 'tier_benefits' => implode("\n", $benefits) ?: null];
     }
 
     /** The customer is told when their rewards account is locked or unlocked. */
@@ -1121,7 +1121,7 @@ class LoyaltyService
                 $balance->lifetime_earned += $released;
                 self::persist($balance);
                 self::syncCentralAuth($user, $released, 'earned', "Points released ({$referenceType} #{$referenceId})");
-                self::notify($user, 'loyalty_points_earned', ['points_earned' => $released, 'order_number' => $referenceId, 'points_balance' => $balance->available_points], 'notify_members_on_earn');
+                self::notify($user, 'loyalty_points_earned', ['points_earned' => $released, 'order_number' => $referenceType === 'gift_card_order' ? (\App\Models\EcommerceGiftCardOrder::whereKey($referenceId)->value('order_number') ?: $referenceId) : $referenceId, 'points_balance' => $balance->available_points], 'notify_members_on_earn');
                 self::checkTierUpgrade($user, $lifetimeBefore, (int) $balance->lifetime_earned);
 
                 return true;
@@ -1498,6 +1498,8 @@ class LoyaltyService
             self::notify($user, 'loyalty_point_redemption', [
                 'points_redeemed' => $points,
                 'reward_description' => "a \${$dollar} discount on Order #{$order->order_number}",
+                'order_number' => $order->order_number,
+                'loyalty_discount' => '$' . number_format((float) $dollar, 2),
                 'points_balance' => $balance->available_points,
             ], 'notify_on_redeem');
 
@@ -1915,7 +1917,7 @@ class LoyaltyService
                 $balance->expired_points += $expired;
                 self::persist($balance);
                 self::syncCentralAuth($user, -$expired, 'expired', "{$expired} points expired.");
-                self::notify($user, 'loyalty_points_expired', ['points_expired' => $expired, 'points_balance' => $balance->available_points], 'notify_on_expired');
+                self::notify($user, 'loyalty_points_expired', ['points_expired' => $expired, 'points_balance' => $balance->available_points, 'expiry_date' => Carbon::parse($onlyDue ? $lots->max('expiration_date') : now())->format('M j, Y')], 'notify_on_expired');
             }
 
             return $expired;
@@ -1943,7 +1945,12 @@ class LoyaltyService
             $first = $group->min('expiration_date');
             LoyaltyNotifier::send($user, 'loyalty_points_expiring', [
                 'points_expiring' => $points,
+                'points_balance' => (int) CustomerPointsBalance::where('user_id', $uid)->value('available_points'),
                 'expiry_date' => Carbon::parse($first)->format('M j, Y'),
+                'days_left' => $s['expiration_reminder_days'] . ((int) $s['expiration_reminder_days'] === 1 ? ' day' : ' days'),
+                'expiring_points' => $group->groupBy(fn ($lot) => Carbon::parse($lot->expiration_date)->toDateString())->sortKeys()->map(fn ($lots, $day) => implode(' | ', [
+                    Carbon::parse($day)->format('M j, Y'), number_format((int) $lots->sum('remaining_points')) . ' points', \App\Support\EmailDesignData::days((int) Carbon::today()->diffInDays(Carbon::parse($day))),
+                ]))->implode("\n"),
                 'dollar_value' => number_format($points * $s['points_to_dollar_ratio'], 2),
             ]);
             Tx::whereIn('id', $group->pluck('id'))->update(['expiry_reminder_sent_at' => now()]);

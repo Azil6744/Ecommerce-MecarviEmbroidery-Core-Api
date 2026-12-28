@@ -319,7 +319,7 @@ class AdminTicketController extends Controller
         $this->tickets->log($ticket, $staff->id, 'escalated', 'Ticket escalated', 'The ticket was passed to a senior member of our team.');
         $this->tickets->notifyPanel($ticket, 'ticket_escalated');
         if (CustomerEmailTriggers::$enabled && ($email = CustomerEmailTriggers::ticketEmail($ticket))) {
-            EmailNotificationService::queue('ticket_escalated', CustomerEmailTriggers::ticketData($ticket), $email, ['about' => $ticket, 'once' => "ticket-{$ticket->id}-escalated"]);
+            EmailNotificationService::queue('ticket_escalated', fn () => \App\Support\EmailModuleData::ticket('ticket_escalated', $ticket) + CustomerEmailTriggers::ticketData($ticket), $email, ['about' => $ticket, 'once' => "ticket-{$ticket->id}-escalated"]);
         }
     }
 

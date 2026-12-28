@@ -36,8 +36,17 @@ class VaultEmails
 
     public static function credit(string $event, User $user, float $amount, string $description, ?string $reference, float $balance, array $extra = []): void
     {
-        self::send($event, $user, $extra + [
-            'amount' => self::money(abs($amount)),
+        $taken = in_array($event, ['store_credit_reversed', 'store_credit_redeemed', 'store_credit_expired'], true);
+        $day = \App\Support\CustomerEmailTriggers::day(now());
+        self::send($event, $user, $extra + match ($event) {
+            'store_credit_issued' => ['credit_id' => $reference, 'issued_date' => $day, 'status' => 'Active', 'reason' => $description,
+                'wording' => filled($extra['expiry_date'] ?? null) ? [] : ['Use your Store Credit before the expiration date.' => 'Your Store Credit does not expire.']],
+            'store_credit_reversed' => ['reversal_id' => $reference, 'reversal_type' => $balance > 0 ? 'Partial reversal' : 'Full balance', 'status' => 'Completed'],
+            default => ['transaction_id' => $reference, 'transaction_date' => $day, 'status' => 'Completed'],
+        } + [
+            'currency' => 'USD',
+            'date' => $day,
+            'amount' => in_array($event, ['store_credit_expiring'], true) ? self::money(abs($amount)) : ($taken ? '-' : '+') . self::money(abs($amount)),
             'description' => $description,
             'reference_number' => $reference,
             'store_credit_balance' => self::money($balance),

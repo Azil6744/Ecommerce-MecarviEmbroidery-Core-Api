@@ -547,11 +547,14 @@ class AffiliateCommissionService
 
             // Already released: claw the remaining amount back (affiliate earnings first, then wallet).
             try {
+                \App\Support\CustomerEmailTriggers::$commissionReason = $reason; // for the email about it
                 self::reverse($c, self::netAmount($c), "Commission clawback: {$reason} (order {$orderId})", 'Affiliate Deduction');
                 $count++;
             } catch (\Throwable $e) {
                 Log::warning("Affiliate clawback failed for commission {$c->id}: " . $e->getMessage());
                 $c->update(['flagged' => true, 'flag_reason' => $reason . ' - clawback failed, manual review required']);
+            } finally {
+                \App\Support\CustomerEmailTriggers::$commissionReason = null;
             }
         }
 

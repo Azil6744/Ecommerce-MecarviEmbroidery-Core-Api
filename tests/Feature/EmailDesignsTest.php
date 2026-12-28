@@ -68,7 +68,7 @@ class EmailDesignsTest extends TestCase
 
     public function test_every_design_is_sent_for_both_audiences_without_open_variables(): void
     {
-        $this->assertCount(54, EmailDesigns::all());
+        $this->assertCount(126, EmailDesigns::all());
         $service = app(EmailNotificationService::class);
         foreach (array_keys(EmailDesigns::all()) as $event) {
             foreach (['customer', 'business'] as $audience) {
@@ -79,14 +79,16 @@ class EmailDesignsTest extends TestCase
                 $this->assertStringNotContainsString('{{', $mail['html'], $event);
                 $this->assertDoesNotMatchRegularExpression('/Example [a-z]/', $mail['text'], $event);
                 $this->assertStringContainsString($audience === 'business' ? 'Hi Thomas Creative LLC,' : 'Hi Marcus,', $mail['text'], $event);
-                $this->assertStringContainsString('Need assistance? Contact support', $mail['text'], $event);
+                // Emails whose button already opens support only name the company below.
+                $footer = trim(strtok(preg_replace('/\[([^\]]+)\]\([^)]*\)/', '$1', EmailDesigns::content($event, $audience)['footer_text']), "\n"));
+                $this->assertStringContainsString($footer, $mail['text'], $event);
                 $this->assertStringContainsString('cid:', $mail['html'], $event);
                 $this->assertGreaterThan(0, count($mail['email']->getAttachments()), $event);
                 foreach ($mail['email']->getAttachments() as $picture) {
                     $this->assertStringEndsWith('.png', (string) $picture->getFilename(), $event);
                 }
                 $plain = (string) $mail['email']->getTextBody();
-                $this->assertStringContainsString('Need assistance? Contact support', $plain, $event);
+                $this->assertStringContainsString($footer, $plain, $event);
                 $this->assertDoesNotMatchRegularExpression('/<\w|\{\{/', $plain, $event);
             }
         }

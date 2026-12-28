@@ -1376,10 +1376,10 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
         $setting = EmailNotificationSetting::firstOrCreate([], [
             'is_enabled' => true,
             'mailer' => 'smtp',
-            'smtp_host' => env('MAIL_HOST'),
-            'smtp_port' => env('MAIL_PORT', 587),
-            'smtp_username' => env('MAIL_USERNAME'),
-            'smtp_encryption' => env('MAIL_ENCRYPTION', 'tls'),
+            'smtp_host' => env('MAIL_HOST') ?: config('mail.mailers.smtp.host'),
+            'smtp_port' => env('MAIL_PORT') ?: config('mail.mailers.smtp.port', 587),
+            'smtp_username' => env('MAIL_USERNAME') ?: config('mail.mailers.smtp.username'),
+            'smtp_encryption' => env('MAIL_ENCRYPTION') ?: config('mail.mailers.smtp.encryption', 'tls'),
             'from_name' => 'Mecarvi Embroidery',
             'from_email' => config('mail.from.address', 'noreply@mecarvi.com'),
         ]);
@@ -1396,14 +1396,15 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
      * Sends after the work that caused it is saved (and, on the website, after the page has answered),
      * so an email never goes out for a change that was rolled back and never slows the change down.
      */
-    public static function queue(string $eventKey, array $data, ?string $email, array $options = []): void
+    public static function queue(string $eventKey, array|\Closure $data, ?string $email, array $options = []): void
     {
-        if (! filled($email) && ! filled($data['customer_email'] ?? null)) {
+        // A closure is read when the email goes out: files and history lines saved after the record are then there.
+        if (! filled($email) && ($data instanceof \Closure || ! filled($data['customer_email'] ?? null))) {
             return;
         }
         $send = function () use ($eventKey, $data, $email, $options) {
             try {
-                app(self::class)->sendEvent($eventKey, $data, $email, $options['channels'] ?? null, $options['to_admin'] ?? true, $options);
+                app(self::class)->sendEvent($eventKey, $data instanceof \Closure ? $data() : $data, $email, $options['channels'] ?? null, $options['to_admin'] ?? true, $options);
             } catch (\Throwable $e) {
                 Log::error("Email [{$eventKey}] failed: " . $e->getMessage());
             }
@@ -1568,6 +1569,11 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
             'question_url' => $panel . '/product-questions',
             'review_url' => $panel . '/product-reviews',
             'forgot_password_url' => $panel . '/forgot-password',
+            'gift_card_order_url' => $panel . '/gift-cards',
+            'payout_url' => $panel . '/affiliate-information',
+            'payout_info_url' => $panel . '/affiliate-information',
+            'shop_url' => $website = rtrim((string) (config('services.website.url') ?: url('/')), '/'),
+            'terms_url' => $website . '/affiliate-program',
         ];
         $data['support_url'] = $panel . '/support-tickets';
         $data['track_url'] = ($data['tracking_url'] ?? null) ?: $data['order_url'];
@@ -1677,6 +1683,8 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
             'dispute_url' => $this->panelUrl('/order-disputes?dispute_number=DSP-20260910-123456'),
         ], $override['data'] ?? []);
         if (EmailDesigns::has($template?->event_key)) {
+            // A line without its own example is left out, as in a real email.
+            $data = array_filter($data, fn ($v) => ! is_string($v) || ! str_starts_with($v, 'Example '));
             $data = array_diff_key(EmailDesignData::examples($template->event_key), ['customer_email' => 1]) + $data;
             $data = $this->withCommonData($data, null, $audience, $recipientEmail);
             if ($sample = \App\Support\DocumentLinks::sampleUrl($template->event_key)) {
@@ -2004,11 +2012,12 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
             Mail::purge('smtp');
         } catch (\Throwable) {}
 
-        $host = $setting->smtp_host ?: env('MAIL_HOST', '127.0.0.1');
-        $port = $setting->smtp_port ?: env('MAIL_PORT', 587);
-        $encryption = $setting->smtp_encryption ?: env('MAIL_ENCRYPTION', null);
-        $username = $setting->smtp_username ?: env('MAIL_USERNAME');
-        $password = $setting->getDecryptedSmtpPassword() ?: env('MAIL_PASSWORD');
+        // On a server with cached settings (config:cache) env() is empty, so the values come from the config.
+        $host = $setting->smtp_host ?: env('MAIL_HOST') ?: config('mail.mailers.smtp.host', '127.0.0.1');
+        $port = $setting->smtp_port ?: env('MAIL_PORT') ?: config('mail.mailers.smtp.port', 587);
+        $encryption = $setting->smtp_encryption ?: env('MAIL_ENCRYPTION') ?: config('mail.mailers.smtp.encryption');
+        $username = $setting->smtp_username ?: env('MAIL_USERNAME') ?: config('mail.mailers.smtp.username');
+        $password = $setting->getDecryptedSmtpPassword() ?: env('MAIL_PASSWORD') ?: config('mail.mailers.smtp.password');
 
         $fromName = ($setting->from_name && strtolower($setting->from_name) !== 'laravel')
             ? $setting->from_name
@@ -2031,7 +2040,7 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
         // What people typed (names, messages, reasons) is shown as text, never as HTML.
         $safe = array_map(fn ($v) => is_scalar($v) ? e((string) $v) : $v, $data);
         $body = $this->textToHtml($this->replaceVariables($this->withoutEmptyLines($template?->body_text ?: $template?->body_html ?: $data['body_text'] ?? $data['body'] ?? '', $data), $safe));
-        $buttonText = trim($this->replaceVariables($template?->button_text ?: $data['button_text'] ?? '', $data));
+        $buttonText = trim($this->replaceVariables(EmailDesigns::word($template?->button_text ?: $data['button_text'] ?? '', $data), $data));
         $buttonUrl = trim($this->replaceVariables($template?->button_url ?: $data['button_url'] ?? '', $data));
         $footerText = $this->replaceVariables($template?->footer_text ?: $data['footer_text'] ?? 'Mecarvi Embroidery', $data);
         $imageUrl = trim($this->replaceVariables($template?->image_url ?: $data['image_url'] ?? '', $data));

@@ -361,11 +361,11 @@ class AdminMembershipMessageController extends Controller
             $fromName = ($setting->from_name && strtolower($setting->from_name) !== 'laravel') ? $setting->from_name : 'Mecarvi Embroidery';
             $fromEmail = $setting->from_email ?: env('MAIL_FROM_ADDRESS', config('mail.from.address', 'noreply@mecarvi.com'));
             Config::set('mail.default', 'smtp');
-            Config::set('mail.mailers.smtp.host', $setting->smtp_host ?: env('MAIL_HOST', '127.0.0.1'));
-            Config::set('mail.mailers.smtp.port', $setting->smtp_port ?: env('MAIL_PORT', 587));
-            Config::set('mail.mailers.smtp.encryption', $setting->smtp_encryption ?: env('MAIL_ENCRYPTION'));
-            Config::set('mail.mailers.smtp.username', $setting->smtp_username ?: env('MAIL_USERNAME'));
-            Config::set('mail.mailers.smtp.password', $setting->getDecryptedSmtpPassword() ?: env('MAIL_PASSWORD'));
+            Config::set('mail.mailers.smtp.host', $setting->smtp_host ?: (env('MAIL_HOST') ?: config('mail.mailers.smtp.host')));
+            Config::set('mail.mailers.smtp.port', $setting->smtp_port ?: (env('MAIL_PORT') ?: config('mail.mailers.smtp.port')));
+            Config::set('mail.mailers.smtp.encryption', $setting->smtp_encryption ?: (env('MAIL_ENCRYPTION') ?: config('mail.mailers.smtp.encryption')));
+            Config::set('mail.mailers.smtp.username', $setting->smtp_username ?: (env('MAIL_USERNAME') ?: config('mail.mailers.smtp.username')));
+            Config::set('mail.mailers.smtp.password', $setting->getDecryptedSmtpPassword() ?: (env('MAIL_PASSWORD') ?: config('mail.mailers.smtp.password')));
             Config::set('mail.from.address', $fromEmail);
             Config::set('mail.from.name', $fromName);
 

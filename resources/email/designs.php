@@ -38,7 +38,7 @@ $invoiceSummary = ['half', "Invoice summary\nSubtotal: {{subtotal}}\nDiscount: {
 $paymentSummary = fn (string $color, string $paid = 'Payments received') => ['half', "Payment summary\nInvoice total: {{invoice_total}}\n{$paid}: {{payments_received}}\nOutstanding balance: {{outstanding_balance}}", ['right' => true, 'total' => $color]];
 
 $twoFactor = fn (string $art, string $page, string $pink, string $teal, string $panel, string $subject, string $heading, string $intro, string $state, string $text, string $date, string $note, string $button) => [
-    'art' => $art, 'colors' => $look($page, $pink, $teal, $panel, 'eef0f4', $bold),
+    'art' => $art, 'colors' => $look($page, $pink, $teal, $panel, 'eef0f4', $bold + $rule),
     'subject' => $subject, 'heading' => $heading, 'button' => [$button, 'account_url'], 'place' => 'right',
     'blocks' => [
         ['p', $intro],
@@ -198,7 +198,7 @@ return [
     'account_2fa_disabled' => $twoFactor('tfa_disabled', 'c6e1fc', 'fd0282', '017071', '025f64', 'Two-factor authentication is disabled on your Mecarvi account', 'Two-factor authentication disabled', 'Two-factor authentication has been disabled on your Mecarvi account.', '2FA is disabled', 'Your account no longer requires a second verification step when signing in.', 'Disabled on', 'If you didn’t make this change, secure your account immediately.', 'Secure my account'),
     'account_2fa_enabled' => $twoFactor('tfa_enabled', 'cae3ff', 'fd037f', '027375', '025e66', 'Two-factor authentication is enabled on your Mecarvi account', 'Two-factor authentication enabled', 'Two-factor authentication has been successfully enabled on your Mecarvi account.', '2FA is enabled', 'An additional verification step is now required when you sign in.', 'Enabled on', 'If you didn’t make this change, contact support immediately.', 'Manage security'),
     'account_recovery_completed' => [
-        'art' => 'recovery_completed', 'colors' => $look('cbe2fd', 'fd047c', '036c6d', '036c6d', 'e1e9f2', $bold), 'check' => 'recovery_completed-check',
+        'art' => 'recovery_completed', 'colors' => $look('cbe2fd', 'fd047c', '036c6d', '036c6d', 'e1e9f2', $bold + $rule), 'check' => 'recovery_completed-check',
         'subject' => 'Your Mecarvi account access has been restored', 'heading' => 'Account recovery completed', 'button' => ['Sign in', 'account_url'], 'place' => 'right',
         'blocks' => [
             ['p', 'Your account recovery has been successfully completed. You can now access your Mecarvi account again.'],
@@ -208,7 +208,7 @@ return [
         ],
     ],
     'account_recovery_requested' => [
-        'art' => 'recovery_requested', 'colors' => $look('cee5fd', 'fe027b', '016b67', '016c68', 'e6ecf3', $bold),
+        'art' => 'recovery_requested', 'colors' => $look('cee5fd', 'fe027b', '016b67', '016c68', 'e6ecf3', $bold + $rule),
         'subject' => 'Your Mecarvi account recovery request', 'heading' => 'Account recovery requested', 'button' => ['Continue recovery', 'recovery_url'], 'place' => 'before_last',
         'blocks' => [
             ['p', 'We’ve received a request to recover access to your Mecarvi account.'],
@@ -218,7 +218,7 @@ return [
         ],
     ],
     'account_suspicious_activity' => [
-        'art' => 'suspicious', 'colors' => $look('d0e5fe', 'fd047a', '026d6b', '026b6a', 'e9ecf6', $bold),
+        'art' => 'suspicious', 'colors' => $look('d0e5fe', 'fd047a', '026d6b', '026b6a', 'e9ecf6', $bold + $rule),
         'subject' => 'Security alert: unusual activity on your Mecarvi account', 'heading' => 'Suspicious account activity detected', 'button' => ['Secure my account', 'account_url'], 'place' => 'before_last',
         'blocks' => [
             ['p', 'We detected unusual activity on your Mecarvi account. Please review the activity below to help keep your account secure.'],
@@ -228,7 +228,7 @@ return [
         ],
     ],
     'account_locked' => [
-        'art' => 'locked', 'colors' => $look('d5e5fd', 'fa0175', '016c6c', '016a6b', 'e5eaf6'),
+        'art' => 'locked', 'colors' => $look('d5e5fd', 'fa0175', '016c6c', '016a6b', 'e5eaf6', $rule),
         'subject' => 'Your Mecarvi account is temporarily locked', 'heading' => 'Account temporarily locked', 'button' => ['Reset password', 'forgot_password_url'], 'place' => 'before_last', 'align' => 'left',
         'blocks' => [
             ['p', 'For your protection, we’ve temporarily locked your account after multiple unsuccessful sign-in attempts.'],
@@ -239,7 +239,7 @@ return [
         ],
     ],
     'account_email_change_requested' => [
-        'art' => 'email_change', 'colors' => $look('dae9fd', 'fe0277', '016f6a', '026868', 'e1e5f1'),
+        'art' => 'email_change', 'colors' => $look('dae9fd', 'fe0277', '016f6a', '026868', 'e1e5f1', $rule),
         'subject' => 'A change to your Mecarvi email address was requested', 'heading' => 'Email address change requested', 'button' => ['Secure my account', 'account_url'],
         'blocks' => [
             ['p', 'We received a request to change the email address associated with your Mecarvi account.'],
@@ -250,7 +250,7 @@ return [
         ],
     ],
     'account_password_changed' => [
-        'art' => 'password_changed', 'colors' => $look('dfeafd', 'fb016f', '03706f', '006968', 'e1e9f2'),
+        'art' => 'password_changed', 'colors' => $look('dfeafd', 'fb016f', '03706f', '006968', 'e1e9f2', $rule),
         'subject' => 'Your Mecarvi password has been reset', 'heading' => 'Password successfully reset', 'button' => ['Sign in', 'account_url'],
         'blocks' => [
             ['p', 'Your Mecarvi account password has been successfully reset.'],
@@ -260,7 +260,7 @@ return [
         ],
     ],
     'account_password_reset_requested' => [
-        'art' => 'password_reset', 'colors' => $look('e3ecfd', 'ff027e', '047075', '026a70', 'e9ecf6', ['no_line' => true]),
+        'art' => 'password_reset', 'colors' => $look('e3ecfd', 'ff027e', '047075', '026a70', 'e9ecf6', ['no_line' => true] + $rule),
         'subject' => 'Reset your Mecarvi password', 'heading' => 'Reset your password', 'button' => ['Reset password', 'reset_url'], 'place' => 'panel',
         'blocks' => [
             ['p', 'We received a request to reset the password for your Mecarvi account.'],
@@ -270,7 +270,7 @@ return [
         ],
     ],
     'account_new_device' => [
-        'art' => 'new_device', 'colors' => $look('d7e8fe', 'fd047a', '036c6d', '016b6e', 'e2e7f3'),
+        'art' => 'new_device', 'colors' => $look('d7e8fe', 'fd047a', '036c6d', '016b6e', 'e2e7f3', $rule),
         'subject' => 'New sign-in to your Mecarvi account', 'heading' => 'New device sign-in detected', 'button' => ['Secure my account', 'account_url'],
         'blocks' => [
             ['p', 'A sign-in to your Mecarvi account was detected from a new device.'],
@@ -282,11 +282,11 @@ return [
 
     /* ---------------------------------------------------------------- payment methods */
 
-    'account_payment_method_added' => $paymentMethod('pm_added', $look('c1defb', 'fd037e', '03666a', '02676c', 'eceef0', $bold), 'A payment method was added to your Mecarvi account', 'Payment method added', 'A new payment method has been successfully added to your Mecarvi account.',
+    'account_payment_method_added' => $paymentMethod('pm_added', $look('c1defb', 'fd037e', '03666a', '02676c', 'eceef0', $bold + $rule), 'A payment method was added to your Mecarvi account', 'Payment method added', 'A new payment method has been successfully added to your Mecarvi account.',
         [['card', "Payment method: {{payment_method}}\nExpiration: {{card_expiry}}\n✓ Successfully added"]], 'Added on', 'If you didn’t add this payment method, contact support immediately.', 'pm_added-check'),
-    'account_payment_method_updated' => $paymentMethod('pm_updated', $look('b9dafc', 'fe027d', '026261', '025f62', 'eeedf0', $bold + ['box' => 'f3f5f7', 'old' => 'e5e8ee', 'new' => 'fefefe']), 'Your Mecarvi payment method has been updated', 'Payment method updated', 'Your saved payment method has been successfully updated.',
+    'account_payment_method_updated' => $paymentMethod('pm_updated', $look('b9dafc', 'fe027d', '026261', '025f62', 'eeedf0', $bold + $rule + ['box' => 'f3f5f7', 'old' => 'e5e8ee', 'new' => 'fefefe']), 'Your Mecarvi payment method has been updated', 'Payment method updated', 'Your saved payment method has been successfully updated.',
         [['card', "{{payment_method}}\n✓ Updated successfully"], ['fields', "Updated information | Previous | Updated\n{{updated_fields}}", ['boxed' => true]]], 'Updated on', 'If you didn’t update this payment method, contact support immediately.', 'pm_updated-check'),
-    'account_payment_method_deleted' => $paymentMethod('pm_deleted', $look('b4d6ff', 'fe027b', '026261', '026161', 'ebedee', $bold), 'A payment method was removed from your Mecarvi account', 'Payment method deleted', 'A saved payment method has been removed from your Mecarvi account.',
+    'account_payment_method_deleted' => $paymentMethod('pm_deleted', $look('b4d6ff', 'fe027b', '026261', '026161', 'ebedee', $bold + $rule), 'A payment method was removed from your Mecarvi account', 'Payment method deleted', 'A saved payment method has been removed from your Mecarvi account.',
         [['card', "Removed payment method: {{payment_method}}\n⊖ No longer saved", ['muted' => '4a4d55']], ['p', 'This payment method is no longer available for future purchases.']], 'Deleted on', 'If you didn’t remove this payment method, contact support immediately.', 'pm_added-check'),
 
     /* ---------------------------------------------------------------- account updates */
@@ -295,9 +295,9 @@ return [
         [['inline', 'Business: {{business_name}}'], ['boxes', "Previous contact person: {{old_name}}\nNew contact person: {{new_name}}", ['picture' => 'contact_person-arrow']]]),
     'account_business_name_updated' => $updated('business_name', $look('e9eefa', 'fe0683', '037b74', '017874', 'e5e8ee', $soft + $rule + ['body' => 'f6f8fa']), 'Your Mecarvi business name has been updated', 'Business name updated', 'The business name on your Mecarvi account has been successfully updated.',
         [['boxes', "Previous business name: {{old_name}}\nNew business name: {{new_name}}", ['picture' => 'business_name-arrow']]]),
-    'account_name_updated' => $updated('customer_name', $look('e9f1fc', 'ff0489', '01827b', '02807c', 'eaebef', $soft + ['edge' => 'c6c9d6']), 'Your Mecarvi customer name has been updated', 'Customer name updated', 'Your customer account name has been successfully updated.',
+    'account_name_updated' => $updated('customer_name', $look('e9f1fc', 'ff0489', '01827b', '02807c', 'eaebef', $soft + $rule + ['edge' => 'c6c9d6']), 'Your Mecarvi customer name has been updated', 'Customer name updated', 'Your customer account name has been successfully updated.',
         [['boxes', "Previous customer name: {{old_name}}\nNew customer name: {{new_name}}", ['picture' => 'customer_name-arrow', 'flat' => true]]]),
-    'account_phone_updated' => $updated('phone_updated', $look('eaeffb', 'ff0280', '048280', '03807d', 'eaebef', $soft + ['edge' => 'cacbd4']), 'Your Mecarvi phone number has been updated', 'Phone number updated', 'Your account phone number has been successfully updated.',
+    'account_phone_updated' => $updated('phone_updated', $look('eaeffb', 'ff0280', '048280', '03807d', 'eaebef', $soft + $rule + ['edge' => 'cacbd4']), 'Your Mecarvi phone number has been updated', 'Phone number updated', 'Your account phone number has been successfully updated.',
         [['boxes', "Previous phone number: {{old_phone}}\nNew phone number: {{new_phone}}", ['picture' => 'phone_updated-arrow', 'flat' => true]]]),
     'account_address_updated' => $updated('address_updated', $look('eaeffb', 'fe0587', '03837e', '027e7b', 'edeff3', $soft + $rule + ['edge' => 'c9ccd2']), 'Your Mecarvi address has been updated', 'Address updated', 'Your saved delivery address has been successfully updated.',
         [['boxes', "Previous address: {{old_address}}\nNew address: {{address}}", ['picture' => 'address_updated-arrow', 'flat' => true]]]),
@@ -305,10 +305,10 @@ return [
         [['boxes', '✓ New address: {{address}}']], 'Added on'),
     'account_address_deleted' => $updated('address_deleted', $look('e9eefa', 'fc0687', '03817d', '047c7b', 'eef0f4', $soft + $rule), 'An address has been deleted from your Mecarvi account', 'Address deleted', 'An address has been successfully removed from your Mecarvi account.',
         [['boxes', '⊖ Deleted address: {{address}}']], 'Deleted on'),
-    'account_email_updated' => $updated('email_updated', $look('eaeef2', 'f1037a', '047173', '047173', 'f2f3f7', $soft), 'Your Mecarvi email address has been updated', 'Email address updated', 'Your account email address has been successfully updated. Please use your new email address when signing in.',
+    'account_email_updated' => $updated('email_updated', $look('eaeef2', 'f1037a', '047173', '047173', 'f2f3f7', $soft + $rule), 'Your Mecarvi email address has been updated', 'Email address updated', 'Your account email address has been successfully updated. Please use your new email address when signing in.',
         [['emails', "Previous email address: {{old_email}}\nNew email address: {{new_email}}", ['picture' => 'email_updated-check']]]),
     'account_email_otp' => [
-        'art' => 'email_otp', 'colors' => $look('edeff3', 'ed0177', '026b6a', '026b6a', 'f3f5f7', $soft + ['text' => 24]),
+        'art' => 'email_otp', 'colors' => $look('edeff3', 'ed0177', '026b6a', '026b6a', 'f3f5f7', $soft + $rule + ['text' => 24]),
         'subject' => 'Your Mecarvi email verification code', 'heading' => 'Verify your email address', 'button' => null,
         'blocks' => [
             ['p', 'Use the verification code below to verify your email address and continue.'],
@@ -318,7 +318,7 @@ return [
         ],
     ],
     'account_dob_updated' => [
-        'art' => 'dob', 'colors' => $look('b4d6fd', 'ff037c', '026465', '046566', 'eef0f2', $bold), 'check' => 'dob-check',
+        'art' => 'dob', 'colors' => $look('b4d6fd', 'ff037c', '026465', '046566', 'eef0f2', $bold + $rule), 'check' => 'dob-check',
         'subject' => 'Your birthday has been added to your Mecarvi account', 'heading' => 'Date of birth added', 'button' => ['View my account', 'account_url'],
         'blocks' => [
             ['p', 'Your date of birth has been successfully added to your Mecarvi account.'],

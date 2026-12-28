@@ -525,6 +525,8 @@ class EcommerceGiftCardController extends Controller
                 'code' => $giftCard->code,
                 'balance' => $giftCard->current_balance,
                 'old_owner_email' => $oldOwnerEmail,
+                'old_owner_name' => $user->name,
+                'recipient_name' => $recipientUser?->name,
                 'expires_at' => $giftCard->expires_at ? $giftCard->expires_at->toDateString() : '',
             ]);
 

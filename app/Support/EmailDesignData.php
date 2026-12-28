@@ -17,7 +17,7 @@ use Illuminate\Support\Facades\Log;
  */
 final class EmailDesignData
 {
-    private const ZONE = 'America/New_York';
+    public const ZONE = 'America/New_York';
 
     /** @var array<string, array> examples for the admin's test email, see examples() */
     private static ?array $examples = null;
@@ -51,6 +51,7 @@ final class EmailDesignData
         return match (true) {
             str_contains($event, 'membership') => self::membership($event, $data, $user, $email),
             str_starts_with($event, 'account_') => self::account($event, $data, $user),
+            str_starts_with($event, 'loyalty_') => EmailModuleData::loyalty($event, $data),
             default => $data,
         };
     }
@@ -296,7 +297,12 @@ final class EmailDesignData
     /** Example values for "Send test email" in the admin; never used for customers. */
     public static function examples(string $event): array
     {
-        self::$examples ??= require resource_path('email/examples.php');
+        if (self::$examples === null) {
+            self::$examples = require resource_path('email/examples.php');
+            $more = require resource_path('email/examples_groups.php');
+            self::$examples['groups'] = $more['groups'] + self::$examples['groups'];
+            self::$examples['events'] = $more['events'] + self::$examples['events'];
+        }
 
         return (self::$examples['events'][$event] ?? []) + (self::$examples['groups'][explode('_', $event)[0]] ?? []) + self::$examples['all'];
     }
