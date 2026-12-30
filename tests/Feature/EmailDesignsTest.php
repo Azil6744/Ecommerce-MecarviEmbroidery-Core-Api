@@ -68,7 +68,7 @@ class EmailDesignsTest extends TestCase
 
     public function test_every_design_is_sent_for_both_audiences_without_open_variables(): void
     {
-        $this->assertCount(150, EmailDesigns::all());
+        $this->assertCount(161, EmailDesigns::all());
         $service = app(EmailNotificationService::class);
         foreach (array_keys(EmailDesigns::all()) as $event) {
             foreach (['customer', 'business'] as $audience) {

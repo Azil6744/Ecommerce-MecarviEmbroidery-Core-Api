@@ -164,7 +164,7 @@ class OrderConfirmationPresenter
         ];
     }
 
-    private static function itemImage($item): ?string
+    public static function itemImage($item): ?string
     {
         $opts = is_array($item->product_options) ? $item->product_options : [];
         foreach ([$opts['product_image'] ?? null, $opts['image'] ?? null] as $img) {

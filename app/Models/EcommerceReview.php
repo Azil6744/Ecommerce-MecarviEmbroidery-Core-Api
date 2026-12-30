@@ -68,6 +68,15 @@ class EcommerceReview extends Model
                     \Illuminate\Support\Facades\Log::warning('Review model loyalty award failed: ' . $e->getMessage());
                 }
             }
+            if ($review->status === self::STATUS_APPROVED && ($review->wasRecentlyCreated || $review->wasChanged('status'))) {
+                try {
+                    \App\Services\ReviewRewardService::giveCoupon($review);
+                } catch (\Throwable $e) {
+                    \Illuminate\Support\Facades\Log::warning('Review coupon failed: ' . $e->getMessage());
+                }
+                // After the points and the coupon: the email shows both.
+                \App\Support\CustomerEmailTriggers::reviewApproved($review);
+            }
         });
     }
 

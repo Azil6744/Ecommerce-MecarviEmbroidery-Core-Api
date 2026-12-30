@@ -1769,7 +1769,6 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
             $reqDocsStr = (string) ($reqDocs ?: 'Government-issued ID or Payment Card verification');
         }
 
-        $deadlineStr = $verification->deadline_at ? $verification->deadline_at->format('M j, Y • h:i A') : (now()->addDays(3)->format('M j, Y'));
 
         $data = array_merge([
             'customer_name' => $customerName,
@@ -1778,14 +1777,13 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
             'order_number' => $orderNumber,
             'verification_reason' => $verification->reason_text ?: 'Identity and payment security verification',
             'required_documents' => $reqDocsStr,
-            'deadline_date' => $deadlineStr,
             'decline_reason' => $verification->decline_reason ?: ($extra['decline_reason'] ?? 'Unable to verify supporting documents'),
             'notes' => $extra['notes'] ?? ($verification->reason_text ?: 'Please provide the requested documents to clear your order.'),
             'verification_url' => $this->panelUrl('/order-verification?order_number=' . urlencode($orderNumber)),
             'order_url' => $this->panelUrl('/orders/' . urlencode($orderNumber)),
             'support_url' => url('/support-tickets'),
             'site_name' => config('app.name', 'Mecarvi Embroidery'),
-        ], $extra);
+        ], $extra, \App\Support\EmailHoldData::verification($eventKey, $verification, $extra));
 
         return $this->sendEvent($eventKey, $data, $customerEmail, null, true, $options + ['about' => $order]);
     }
@@ -2125,7 +2123,12 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
                 'hide_logo' => $logoPosition === 'hidden',
             ], $data, function (string $picture) use ($message, $resolveImageSrc, $theme): string {
                 $file = public_path('images/email/' . $picture);
-                if (preg_match('/^[\w-]+\.png$/', $picture) && is_file($file)) {
+                if (preg_match('/^[\w-]+\.png$/', $picture) && ! is_file($file)) {
+                    Log::error('Email picture is missing on this server: public/images/email/' . $picture);
+
+                    return 'missing-picture';
+                }
+                if (preg_match('/^[\w-]+\.png$/', $picture)) {
                     $shown = $theme ? $theme->picture($file) : $file;
                     if ($message) {
                         return $this->embedPicture($message, $shown);
@@ -2136,6 +2139,10 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
 
                 return $resolveImageSrc($picture);
             });
+
+            // A picture that is not on the server is left out (the logo becomes its name), never shown as a broken box.
+            $html = preg_replace_callback('/<img src="missing-picture"[^>]*>/', fn ($m) => preg_match('/ alt="([^"]+)" style="([^"]*)"/', $m[0], $a)
+                ? '<span style="' . preg_replace('/\b(width|height|display):[^;]*;/', '', $a[2]) . '">' . $a[1] . '</span>' : '', $html);
 
             return $theme ? $theme->html($html) : $html;
         }
@@ -2401,6 +2408,7 @@ As soon as it is ready we will email you, and it will appear under Order Proofs 
             'order_confirmed', 'order_processing', 'order_in_production', 'order_status_changed' => "Hi " . ($data['customer_name'] ?? 'Customer') . ", your order #" . ($data['order_number'] ?? '') . " is now: " . ($data['order_status'] ?? 'updated') . ".",
             'order_proof_required' => "Hi " . ($data['customer_name'] ?? 'Customer') . ", we are preparing the design proof for order #" . ($data['order_number'] ?? '') . ". We will send it to you for approval soon.",
             'order_on_hold' => "Hi " . ($data['customer_name'] ?? 'Customer') . ", your order #" . ($data['order_number'] ?? '') . " is on hold. " . ($data['hold_reason'] ?? ''),
+            'order_hold_released' => "Hi " . ($data['customer_name'] ?? 'Customer') . ", your order #" . ($data['order_number'] ?? '') . " is no longer on hold." . (($data['revised_estimate'] ?? '') !== '' ? " New date: " . $data['revised_estimate'] . "." : ""),
             'order_ready_for_pickup' => "Hi " . ($data['customer_name'] ?? 'Customer') . ", your order #" . ($data['order_number'] ?? '') . " is ready for pick up at " . ($data['pickup_location_name'] ?? 'our store') . ".",
             'order_proof_ready' => "Hi " . ($data['customer_name'] ?? 'Customer') . ", the design proof for order #" . ($data['order_number'] ?? '') . " is ready for your review: " . ($data['proof_url'] ?? ''),
             'order_verification_required' => "Action Required: Please complete verification for order #" . ($data['order_number'] ?? '') . " before " . ($data['deadline_date'] ?? 'deadline') . ": " . ($data['verification_url'] ?? ''),

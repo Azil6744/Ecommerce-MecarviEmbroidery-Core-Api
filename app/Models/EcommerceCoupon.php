@@ -61,6 +61,7 @@ class EcommerceCoupon extends Model
         $maxOrderAmount = $metadata['max_order_amount'] ?? null;
         if ($maxOrderAmount !== null && $maxOrderAmount !== '' && $subtotal > (float) $maxOrderAmount) return false;
 
+        if (! $this->isForCustomer($context)) return false;
         if (! $this->appliesToProducts($context['product_ids'] ?? [])) return false;
         if (! $this->passesCustomerLimit($context)) return false;
 
@@ -204,6 +205,28 @@ class EcommerceCoupon extends Model
         }
 
         return true;
+    }
+
+    /** Coupons anyone may use: not the ones given to one customer. */
+    public function scopeForEveryone($query, ?int $orOwner = null)
+    {
+        return $query->where(fn ($q) => $q->whereNull('metadata->owner_user_id')
+            ->when($orOwner, fn ($q) => $q->orWhere('metadata->owner_user_id', $orOwner)));
+    }
+
+    /**
+     * A coupon given to one customer works only for that customer. The cart check does not always know who
+     * is asking and then lets it pass; placing the order always knows.
+     */
+    public function isForCustomer(array $context = []): bool
+    {
+        $owner = $this->metadata['owner_user_id'] ?? null;
+        $email = strtolower(trim((string) ($context['customer_email'] ?? '')));
+        if (! $owner || (empty($context['user_id']) && $email === '')) {
+            return true;
+        }
+
+        return ! empty($context['user_id']) ? (int) $context['user_id'] === (int) $owner : $email === strtolower((string) ($this->metadata['owner_email'] ?? ''));
     }
 
     public function passesCustomerLimit(array $context = []): bool

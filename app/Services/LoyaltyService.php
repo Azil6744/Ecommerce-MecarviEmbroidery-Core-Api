@@ -1575,7 +1575,9 @@ class LoyaltyService
                 self::persist($balance);
 
                 self::syncCentralAuth($user, $points, $bonusType, $reason);
-                self::notify($user, 'loyalty_points_earned', ['points_earned' => $points, 'order_number' => $reason, 'points_balance' => $balance->available_points], 'notify_members_on_earn');
+                if ($bonusType !== 'review_reward') { // the "review submitted" email already shows these points
+                    self::notify($user, 'loyalty_points_earned', ['points_earned' => $points, 'order_number' => $reason, 'points_balance' => $balance->available_points], 'notify_members_on_earn');
+                }
                 self::checkTierUpgrade($user, $lifetimeBefore, (int) $balance->lifetime_earned);
 
                 return true;

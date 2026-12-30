@@ -143,7 +143,7 @@ class OrderEmailActivityNotificationsTest extends TestCase
         $this->assertInstanceOf(EmailNotificationLog::class, $results[0]);
         $this->assertEquals('order_verification_required', $results[0]->event_key);
         $this->assertEquals('verify-customer@example.com', $results[0]->recipient_email);
-        $this->assertStringContainsString('ORD-VERIFY-TEST', $results[0]->subject);
+        $this->assertSame('ORD-VERIFY-TEST', $results[0]->payload['order_number']);
 
         // Clean up
         $verification->delete();

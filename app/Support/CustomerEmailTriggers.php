@@ -857,6 +857,17 @@ final class CustomerEmailTriggers
         }
     }
 
+    /* ------------------------------------------------------------------ reviews */
+
+    /** Called by the review itself, after its points and coupon were given. */
+    public static function reviewApproved(Models\EcommerceReview $r): void
+    {
+        $email = $r->customer_email ?: ($r->user_id ? User::find($r->user_id)?->email : null);
+        if (self::$enabled && $email) {
+            self::send('review_submitted', $email, fn () => EmailReviewData::values($r), $r, ['once' => 'review-' . $r->id]);
+        }
+    }
+
     /* ------------------------------------------------------------------ order intake */
 
     private static function intakeSaved(Models\OrderIntake $i): void
@@ -880,7 +891,7 @@ final class CustomerEmailTriggers
                 $total => (string) (($info['totalItems'] ?? null) ?: $items->sum(fn ($it) => (int) $it[$quantity])),
                 'item_list' => $items->map(fn ($it) => (int) $it[$quantity] . ' × ' . ($it['title'] ?? $it['name'] ?? $it['description'] ?? $it['itemName'] ?? $it['type'] ?? 'item'))->implode(', '),
                 'planned_pickup_date' => $i->pick_up_date === '—' ? null : $i->pick_up_date,
-            ], $i, ['once' => "intake-{$i->id}"]);
+            ] + EmailIntakeData::values($i, $part), $i, ['once' => "intake-{$i->id}"]);
         }
     }
 

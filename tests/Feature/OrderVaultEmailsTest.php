@@ -118,12 +118,13 @@ class OrderVaultEmailsTest extends TestCase
         $this->has($this->mail('Your Mecarvi order has completed production'), ['Store Pickup', 'Preparing for pickup', 'once your order is ready for pickup'], ['shipped', 'shipment']);
     }
 
-    public function test_a_later_date_sends_the_delay_email(): void
+    public function test_a_release_with_a_later_date_sends_one_email_with_that_date(): void
     {
         $order = $this->order('in_production', ['estimated_delivery_at' => '2027-01-08']);
         $this->to($order, 'on_hold', ['hold_reason' => 'Quality Issue', 'note' => 'Checking.', 'next_action' => 'Internal Review', 'resolution_type' => 'until_further_notice', 'customer_action_required' => false, 'notify_email' => true]);
         $this->to($order, 'in_production', ['release_outcome' => 'Hold Released – Revised Timeline', 'release_reason' => 'Issue resolved internally.', 'note' => 'Additional time is required for quality checks.', 'revised_delivery_date' => '2027-01-15', 'notify_email' => true]);
-        $this->has($this->mail('Production delay for your Mecarvi order'), ['Production delayed', 'Original estimated delivery Jan 8, 2027', 'Revised estimated delivery Jan 15, 2027', 'Additional time is required for quality checks.', 'Entire order'], ['New estimated delivery']);
+        $this->has($this->mail('Your Mecarvi order hold has been released'), ['is resolved, and your order can now proceed', 'Updated estimated delivery Jan 15, 2027'], ['back in stock']);
+        $this->assertCount(2, $this->subjects());
     }
 
     private function tracking(array $more = []): array

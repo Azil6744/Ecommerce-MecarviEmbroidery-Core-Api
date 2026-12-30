@@ -293,6 +293,9 @@ class EcommerceCouponController extends Controller
             $payload = $this->normalizePayload($validated, true);
             $metadata = array_key_exists('metadata', $payload) ? $payload['metadata'] : ($coupon->metadata ?? []);
             $this->assertDealValid($metadata);
+            if (isset($payload['metadata'])) { // the form does not know whose coupon it is
+                $payload['metadata'] += array_intersect_key((array) $coupon->metadata, array_flip(['owner_user_id', 'owner_email', 'review_reward', 'review_id']));
+            }
             $coupon->update($payload);
             if (array_key_exists('product_ids', $validated) || array_key_exists('metadata', $validated)) {
                 $this->syncProducts($coupon, $this->productIdsFor($validated, $metadata));
@@ -555,7 +558,8 @@ class EcommerceCouponController extends Controller
 
     public function publicIndex(Request $request)
     {
-        $query = \App\Models\EcommerceCoupon::query();
+        // A coupon given to one customer is listed for that customer only.
+        $query = \App\Models\EcommerceCoupon::query()->forEveryone($request->user()?->id);
 
         if ($request->boolean('only_active')) {
             $query->where('is_active', true)

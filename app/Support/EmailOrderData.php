@@ -26,6 +26,8 @@ final class EmailOrderData
             'order_in_production', 'order_production_completed', 'order_delayed' => self::production($event, $order, $given),
             'order_shipped', 'order_out_for_delivery', 'order_delivered', 'order_delivery_failed', 'order_returning_to_sender',
             'order_returned_to_sender', 'order_delivery_delayed' => self::shipping($event, $order, $given),
+            'order_on_hold' => EmailHoldData::hold($order),
+            'order_hold_released' => EmailHoldData::released($order),
             default => null,
         };
         if ($values === null) {
@@ -63,7 +65,7 @@ final class EmailOrderData
     }
 
     /** When the order last got one of these statuses. */
-    private static function since(EcommerceOrder $order, string ...$statuses)
+    public static function since(EcommerceOrder $order, string ...$statuses)
     {
         return $order->statusEvents()->reorder()->whereIn('status', $statuses)->max('created_at');
     }

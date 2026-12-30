@@ -1893,7 +1893,7 @@ class AdminUserProfileController extends Controller
                 if (isset($userUses[strtoupper((string) $c->code)])) {
                     return true;
                 }
-                if (!$c->is_active) {
+                if (!$c->is_active || !$c->isForCustomer(['user_id' => $user->id])) {
                     return false;
                 }
                 if ($c->expires_at && Carbon::parse($c->expires_at)->isPast()) {

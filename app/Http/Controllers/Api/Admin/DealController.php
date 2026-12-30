@@ -30,6 +30,9 @@ class DealController extends Controller
     private const RICH_TEXT_TAGS = '<b><strong><i><em><u><ul><ol><li><p><br><div><span><a>';
     public const BADGES = ['Best Seller', 'Hot Deal', 'Limited Time', 'New', 'Exclusive', 'Top Value', 'None'];
 
+    /** Color / size rule per bundle product. The bundle builder enforces the "Same ..." ones. */
+    public const ITEM_OPTIONS = ['Any Option', 'Any Color / Any Size', 'Same Color', 'Same Size', 'Same Color & Size'];
+
     /** Orders in these states do not count as purchases / revenue. */
     private const NON_REVENUE_STATUSES = ['cancelled', 'canceled', 'refunded', 'failed'];
 
@@ -203,19 +206,30 @@ class DealController extends Controller
     /**
      * GET /deals?audience=personal|business
      * Live deals only (active, inside their window, not sold out), for the given customer type.
+     * With ?status=all the paused, scheduled and expired deals are included too, so the panels can
+     * count and list them. Drafts are never sent to customers.
      */
     public function publicIndex(Request $request): JsonResponse
     {
         $audience = $this->audienceFor($request);
+        $includeEnded = $request->query('status') === 'all';
 
         $deals = $this->dealsQuery()
             ->with('products:id,name,images,price,sale_price,attributes')
-            ->where('is_active', true)
-            ->where(fn ($q) => $q->whereNull('starts_at')->orWhere('starts_at', '<=', now()))
-            ->where(fn ($q) => $q->whereNull('expires_at')->orWhere('expires_at', '>=', now()))
+            ->when(! $includeEnded, fn ($query) => $query
+                ->where('is_active', true)
+                ->where(fn ($q) => $q->whereNull('starts_at')->orWhere('starts_at', '<=', now()))
+                ->where(fn ($q) => $q->whereNull('expires_at')->orWhere('expires_at', '>=', now())))
             ->orderByDesc('id')
             ->get()
-            ->filter(fn (EcommerceCoupon $deal) => $this->visibleTo($deal, $audience));
+            ->filter(function (EcommerceCoupon $deal) use ($audience, $includeEnded) {
+                $status = $this->statusOf($deal);
+                if ($includeEnded && $status !== 'active') {
+                    return $status !== 'draft' && $this->isForAudience($deal, $audience);
+                }
+
+                return $this->visibleTo($deal, $audience);
+            });
 
         // ?product_id=6: only deals that include this product (product details page).
         if ($productId = (int) $request->query('product_id')) {
@@ -490,6 +504,7 @@ class DealController extends Controller
             'bundle_products' => 'nullable|array|max:20',
             'bundle_products.*.product_id' => 'required|integer|exists:products,id',
             'bundle_products.*.qty' => 'required|integer|min:1|max:1000',
+            'bundle_products.*.option' => ['nullable', 'string', Rule::in(self::ITEM_OPTIONS)],
             'bundle_products.*.styles' => 'required|array|min:1|max:10',
             'bundle_products.*.styles.*.name' => 'required|string|max:60',
             'bundle_products.*.styles.*.enabled' => 'boolean',
@@ -565,12 +580,19 @@ class DealController extends Controller
 
         // Bundle builder config -> the bundle_items checkout pricing counts (product + qty per bundle).
         if (! empty($data['bundle_products'])) {
+            $rules = collect($data['bundle_products'])->pluck('option', 'product_id');
+            $savedRules = collect($deal?->metadata['bundle_items'] ?? [])->pluck('options', 'product_id');
             $data['bundle_products'] = $this->normalizeBundleProducts($data['bundle_products']);
-            $data['bundle_items'] = collect($data['bundle_products'])->map(fn ($p) => [
-                'product_id' => $p['product_id'],
-                'options' => implode(' / ', collect($p['styles'])->where('enabled', true)->pluck('name')->all()) ?: 'Any Option',
-                'qty' => $p['qty'],
-            ])->all();
+            $data['bundle_items'] = collect($data['bundle_products'])->map(function ($p) use ($rules, $savedRules) {
+                // A form that does not send the rule keeps the one already saved on the deal.
+                $rule = $rules->get($p['product_id']) ?? $savedRules->get($p['product_id']);
+
+                return [
+                    'product_id' => $p['product_id'],
+                    'options' => in_array($rule, self::ITEM_OPTIONS, true) ? $rule : 'Any Option',
+                    'qty' => $p['qty'],
+                ];
+            })->all();
         }
         $data['position_upcharges'] = collect($data['position_upcharges'] ?? [])
             ->map(fn ($u) => ['name' => trim($u['name']), 'price' => round((float) $u['price'], 2)])
@@ -775,11 +797,17 @@ class DealController extends Controller
         return strtolower((string) $request->query('audience')) === 'business' ? 'business' : 'personal';
     }
 
+    private function isForAudience(EcommerceCoupon $deal, string $audience): bool
+    {
+        $type = ($deal->metadata ?? [])['customer_type'] ?? 'both';
+
+        return $type === 'both' || $type === $audience;
+    }
+
     private function visibleTo(EcommerceCoupon $deal, string $audience): bool
     {
         $m = $deal->metadata ?? [];
-        $type = $m['customer_type'] ?? 'both';
-        if ($type !== 'both' && $type !== $audience) {
+        if (! $this->isForAudience($deal, $audience)) {
             return false;
         }
 

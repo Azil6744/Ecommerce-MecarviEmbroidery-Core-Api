@@ -41,6 +41,9 @@ class OrderStatusChangeService
         'Address Verification', 'Inventory / Materials Delay', 'Production Issue', 'Quality Issue', 'Other',
     ];
 
+    /** The hold reason that names an item and how many of it are missing. */
+    public const STOCK_HOLD = 'Inventory / Materials Delay';
+
     public const HOLD_NEXT_ACTIONS = [
         'Awaiting Customer Update', 'Awaiting Payment', 'Awaiting Artwork', 'Awaiting Materials',
         'Contact Customer', 'Internal Review', 'Other',
@@ -194,8 +197,12 @@ class OrderStatusChangeService
                 'customer_action_required' => ['required', 'boolean'],
                 'customer_action' => ['nullable', 'required_if:customer_action_required,1,true', 'string', 'max:500'],
                 'attachment' => $file,
-            ], ['note.required' => 'Enter the hold details.', 'customer_action.required_if' => 'Specify the action required from the customer.']);
+                // Asked when stock is the reason; shown in the customer's email.
+                'affected_item_id' => ['nullable', 'integer'],
+                'unavailable_quantity' => ['nullable', 'required_with:affected_item_id', 'integer', 'min:1'],
+            ], ['note.required' => 'Enter the hold details.', 'customer_action.required_if' => 'Specify the action required from the customer.', 'unavailable_quantity.required_with' => 'Enter the unavailable quantity.']);
             self::requireChannel($data);
+            $data['affected_item'] = $data['hold_reason'] === self::STOCK_HOLD ? self::affectedItem($order, $data) : null;
 
             return $data;
         }
@@ -587,6 +594,24 @@ class OrderStatusChangeService
         return ['order' => $order, 'message' => 'Quality control saved: ' . $resultLabel . ' (' . $qc['reference'] . ').'];
     }
 
+    /** The order line that waits for stock, as it was when the order was put on hold. */
+    private static function affectedItem(EcommerceOrder $order, array $data): ?array
+    {
+        if (empty($data['affected_item_id'])) {
+            return null;
+        }
+        $item = $order->items->firstWhere('id', (int) $data['affected_item_id']);
+        if (! $item) {
+            throw new OrderRuleException('Select an item of this order.');
+        }
+        $missing = (int) $data['unavailable_quantity'];
+        if ($missing > (int) $item->quantity) {
+            throw new OrderRuleException('This order has ' . $item->quantity . ' of this item. Enter that number or less as the unavailable quantity.');
+        }
+
+        return ['id' => $item->id, 'name' => $item->product_name, 'ordered' => (int) $item->quantity, 'unavailable' => $missing];
+    }
+
     private function hold(EcommerceOrder $order, string $from, array $data, array $audit, Request $request, User $actor): array
     {
         $attachment = $request->hasFile('attachment') ? OrderStatusService::storeFile($order, $request->file('attachment'), 'hold') : null;
@@ -598,6 +623,7 @@ class OrderStatusChangeService
             'resolution_date' => $data['resolution_type'] === 'date' ? $data['resolution_date'] : null,
             'customer_action_required' => (bool) $data['customer_action_required'],
             'customer_action' => $data['customer_action_required'] ? ($data['customer_action'] ?? null) : null,
+            'affected_item' => $data['affected_item'] ?? null,
             'attachment' => $attachment,
             'notify' => self::channels($data),
             'held_from' => $from,
@@ -631,7 +657,6 @@ class OrderStatusChangeService
             'audit' => $audit,
         ];
 
-        $dateBefore = $order->estimated_delivery_at;
         DB::transaction(function () use ($order, $from, $to, $release, $actor) {
             $meta = (array) ($order->metadata ?? []);
             unset($meta['status_before_hold'], $meta['hold_reason']);
@@ -647,11 +672,9 @@ class OrderStatusChangeService
             $this->record($order, $from, $to, 'Hold released: ' . $release['outcome'], $release['reason'] . ' ' . $release['details'], $actor);
         });
         if ($release['notify']) {
-            // A later date is a delay, and the customer is told so.
-            $delayed = $release['revised_delivery_date'] && self::isLater($release['revised_delivery_date'], $dateBefore) ? self::delayEvent($to) : null;
+            // One email: it also tells the new date when there is one.
             $this->notify($order, $to, $release['details'] . ($release['revised_delivery_date']
-                ? ' New estimated delivery: ' . \Illuminate\Support\Carbon::parse($release['revised_delivery_date'])->format('M d, Y') . '.' : ''), $release['notify'], 'Hold Released – ' . OrderStatus::label($to), $delayed,
-                ['original_estimate_at' => $dateBefore, 'revised_estimate_at' => $release['revised_delivery_date'], 'delay_reason' => $release['details']]);
+                ? ' New estimated delivery: ' . \Illuminate\Support\Carbon::parse($release['revised_delivery_date'])->format('M d, Y') . '.' : ''), $release['notify'], 'Hold Released – ' . OrderStatus::label($to), 'order_hold_released');
         }
 
         return ['order' => $order, 'message' => 'Hold released. The order is ' . OrderStatus::label($to) . ' again.'];
@@ -804,18 +827,68 @@ class OrderStatusChangeService
         }
     }
 
-    private function cancellationRefundRequest(EcommerceOrder $order, float $amount, string $reason, ?string $details, User $customer): EcommerceReturn
+    /**
+     * The verification of the order was declined: the order is cancelled at once. What was paid waits in Refund
+     * Requests, where staff send it; gift cards and vouchers go back by themselves. The customer gets the
+     * "verification declined" email instead of the cancellation email. Call inside the transaction of the decision.
+     */
+    public function cancelDeclined(EcommerceOrder $order, string $reason, Request $request, User $actor): bool
+    {
+        $from = strtolower((string) $order->status);
+        if ($from !== OrderStatus::ON_HOLD || $order->is_replacement) {
+            return false; // already closed, or on its way to the customer
+        }
+        $title = 'Order verification declined';
+        $due = self::refundable($order);
+        $audit = self::audit($request, $actor);
+        $record = $due > 0 ? $this->cancellationRefundRequest($order, $due, $title, $reason, null, 'The verification of this order was declined, so it was cancelled. The refund is waiting to be sent.') : null;
+
+        $meta = (array) ($order->metadata ?? []);
+        unset($meta['status_before_hold'], $meta['hold_reason']);
+        $meta['cancellation'] = [
+            'reason' => $title,
+            'description' => $reason,
+            'refund_action' => $due > 0 ? 'full' : 'none',
+            'refund_action_label' => self::REFUND_ACTIONS[$due > 0 ? 'full' : 'none'],
+            'refund_method' => $due > 0 ? 'original' : null,
+            'refund_method_label' => $due > 0 ? self::methodLabel($order, 'original') : null,
+            'refund_amount' => $due,
+            'refund_status' => $due > 0 ? 'pending' : 'none',
+            'refund_sent' => null,
+            'refund_reference' => null,
+            'refund_request' => $record?->return_number,
+            'notify' => ['email'],
+            'audit' => $audit,
+        ];
+        $meta['cancellation_reason'] = $title;
+        $meta['cancellation_details'] = $reason;
+        $meta['cancelled_at'] = $audit['at'];
+        $meta['cancelled_by'] = 'admin';
+        $meta['refund_amount'] = $due;
+        $meta['refund_status'] = $due > 0 ? 'Refund Pending' : 'No Refund';
+        if ($record) {
+            $meta['refund_reference'] = $record->return_number; // one number in every email about this refund
+        }
+        $order->update(['status' => OrderStatus::CANCELLED, 'metadata' => $meta]);
+        $this->releaseResources($order, 'order verification declined', $actor);
+        $this->record($order, $from, OrderStatus::CANCELLED, 'Order cancelled: ' . $title,
+            $reason . ($due > 0 ? ' Refund of $' . number_format($due, 2) . ' is waiting in Refund Requests (' . $record->return_number . ').' : ''), $actor);
+
+        return true;
+    }
+
+    private function cancellationRefundRequest(EcommerceOrder $order, float $amount, string $reason, ?string $details, ?User $customer, ?string $detail = null): EcommerceReturn
     {
         return EcommerceReturn::create([
             'return_number' => ((array) $order->metadata)['refund_reference'] ?? RefundEmails::newNumber(),
-            'user_id' => $order->user_id ?: $customer->id,
+            'user_id' => $order->user_id ?: $customer?->id,
             'order_id' => $order->id,
             'order_number' => $order->order_number,
             'customer_name' => $order->customer_name ?: 'Customer',
             'reason' => 'Order cancelled: ' . $reason,
             'status' => 'processing',
             'return_status' => 'Refund Processing',
-            'return_status_detail' => 'The customer cancelled this order before production. The refund is waiting to be sent.',
+            'return_status_detail' => $detail ?? 'The customer cancelled this order before production. The refund is waiting to be sent.',
             'refund_origin' => ReturnRefundService::DIRECT,
             'claim_type' => 'order_cancellation',
             'refund_amount' => $amount,
@@ -823,7 +896,8 @@ class OrderStatusChangeService
             'estimated_refund_amount' => $amount,
             'refund_method' => self::REFUND_METHODS['original'],
             'currency' => $order->currency ?: 'USD',
-            'customer_explanation' => $details,
+            'customer_explanation' => $customer ? $details : null,
+            'admin_note' => $customer ? null : $details,
             'requested_at' => now(),
             'return_items' => [],
         ]);

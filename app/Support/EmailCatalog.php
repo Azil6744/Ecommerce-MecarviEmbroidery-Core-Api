@@ -237,7 +237,9 @@ final class EmailCatalog
                     'order_verification_more_info' => ['Order Verification – Additional Information Required', 'More information needed for order {{order_number}}', 'We reviewed what you sent and need more information to finish verifying your order. {{notes}}', ['order_number', 'required_documents', 'deadline_date'], 'Add Information', 'verification_url'],
                     'order_verification_approved' => ['Order Verification Approved', 'Order {{order_number}} is verified', 'Thank you. Your order has been verified and will now continue.', ['order_number'], 'View Order', 'order_url'],
                     'order_verification_declined' => ['Order Verification Declined', 'We could not verify order {{order_number}}', 'We were not able to verify your order.', ['order_number', 'decline_reason'], 'View Details', 'verification_url'],
+                    'order_verification_expired' => ['Order Verification Deadline Expired', 'The verification deadline for order {{order_number}} has passed', 'We did not receive the documents in time. Your order stays on hold. Please contact us so we can help.', ['order_number', 'deadline_date'], 'View Order', 'order_url'],
                     'order_on_hold' => ['Order On Hold', 'Order {{order_number}} is on hold', 'Your order is on hold for now. We will let you know as soon as it continues.', ['order_number', 'hold_reason'], 'View Order', 'order_url'],
+                    'order_hold_released' => ['Order Hold Released', 'Order {{order_number}} is no longer on hold', 'Your order is no longer on hold and continues.', ['order_number', 'hold_released_at', 'revised_estimate'], 'View Order', 'order_url'],
                 ],
                 'Order Proof & Artwork' => [
                     'order_artwork_required' => ['Artwork Required', 'Artwork needed for order {{order_number}}', 'We need your artwork or logo file before we can start on your order.', ['order_number', 'artwork_notes'], 'Send Artwork', 'order_url'],
@@ -303,6 +305,7 @@ final class EmailCatalog
                 ],
                 'Customer Feedback' => [
                     'order_review_request' => ['Order Review Request', 'How was order {{order_number}}?', 'We hope you like your order. Would you take a minute to review it? Your feedback helps us and other customers.', ['order_number', 'product_name'], 'Write a Review', 'review_url'],
+                    'review_submitted' => ['Review Submitted Confirmation', 'Thank you for your review', 'Thank you for your review of {{product_name}}.', ['product_name', 'rating', 'points_earned', 'coupon_code'], 'Shop Now', 'shop_url'],
                 ],
             ],
 

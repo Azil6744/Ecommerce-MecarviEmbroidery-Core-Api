@@ -18,6 +18,7 @@ final class EmailDesigns
     use EmailDesignMoney;
     use EmailDesignOrders;
     use EmailDesignPanels;
+    use EmailDesignVerification;
 
     private const FONT = 'font-family:Arial,Helvetica,sans-serif;';
 
@@ -44,7 +45,7 @@ final class EmailDesigns
     {
         return self::$designs ??= array_merge(...array_map(
             fn ($file) => require resource_path("email/{$file}.php"),
-            ['designs', 'designs_rewards', 'designs_service', 'designs_money', 'designs_orders'],
+            ['designs', 'designs_rewards', 'designs_service', 'designs_money', 'designs_orders', 'designs_verification'],
         ));
     }
 
@@ -111,7 +112,7 @@ final class EmailDesigns
         $html .= $this->row($hero === 'above' ? $this->table('<td' . ($icon ? ' width="' . ($icon[0] + 12) . '">' . $this->img($name . '-icon') . '</td><td' : '') . '>' . $second . '</td>') . '<div style="padding-top:6px;">' . $title . '</div>'
             : ($hero === 'center' ? '<div align="center" style="text-align:center;">' . $this->img($name . '-icon', '', 'margin:0 auto 8px;') . $title . $second . '</div>'
             : ($status !== '' ? $this->table('<td class="st" valign="middle" style="padding-right:12px;">' . $title . '</td><td class="st gap" align="right" valign="middle" style="width:1%;">' . $status . '</td>')
-            : ($hero ? $this->table('<td valign="middle" style="padding-right:12px;">' . $title . $second . '</td>' . ($icon ? '<td width="' . $icon[0] . '" align="right" valign="middle">' . $this->img($name . '-icon', '', '', 'hero') . '</td>' : ''))
+            : ($hero ? $this->table('<td valign="middle" style="padding-right:12px;">' . $title . $second . '</td>' . ($icon ? '<td width="' . $icon[0] . '" align="right" valign="middle">' . $this->img($name . '-icon', '', '', empty($this->design['small_icon']) ? 'hero' : 'fluid0') . '</td>' : ''))
             : ($icon
             ? $this->table('<td width="' . ($icon[0] + 14) . '" valign="middle">' . $this->img($name . '-icon') . '</td><td valign="middle"' . (isset($this->design['divider']) ? ' style="border-left:1px solid #' . $this->design['divider'] . ';padding-left:22px;"' : '') . '>' . $title . $second . '</td>')
             : $title . $second)))), "14px {$t['text']}px " . (empty($t['rule']) ? '8px' : '12px'));
@@ -327,7 +328,7 @@ final class EmailDesigns
         $raw = preg_replace_callback('/\[([^\]]+)\]\(([^)]+)\)/', function ($m) use (&$links, $data) {
             $url = trim($this->fill($m[2], $data, false));
             $links[] = preg_match('/^(https?:|mailto:|tel:)/i', $url)
-                ? '<a href="' . e($url) . '" style="color:#' . $this->t['link'] . ';text-decoration:underline;font-weight:inherit;">' . $this->fill($m[1], $data) . '</a>'
+                ? '<a href="' . e($url) . '" style="color:#' . $this->t['link'] . ';text-decoration:underline;font-weight:' . (empty($this->t['strong_link']) ? 'inherit' : 'bold') . ';">' . $this->fill($m[1], $data) . '</a>'
                 : $this->fill($m[1], $data);
 
             return "\x01" . (count($links) - 1) . "\x02";
@@ -414,7 +415,7 @@ final class EmailDesigns
             : (isset($t['button_icon']) ? $this->small($t['button_icon'], 26) : '') . $label . '&nbsp;&rarr;';
 
         return '<table role="presentation" cellspacing="0" cellpadding="0"' . ($full ? ' width="100%"' : '') . ' style="border-collapse:separate;' . ($full ? 'width:100%;' : '') . '"><tr>'
-            . '<td align="center" bgcolor="#' . $color . '" style="background-color:#' . $color . ';' . (isset($t['button2']) && ! $outline ? $this->gradient([$color, $t['button2']]) : '') . 'border-radius:' . ($t['inset'] > 20 ? 3 : 8) . 'px;' . ($outline ? "border:2px solid #{$t['teal']};" : '') . '">'
+            . '<td align="center" bgcolor="#' . $color . '" style="background-color:#' . $color . ';' . (isset($t['button2']) && ! $outline ? $this->gradient([$color, $t['button2']]) : '') . 'border-radius:' . ($t['button_radius'] ?? ($t['inset'] > 20 ? 3 : 8)) . 'px;' . ($outline ? "border:2px solid #{$t['teal']};" : '') . '">'
             . '<a href="' . e($button[1]) . '" style="display:block;padding:' . ($outline ? '9px 14px' : (! empty($t['full']) ? '11px 8px' : ($t['button_pad'] ?? '11px 20px'))) . ';' . self::FONT . "font-size:{$size}px;line-height:22px;font-weight:bold;color:#{$ink};text-decoration:none;white-space:nowrap;\">{$inner}</a></td></tr></table>";
     }
 

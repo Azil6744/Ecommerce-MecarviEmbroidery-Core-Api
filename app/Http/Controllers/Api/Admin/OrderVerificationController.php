@@ -7,7 +7,10 @@ use App\Http\Controllers\Api\Concerns\ChecksStaffPermission;
 use App\Http\Controllers\Controller;
 use App\Models\EcommerceOrder;
 use App\Models\EcommerceOrderVerification;
+use App\Services\OrderStatusChangeService;
 use App\Services\OrderVerificationService;
+use App\Services\RefundEmails;
+use App\Support\OrderStatus;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
@@ -223,13 +226,15 @@ class OrderVerificationController extends Controller
         return $this->done($v, 'Order verification approved successfully.');
     }
 
-    /** Final. The order stays on hold until staff cancel or refund it. */
+    /** Final. The order is cancelled; what was paid waits in Refund Requests. */
     public function decline(Request $request, $id)
     {
         $validated = $request->validate(['decline_reason' => 'required|string|max:1000'], ['decline_reason.required' => 'A decline reason is mandatory.']);
         $actor = $request->user()?->name ?: 'Admin';
 
-        $v = $this->change($id, array_merge(OrderVerificationService::OPEN, ['expired']), 'decline', function ($v) use ($validated, $actor) {
+        $cancelled = false;
+
+        $v = $this->change($id, array_merge(OrderVerificationService::OPEN, ['expired']), 'decline', function ($v) use ($validated, $actor, $request, &$cancelled) {
             $v->update([
                 'status' => 'declined',
                 'declined_at' => Carbon::now(),
@@ -240,11 +245,21 @@ class OrderVerificationController extends Controller
             if ($v->order) {
                 OrderVerificationService::hold($v->order);
                 $v->order->recordStatusEvent('verification_declined', 'Order verification declined', $validated['decline_reason']);
+                $cancelled = app(OrderStatusChangeService::class)->cancelDeclined($v->order, $validated['decline_reason'], $request, $request->user());
             }
         });
         OrderVerificationService::notify($v, 'order_verification_declined', "Verification declined for {$v->order_number}", $validated['decline_reason'], ['decline_reason' => $validated['decline_reason']]);
 
-        return $this->done($v, 'Verification declined. The order stays on hold: cancel or refund it on the Orders page.');
+        $refund = $cancelled ? (((array) $v->order->fresh()->metadata)['cancellation'] ?? []) : [];
+        if ($cancelled && empty($refund['refund_request'])) {
+            RefundEmails::cancelled($v->order->fresh()); // gift cards and vouchers went back at once
+        }
+
+        return $this->done($v, match (true) {
+            ! $cancelled => 'Verification declined. The order was already ' . strtolower(OrderStatus::label($v->order?->status)) . ', so it was not cancelled.',
+            ! empty($refund['refund_request']) => 'Verification declined and the order was cancelled. The refund of $' . number_format((float) $refund['refund_amount'], 2) . ' is waiting in Refund Requests.',
+            default => 'Verification declined and the order was cancelled.',
+        });
     }
 
     /** Ask for more documents. What was already uploaded, and all notes, are kept. */
@@ -295,7 +310,7 @@ class OrderVerificationController extends Controller
             'order_verification_more_info',
             "More documents needed for {$v->order_number}",
             $reason . ' Please upload: ' . implode(', ', $validated['requested_documents']) . '.',
-            ['notes' => $reason, 'required_documents' => implode(', ', $validated['requested_documents'])]
+            ['notes' => $reason, 'required_documents' => implode(', ', $validated['requested_documents']), 'requested_documents' => $validated['requested_documents'], 'review_note' => $validated['reason_text'] ?? '']
         );
 
         return $this->done($v, 'Additional documents requested from customer.');

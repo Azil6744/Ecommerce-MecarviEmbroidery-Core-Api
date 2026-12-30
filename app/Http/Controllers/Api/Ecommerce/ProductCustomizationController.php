@@ -283,7 +283,7 @@ class ProductCustomizationController extends Controller
 
     public function coupons(Product $product)
     {
-        $coupons = EcommerceCoupon::query()
+        $coupons = EcommerceCoupon::query()->forEveryone()
             ->where('is_active', true)
             ->where(function ($query) {
                 $query->whereNull('starts_at')->orWhere('starts_at', '<=', now());

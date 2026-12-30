@@ -184,13 +184,8 @@ class OrderSecurityAndVerificationTest extends TestCase
         $this->actAs($manager)->putJson(self::ADMIN . "/{$id}/status", ['status' => 'banana'])->assertStatus(422);
         $this->actAs($manager)->postJson(self::ADMIN . "/{$id}/decline")->assertStatus(422);
         $this->actAs($manager)->postJson(self::ADMIN . "/{$id}/decline", ['decline_reason' => 'Card does not match'])->assertOk();
-        $this->assertSame('on_hold', $order->fresh()->status);
-        $this->actAs($admin)->putJson("/api/ecommerce/admin/orders/{$order->id}/status", ['status' => 'processing'])->assertStatus(422);
+        $this->assertSame('cancelled', $order->fresh()->status); // declining cancels the order
         $this->actAs($manager)->postJson(self::ADMIN . "/{$id}/approve", ['override_reason' => 'x'])->assertStatus(422);
-        $this->actAs($admin)->putJson("/api/ecommerce/admin/orders/{$order->id}/status", ['status' => 'cancelled'])->assertStatus(422);
-        $this->actAs($admin)->putJson("/api/ecommerce/admin/orders/{$order->id}/status", [
-            'status' => 'cancelled', 'cancellation_reason' => 'Fraud / Suspicious Order', 'note' => 'Verification declined', 'refund_action' => 'none', 'notify_email' => true,
-        ])->assertOk();
         $this->actAs($admin)->putJson("/api/ecommerce/admin/orders/{$order->id}/status", ['status' => 'processing'])->assertStatus(422);
 
         $this->actAs($manager)->postJson(self::ADMIN, ['order_number' => 'NOPE-1'])->assertStatus(404);
